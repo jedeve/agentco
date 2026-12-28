@@ -30,7 +30,7 @@ HEADERS = {
 
 
 class OfficePC:
-    def __init__(self, bot, password: str, host: str = "127.0.0.1", port: int = 8420):
+    def __init__(self, bot, password: str, host: str = "127.0.0.1", port: int = 8765):
         password = password.strip()
         if not password:
             raise ValueError("the office PC needs a password")

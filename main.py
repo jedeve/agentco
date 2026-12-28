@@ -84,7 +84,7 @@ def main() -> int:
     if (password := os.getenv("PC_PASSWORD", "").strip()):
         from engine.web import OfficePC
 
-        bot.pc = OfficePC(bot, password, os.getenv("PC_BIND") or "127.0.0.1", int(os.getenv("PC_PORT") or 8420))
+        bot.pc = OfficePC(bot, password, os.getenv("PC_BIND") or "127.0.0.1", int(os.getenv("PC_PORT") or 8765))
     else:
         print("The office PC is off (set PC_PASSWORD in .env to switch it on)")
     bot.run(os.environ["DISCORD_TOKEN"], log_handler=None)

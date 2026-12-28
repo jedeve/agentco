@@ -78,7 +78,7 @@ them all, each in its own Discord category with its own people, memories, money 
 A web page that looks like a PC: your mail, the company's figures and the calendar. It is part of the bot, so there is nothing extra to run.
 
 1. Set a password in `.env`: `PC_PASSWORD=...` (empty = the PC is off).
-2. `make start` (or `python main.py`), then open http://localhost:8420.
+2. `make start` (or `python main.py`), then open http://localhost:8765.
 
 To open it from other devices at home, set `PC_BIND=0.0.0.0` and use the address of the machine the bot runs on. `PC_PORT` changes the port.
 The page itself speaks plain http, so don't open it to the internet without a reverse proxy with https in front of it. Anyone with the password
