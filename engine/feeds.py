@@ -18,7 +18,7 @@ log = logging.getLogger("agentco.feeds")
 MAX_SOURCES = 5  # per channel
 MAX_AGE_DAYS = 21  # older items are not news
 NOTHING = {"none", "no", "nothing", "-"}
-HEADLINE_MODES = {"reply", "callback", "chatter", "react", "group", "opening"}
+HEADLINE_MODES = {"reply", "callback", "chatter", "react", "group", "opening", "nudge"}
 
 
 def _json(raw: str) -> dict:

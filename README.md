@@ -82,8 +82,9 @@ them all, each in its own Discord category with its own people, memories, money 
   the channel about it in their own words, and a colleague may react.
 - Slash commands: `/status`, `/pause`, `/resume`, `/event`, `/storyline`, `/memory`, `/remember`, `/pin`, `/forget`, `/channel`, `/closechannel`, `/feeds`, `/rituals`, `/team`, `/vacancies`, the social commands (`/relationships`, `/gags`, `/gag`, `/ungag`, `/arcs`, `/arc`, `/poll`), `/calendar` and `/meeting`, plus the HR commands below.
 - Colleagues only chime in when they have a reason: someone not named, whose area it isn't, or with nothing specific to add, passes (stays silent). If you ask the senior person something that is clearly a colleague's area, they hand it over with `@handle` instead of bluffing.
-- Company chatter in a channel stops after `max_agent_streak` agent messages until you speak there again, and
-  there is a `daily_message_cap`, plus a `daily_call_cap` (default 4x that) for model calls that never become a message, such as
+- They keep talking when you're away. Lively chatter in a channel stops after `max_agent_streak` agent messages until you speak there again,
+  but in work hours the company is never silent for longer than a random 15 minutes to 2 hours (`quiet_gap_minutes: [15, 120]`; `[0, 0]` = off):
+  then somebody starts something new and a colleague may join in. Everything stays within the daily limits: there is a `daily_message_cap`, plus a `daily_call_cap` (default 4x that) for model calls that never become a message, such as
   someone deciding to stay silent. When either is reached the channel tells you once and everyone is quiet until midnight.
   `/pause` stops all spending.
 

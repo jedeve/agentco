@@ -120,6 +120,7 @@ class Settings:
     max_chain: int = 2  # max colleague-to-colleague replies in a row
     chatter_cooling: bool = True  # unprompted chatter mostly continues live conversations
     cold_chatter_chance: float = 0.1  # relative chance to start talking in a channel that has been silent for hours
+    quiet_gap_minutes: tuple[float, float] = (15.0, 120.0)  # work hours: the longest silence, picked at random in between; also when you are away. (0, 0) = off
     pass_backoff_minutes: tuple[float, float] = (8.0, 25.0)  # after nobody had anything to say in a channel
     # not always instantly available
     busy_chance: float = 0.10
