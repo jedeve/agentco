@@ -304,6 +304,7 @@ class CompanyBot(discord.Client):
         worlds = [o.world for o in self.offices]
         for w in worlds:
             w.sharing = worlds  # one daily budget for all of them
+        self.pc = None  # the office PC (engine/web.py), if it is switched on
         self._register_commands()
 
     # --- startup ------------------------------------------------------
@@ -311,6 +312,13 @@ class CompanyBot(discord.Client):
         guild = discord.Object(id=self.guild_id)
         self.tree.copy_global_to(guild=guild)
         await self.tree.sync(guild=guild)
+        if self.pc:
+            await self.pc.start()
+
+    async def close(self):
+        if self.pc:
+            await self.pc.stop()
+        await super().close()
 
     async def on_ready(self):
         guild = self.get_guild(self.guild_id)

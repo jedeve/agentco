@@ -81,6 +81,12 @@ def main() -> int:
         guild_id=int(os.environ["DISCORD_GUILD_ID"]),
         owner_id=int(owner) if owner else None,
     )
+    if (password := os.getenv("PC_PASSWORD", "").strip()):
+        from engine.web import OfficePC
+
+        bot.pc = OfficePC(bot, password, os.getenv("PC_BIND") or "127.0.0.1", int(os.getenv("PC_PORT") or 8420))
+    else:
+        print("The office PC is off (set PC_PASSWORD in .env to switch it on)")
     bot.run(os.environ["DISCORD_TOKEN"], log_handler=None)
     return 0
 

@@ -324,8 +324,10 @@ class HRDesk:
         if not (hr and ch):
             return
         async with self.w.locks[ch.id]:
+            said = None
             if not self.w.paused:
-                await self.w.speak(hr, ch, "hr_post", subject=f"{facts}\nIt is waiting for the boss's decision.")
+                said = await self.w.speak(hr, ch, "hr_post", subject=f"{facts}\nIt is waiting for the boss's decision.")
+            self.w.mail.proposals([pid], summary, said or "")
             note = f"📋 **Proposal #{pid}**: {summary}\nSay yes or no here, or use `/approve {pid}` / `/decline {pid}`."
             await self.w.say(ch.id, None, note)
             self.state.add_message(ch.id, "system", "HR", "system", f"Proposal #{pid} ({summary}) is waiting for the boss's decision.", False, ts=self.w.now())

@@ -2,6 +2,7 @@
 One database file per scenario, so a new company idea = a fresh world."""
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 
@@ -73,6 +74,23 @@ class State:
                 summary TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'pending',  -- pending | approved | declined
                 decided_ts REAL
+            );
+            CREATE TABLE IF NOT EXISTS mails (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                thread INTEGER,                          -- id of the first mail of the conversation
+                direction TEXT NOT NULL,                 -- in (to the boss) | out (from the boss)
+                person TEXT NOT NULL,                    -- the other side: agent id, '' = someone outside the company, 'system'
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                body TEXT NOT NULL,
+                seen INTEGER NOT NULL DEFAULT 0,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                proposals TEXT,                          -- JSON list of proposal ids to decide on
+                file_name TEXT,
+                file_data BLOB,
+                due REAL                                 -- out: when the answer should come; NULL = answered
             );
             """
         )
@@ -189,6 +207,48 @@ class State:
         cur = self.db.execute("UPDATE proposals SET status=?, decided_ts=? WHERE id=? AND status='pending'", (status, ts, pid))
         self.db.commit()
         return cur.rowcount == 1
+
+    # --- mail (engine/mail.py) ------------------------------------------
+    MAIL_COLS = "id,ts,thread,direction,person,name,role,subject,body,seen,deleted,proposals,file_name,due"  # all but the file itself
+
+    def add_mail(self, ts: float, direction: str, person: str, name: str, role: str, subject: str, body: str, thread: int | None = None,
+                 seen: int = 0, proposals: str | None = None, file_name: str | None = None, file_data: bytes | None = None, due: float | None = None) -> int:
+        mid = self.db.execute(
+            "INSERT INTO mails(ts,direction,person,name,role,subject,body,thread,seen,proposals,file_name,file_data,due) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (ts, direction, person, name, role, subject, body, thread, seen, proposals, file_name, file_data, due),
+        ).lastrowid
+        if thread is None:
+            self.db.execute("UPDATE mails SET thread=id WHERE id=?", (mid,))
+        self.db.commit()
+        return mid
+
+    def mail(self, mid: int) -> sqlite3.Row | None:
+        return self.db.execute(f"SELECT {self.MAIL_COLS} FROM mails WHERE id=? AND deleted=0", (mid,)).fetchone()
+
+    def mails(self, limit: int) -> list[sqlite3.Row]:
+        """Newest first."""
+        return self.db.execute(f"SELECT {self.MAIL_COLS} FROM mails WHERE deleted=0 ORDER BY ts DESC, id DESC LIMIT ?", (limit,)).fetchall()
+
+    def mail_thread(self, thread: int) -> list[sqlite3.Row]:
+        """Oldest first, including deleted ones: the other side still has them."""
+        return self.db.execute(f"SELECT {self.MAIL_COLS} FROM mails WHERE thread=? ORDER BY id", (thread,)).fetchall()
+
+    def mail_file(self, mid: int) -> tuple[str, bytes] | None:
+        row = self.db.execute("SELECT file_name, file_data FROM mails WHERE id=? AND deleted=0 AND file_data IS NOT NULL", (mid,)).fetchone()
+        return (row[0], row[1]) if row else None
+
+    def mails_due(self, now: float) -> list[int]:
+        return [r[0] for r in self.db.execute("SELECT id FROM mails WHERE due<=? AND deleted=0 ORDER BY id", (now,))]
+
+    def mailed_proposals(self) -> set[int]:
+        return {p for r in self.db.execute("SELECT proposals FROM mails WHERE proposals IS NOT NULL") for p in json.loads(r[0])}
+
+    def update_mail(self, mid: int, **fields) -> None:
+        bad = set(fields) - {"seen", "deleted", "due"}
+        if bad or not fields:
+            raise ValueError(f"cannot update {sorted(bad) or 'nothing'}")
+        self.db.execute(f"UPDATE mails SET {','.join(f'{k}=?' for k in fields)} WHERE id=?", (*fields.values(), mid))
+        self.db.commit()
 
     # --- memories -----------------------------------------------------
     def add_memory(self, agent_id: str, text: str, importance: int = 2, ts: float | None = None, keep: int = 80) -> bool:

@@ -73,6 +73,27 @@ them all, each in its own Discord category with its own people, memories, money 
   companies, so a second one doesn't double your usage. Raise the limit if it gets too quiet.
 - Company names must differ, because the category is found by name. `make reset` needs `S=<company>`.
 
+## The office PC
+
+A web page that looks like a PC: your mail, the company's figures and the calendar. It is part of the bot, so there is nothing extra to run.
+
+1. Set a password in `.env`: `PC_PASSWORD=...` (empty = the PC is off).
+2. `make start` (or `python main.py`), then open http://localhost:8420.
+
+To open it from other devices at home, set `PC_BIND=0.0.0.0` and use the address of the machine the bot runs on. `PC_PORT` changes the port.
+The page itself speaks plain http, so don't open it to the internet without a reverse proxy with https in front of it. Anyone with the password
+is the boss: they can answer mail and approve proposals.
+
+- **What arrives in your mail:** HR proposals (with Approve and Decline buttons) and meeting notes. These also still appear in Discord, and
+  cost no extra model calls.
+- **Files come to one place:** where you asked for them. Ask in Discord and the document, spreadsheet or outside letter is posted there; ask by
+  mail and it is attached to the answer. "Mail me that budget" in Discord sends it by mail only. You get it in both only if you say so.
+- **People write to you** when something from their work calls for it: at most `max_mails_per_day` (default 4), `mail_gap_minutes` apart
+  (default 120), only while the PC is on, and nobody whose last mail you haven't read. Tune with `mail_chance` or stop it with `mail_enabled: false`.
+- **You write to them.** An answer comes within a few minutes, and they remember it in the chat. Someone who is sick answers when they are back. If
+  the company is paused or over its daily limit, the answer waits. You can also answer letters from outside, and ask for a document.
+- The start button (the rocket) has pause and resume, log out, and your other companies if you run several.
+
 ## Playing
 
 - Talk in any channel. Agents mentioned by first name, id or role (`@nova`, `what does the CTO think`)

@@ -640,6 +640,7 @@ class Meetings:
             text = f"📝 '{m['title']}' is over. Nobody took notes."
         else:
             text = self._interview_result(m, d) if m["guest"] else self._meeting_result(m, d)
+            w.mail.notes(next(iter(self.staff(m)), None), m["title"], text.split("\n", 1)[-1])
         await w.say(m["thread"], None, text[:1900])
         self.state.add_message(m["thread"], "system", "Meeting", "system", text, False, ts=w.now())
         if m["guest"] and d:  # HR and you go on talking about it in the ordinary private chat

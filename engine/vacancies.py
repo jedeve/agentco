@@ -216,8 +216,10 @@ class Vacancies:
         if not ch:
             return
         async with w.locks[ch.id]:
+            said = None
             if not w.paused and not w.absence(hr.agent.id):
-                await w.speak(hr.agent, ch, "hr_post", subject=facts)
+                said = await w.speak(hr.agent, ch, "hr_post", subject=facts)
+            w.mail.proposals(vac["proposals"], f"Applicants for {self.describe(vac)}", (said or "The vacancy has closed.") + "\n\n" + "\n".join(lines))
             await w.say(ch.id, None, "\n".join(notes) + "\nSay which one (yes/no per proposal), or use `/approve <id>` / `/decline <id>`."
 )
             self.state.add_message(ch.id, "system", "HR", "system", f"Shortlist for vacancy #{vac['id']}: " + "; ".join(notes), False, ts=w.now())

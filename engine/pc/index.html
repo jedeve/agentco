@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Office PC</title>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<svg class="wallpaper" viewBox="0 0 1440 900" preserveAspectRatio="xMaxYMax slice" aria-hidden="true">
+<rect width="1440" height="900" fill="#b9d3e6"/>
+<circle cx="1180" cy="600" r="84" fill="#fff3d6"/>
+<path d="M0 640C220 560 420 610 640 640S1100 590 1440 640V900H0z" fill="#8fb3cc"/>
+<path d="M0 730C300 680 620 740 900 715S1280 690 1440 720V900H0z" fill="#587f9c"/>
+<path d="M0 820C400 790 900 830 1440 795V900H0z" fill="#2f536f"/>
+<path d="M1270 810V540h14v270zM1306 810V540h14v270zM1270 540h50v10h-50zM1270 610h50v8h-50zM1270 680h50v8h-50zM1270 750h50v8h-50zM1320 610h28v8h-28zM1320 710h28v8h-28z" fill="#24435c"/>
+<path d="M1346 812V592c0-36 12-56 22-70 10 14 22 34 22 70v220z" fill="#fff"/>
+<path d="M1346 640h44v20h-44zM1336 812l10-54v54zM1400 812l-10-54v54z" fill="#e0663a"/>
+</svg>
+
+<form id="login" hidden>
+<h1>Office PC</h1>
+<label for="password">Password</label>
+<input id="password" type="password" autocomplete="current-password" required>
+<p id="login-error" role="alert"></p>
+<button class="primary">Log in</button>
+</form>
+
+<div id="desktop" hidden>
+<nav id="icons" aria-label="Apps"></nav>
+<main id="windows"></main>
+<div id="start-menu" hidden></div>
+<footer id="taskbar">
+<button id="start" aria-label="Start" aria-expanded="false"><svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1.5c3 2.5 4.5 6 4.5 9.500v6h-9v-6c0-3.500 1.500-7 4.500-9.500z" fill="#fff"/><path d="M6.500 12v7L3 20.500V16zM17.500 12v7l3.500 1.500V16zM9.500 18h5L12 23z" fill="#fff"/><circle cx="12" cy="9.500" r="2" fill="#1c56bd"/></svg></button>
+<div id="tasks"></div>
+<span id="clock"></span>
+</footer>
+</div>
+<div id="toast" role="status"></div>
+</body>
+</html>

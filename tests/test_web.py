@@ -1,0 +1,158 @@
+"""The office PC's web server, over real HTTP on this machine."""
+import json
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+from aiohttp import CookieJar
+from aiohttp.test_utils import TestClient, TestServer
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from engine import web as web_module  # noqa: E402
+from engine.web import OfficePC  # noqa: E402
+from test_world import make  # noqa: E402
+
+PASSWORD = "correct horse é"
+
+
+def bot(*worlds, ready=True):
+    return NS(offices=[NS(world=w, scenario=w.s) for w in worlds], is_ready=lambda: ready)
+
+
+class WebTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.w, self.said, self.llm = make(calendar_enabled=True)
+        self.other, _, _ = make("pirate_radio")
+        self.pc = OfficePC(bot(self.w, self.other), PASSWORD)
+        self.c = await self.client(self.pc)
+
+    async def client(self, pc):
+        c = TestClient(TestServer(pc.app()), cookie_jar=CookieJar(unsafe=True))
+        await c.start_server()
+        self.addAsyncCleanup(c.close)
+        return c
+
+    async def login(self, password=PASSWORD):
+        return await self.c.post("/api/login", json={"password": password})
+
+    async def test_nothing_without_logging_in(self):
+        mid = self.w.mail.deliver(self.w.s.agent("vera"), "Secret", "x", file_name="a.docx", file_data=b"PK")
+        for path in ("/api/state", f"/api/mail/{mid}/file"):
+            self.assertEqual((await self.c.get(path)).status, 401)
+        for path in ("/api/mail", f"/api/mail/{mid}/delete", "/api/proposal/1", "/api/pause"):
+            self.assertEqual((await self.c.post(path, json={})).status, 401)
+        page = await self.c.get("/")
+        self.assertEqual(page.status, 200)
+        self.assertNotIn("Stellar", await page.text())
+        self.assertIn("default-src 'self'", page.headers["Content-Security-Policy"])
+
+    async def test_login_cookie(self):
+        self.assertEqual((await self.login("wrong")).status, 403)
+        self.assertEqual((await self.login(f" {PASSWORD}\n")).status, 200)  # copied with a space
+        r = await self.login()
+        self.assertEqual(r.status, 200)
+        cookie = r.cookies["office_pc"]
+        self.assertTrue(cookie["httponly"])
+        self.assertEqual(cookie["samesite"], "Strict")
+        self.assertEqual((await self.c.get("/api/state")).status, 200)
+        until, sig = cookie.value.split(".")
+        for forged in (f"{int(until) + 9}.{sig}", f"1.{self.pc._sign('1')}", "", ".", "x.y", "²." + self.pc._sign("²")):
+            r = NS(cookies={"office_pc": forged})
+            self.assertFalse(self.pc._logged_in(r), forged)
+        self.assertTrue(OfficePC(self.pc.bot, PASSWORD)._logged_in(NS(cookies={"office_pc": cookie.value})))  # a restart keeps you logged in
+        self.assertFalse(OfficePC(self.pc.bot, "new one")._logged_in(NS(cookies={"office_pc": cookie.value})))
+        await self.c.post("/api/logout", json={})
+        self.assertEqual((await self.c.get("/api/state")).status, 401)
+
+    async def test_guessing_is_slowed_down(self):
+        for _ in range(web_module.MAX_WRONG):
+            await self.login("wrong")
+        self.assertEqual((await self.login()).status, 429)
+
+    async def test_forms_from_other_websites_are_refused(self):
+        await self.login()
+        r = await self.c.post("/api/pause", data='{"paused": true}', headers={"Content-Type": "text/plain"})
+        self.assertEqual(r.status, 415)
+        self.assertFalse(self.w.paused)
+
+    async def test_screen_shows_the_real_company(self):
+        await self.login()
+        self.w.cal.add_event(self.w.s.agent("nova"), None, "15:00-16:00", "Design review with @Teo")
+        d = await (await self.c.get("/api/state")).json()
+        self.assertEqual((d["company"], d["paused"]), ("Stellar Dynamics", False))
+        self.assertEqual({s["name"]: (s["value"], s["max"]) for s in d["stats"]}, {"cash": (5000000, None), "morale": (70, 100), "reputation": (40, 100)})
+        [e] = d["calendar"]
+        self.assertEqual((e["title"], e["today"], e["who"]), ("Design review with Teo", True, ["Dr. Nova Reyes", "Teo Lindqvist"]))
+        d = await (await self.c.get("/api/state?c=pirate_radio")).json()
+        self.assertEqual(d["key"], "pirate_radio")
+        self.assertEqual((await self.c.get("/api/state?c=nope")).status, 404)
+
+    async def test_mail_round_trip(self):
+        await self.login()
+        r = await self.c.post("/api/mail", json={"to": "vera", "subject": "Hi", "body": "All good?"})
+        self.assertEqual(r.status, 200)
+        await self.w.drain()
+        mails = (await (await self.c.get("/api/state")).json())["mails"]
+        got = next(m for m in mails if m["direction"] == "in")
+        self.assertEqual((got["name"], got["body"], got["seen"]), ("Vera Okonkwo", "Sure thing.", False))
+        await self.c.post(f"/api/mail/{got['id']}/seen", json={})
+        self.assertTrue(self.w.state.mail(got["id"])["seen"])
+        await self.c.post(f"/api/mail/{got['id']}/delete", json={})
+        self.assertIsNone(self.w.state.mail(got["id"]))
+        self.assertEqual((await self.c.post(f"/api/mail/{got['id']}/delete", json={})).status, 404)
+        r = await self.c.post("/api/mail", json={"to": "ghost", "body": "x"})
+        self.assertEqual((r.status, (await r.json())["error"]), (400, "Choose who it is for."))
+        for bad in ([], {"body": "x", "reply_to": "1"}, {"body": "x", "reply_to": 10**30}):
+            self.assertEqual((await self.c.post("/api/mail", json=bad)).status, 400)
+
+    async def test_file_is_a_download(self):
+        await self.login()
+        mid = self.w.mail.deliver(None, "x", "x", name="Out", file_name='bud"get é.xlsx', file_data=b"PK1")
+        r = await self.c.get(f"/api/mail/{mid}/file")
+        self.assertEqual((await r.read(), r.headers["Content-Disposition"]), (b"PK1", "attachment; filename*=UTF-8''bud%22get%20%C3%A9.xlsx"))
+        self.assertEqual((await self.c.get(f"/api/mail/{mid}/file?c=pirate_radio")).status, 404)
+
+    async def test_decide(self):
+        await self.login()
+        pid = self.w.state.add_proposal(self.w.now(), "raise", "teo", json.dumps({"agent_id": "teo", "pct": 5}), "Raise Teo")
+        self.assertEqual((await self.c.post(f"/api/proposal/{pid}", json={"approve": "yes"})).status, 400)
+        self.pc.bot.is_ready = lambda: False
+        self.assertEqual((await self.c.post(f"/api/proposal/{pid}", json={"approve": True})).status, 503)
+        self.assertEqual(self.w.state.proposal(pid)["status"], "pending")
+        self.pc.bot.is_ready = lambda: True
+        r = await self.c.post(f"/api/proposal/{pid}", json={"approve": True})
+        self.assertIn("Approved", (await r.json())["text"])
+        await self.w.drain()
+        self.assertEqual(self.w.state.proposal(pid)["status"], "approved")
+
+    async def test_pause(self):
+        await self.login()
+        await self.c.post("/api/pause", json={"paused": True})
+        self.assertTrue(self.w.paused)
+        self.assertIn("paused", (await (await self.c.get("/api/state")).json())["notice"])
+        await self.c.post("/api/pause", json={"paused": False})
+        self.assertFalse(self.w.paused)
+
+    async def test_start_and_a_port_that_is_taken(self):
+        first = OfficePC(self.pc.bot, PASSWORD, port=0)
+        await first.start()
+        self.assertTrue(self.w.mail.open)
+        port = first._runner.addresses[0][1]
+        self.w.mail.open = False
+        second = OfficePC(self.pc.bot, PASSWORD, port=port)
+        with self.assertLogs("agentco.web", "ERROR"):
+            await second.start()  # logged, not raised: the company opens anyway
+        self.assertFalse(self.w.mail.open)
+        await first.stop()
+
+    def test_needs_a_password(self):
+        with self.assertRaises(ValueError):
+            OfficePC(self.pc.bot, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -25,6 +25,7 @@ from .teams import Teams
 from .agenda import CAL_MODES, CAL_RE, CAL_RULE, DELIVER_LENGTHS, MEETING_LENGTHS, MISS_LENGTHS, Agenda
 from .channels import CHANNEL_MODES, CHANNEL_RE, Channels
 from .feeds import Feeds
+from .mail import MAIL_RULES, VIA_CHAT_RULE, VIA_RE, Mail, via
 from .meetings import MEETING_LENGTHS as LIVE_LENGTHS, MEETING_MODES, MEETING_RE, WRAP_RE, Meetings
 from .reactions import NOTE_RE, REACT_MODES, REACT_RE, Reactions
 from .rituals import RITUAL_RE, Rituals
@@ -174,6 +175,7 @@ class World:
         self.cal = Agenda(self)
         self.meetings = Meetings(self)
         self.teams = Teams(self)
+        self.mail = Mail(self)
         self.hr.sync_roster()  # hires, firings, promotions and raises from earlier runs
         self.feeds = Feeds(self)
         self.rituals = Rituals(self)
@@ -522,7 +524,7 @@ class World:
                 f"({self.s.settings.payroll_stat}). Each person you hire adds to it."
             )
         parts.append(f"COMPANY STATE RIGHT NOW\n{self.stats_line()}")
-        parts.append(RULES)
+        parts.append(MAIL_RULES if mode == "mail" else RULES)
         return "\n\n".join(parts)
 
     def transcript(self, ch: Channel) -> str:
@@ -840,6 +842,7 @@ class World:
             + (f"\n{self.BRIEFING_EXCEPTION}" if mode in BOSS_MODES and not sick else "")
             + (f"\n{self.FILE_RULE}" if mode in BOSS_MODES and not sick and self.send_file and self.s.settings.sheets_enabled else "")
             + (f"\n{self.DOC_RULE}" if mode in BOSS_MODES and not sick and self.send_file and self.s.settings.docs_enabled else "")
+            + (f"\n{VIA_CHAT_RULE}" if mode in BOSS_MODES and not sick and self.send_file and self.mail.open else "")
             + (f"\n{self.DOC_OFFER_RULE}" if not sick and not ch.social and self.doc_offer_open(mode) else "")
             + (f"\n{self.SHARE_RULE}" if mode in BOSS_MODES and not sick and self.share_allowed(mode) else "")
             + (f"\n{self.SHARE_OFFER_RULE}" if mode in SHARE_MODES and not sick and self.share_allowed(mode) and self.rng.random() < self.s.settings.share_chance else "")
@@ -989,6 +992,8 @@ class World:
         for url in URL_RE.findall(text):  # an address nobody gave them is invented
             if url.rstrip(".,!?:;") not in prompt:
                 text = text.replace(url, "")
+        where = via(text, "chat") if mode in BOSS_MODES and self.mail.open else "chat"  # where the boss wants a file
+        text = VIA_RE.sub("", text)
         m = SHEET_RE.search(text)
         sheet_request = m.group(1).strip() if m and mode in BOSS_MODES else None
         cal_markers = [(k, b) for k, b in CAL_RE.findall(text)] if mode in CAL_MODES else []
@@ -1034,7 +1039,7 @@ class World:
         if share and not link and mode in BOSS_MODES:
             await self.say(ch.id, None, f"↳ No fitting {share.group(1).lower()} found.")
         if sheet_request and self.send_file and self.s.settings.sheets_enabled:
-            self.schedule(self._share_sheet(a, ch, sheet_request))
+            self.schedule(self._share_sheet(a, ch, sheet_request, where))
         if meeting:
             cal_markers = [(k, b) for k, b in cal_markers if k.upper() != "EVENT"]  # the same meeting, said twice
             self.schedule(self.meetings.run_request(a, ch, meeting, own=mode == "meeting_idea"))
@@ -1046,7 +1051,7 @@ class World:
                 self.state.put("doc_ts", str(self.now()))
                 day = f"docs:{self.local_now().date().isoformat()}"
                 self.state.put(day, str(int(self.state.get(day, "0")) + 1))
-            self.schedule(self._share_doc(a, ch, doc_request, asked, doc_kind))
+            self.schedule(self._share_doc(a, ch, doc_request, asked, doc_kind, where))
         if chan_requests or ritual_requests:
             self.schedule(self._channel_requests(a, ch, chan_requests, ritual_requests))
         if hr_actions:
@@ -1250,6 +1255,7 @@ class World:
         st = self.s.settings
         phase = self.phase()
         self.meetings.resume()
+        self.mail.step()
         if await self.cal.step():
             return True
         if phase != "night" and await self.rituals.step(phase):
@@ -1270,6 +1276,8 @@ class World:
             if await self.social.step():
                 return True
             if await self.teams.step():
+                return True
+            if await self.mail.idea():
                 return True
             if self.rng.random() < st.event_chance and await self.fire_event() is not None:
                 return True
@@ -1783,9 +1791,33 @@ class World:
             '"items": [...]}, "tables": [...]}'
         )
 
-    async def _share_sheet(self, a: Agent, ch: Channel, request: str) -> None:
+    async def _share_sheet(self, a: Agent, ch: Channel, request: str, where: str = "chat") -> None:
+        """`where` the boss gets it: chat | mail | both."""
         if self.paused:
             return
+        if (made := await self.make_sheet(a, request)) is None:
+            await self._file_failed(a, ch, "Hm, the file didn't come out right. Ask me again in a bit?")
+            return
+        data, filename, blob = made
+        await self._hand_over(a, ch, where, data["title"], filename, blob, f"(shared the file {filename})")
+
+    async def _file_failed(self, a: Agent, ch: Channel, text: str) -> None:
+        note = (await language.labels(self))(text)
+        await self.say(ch.id, a, note)
+        self.state.add_message(ch.id, a.id, a.name, a.role, note, True, ts=self.now())
+
+    async def _hand_over(self, a: Agent, ch: Channel, where: str, title: str, filename: str, blob: bytes, note: str, outside: dict | None = None) -> None:
+        """Give the boss a file where they asked for it."""
+        if where != "chat":
+            self.mail.document(a, title, filename, blob, outside)
+        if where != "mail":
+            await self.send_file(ch.id, a, filename, blob)
+        else:
+            note = f"(mailed the boss {filename})"
+        self.state.add_message(ch.id, a.id, a.name, a.role, note, True, ts=self.now())
+
+    async def make_sheet(self, a: Agent, request: str) -> tuple[dict, str, bytes] | None:
+        """(content, file name, file), or None if the model's answer was no good."""
         data = None
         try:
             raw = await self.complete(self.s.settings.main_model, self.SHEET_SYSTEM, self.sheet_prompt(a, request), 3000)
@@ -1795,10 +1827,7 @@ class World:
         except Exception:
             log.warning("Spreadsheet generation failed", exc_info=True)
         if data is None:
-            note = (await language.labels(self))("Hm, the file didn't come out right. Ask me again in a bit?")
-            await self.say(ch.id, a, note)
-            self.state.add_message(ch.id, a.id, a.name, a.role, note, True, ts=self.now())
-            return
+            return None
         ledger = [
             (datetime.fromtimestamp(r["ts"], self.tz).strftime("%Y-%m-%d %H:%M"), r["stat"], r["delta"], r["new_value"], r["reason"])
             for r in self.state.ledger(100)
@@ -1808,9 +1837,7 @@ class World:
             data, company=self.s.company, author=a.name, role=a.role, when=f"{language.date_text(now, t, True)}, {now:%H:%M}", t=t,
             stats=self.state.stats(), recipient=f"{self.s.player_full_name}, {self.s.player_title}", ongoing=self.ongoing(), ledger=ledger,
         )
-        filename = f"{data['filename']}.xlsx"
-        await self.send_file(ch.id, a, filename, blob)
-        self.state.add_message(ch.id, a.id, a.name, a.role, f"(shared the file {filename})", True, ts=self.now())
+        return data, f"{data['filename']}.xlsx", blob
 
     # --- documents ------------------------------------------------------
     DOC_SYSTEM = "You write documents for a workplace roleplay. Output ONLY a JSON object, no prose."
@@ -1878,10 +1905,20 @@ class World:
             '"tax_percent": 0, "due_days": 30, "filename": "short-name"}. items only for invoices and quotes.'
         )
 
-    async def _share_doc(self, a: Agent, ch: Channel, request: str, asked: bool, kind: str = "doc") -> None:
+    async def _share_doc(self, a: Agent, ch: Channel, request: str, asked: bool, kind: str = "doc", where: str = "chat") -> None:
         await self.sleep(self.rng.uniform(5, 20))  # a person needs a moment to write it
         if self.paused:
             return
+        if (made := await self.make_doc(a, ch, request, kind)) is None:
+            if asked:  # a document nobody asked for just never shows up
+                await self._file_failed(a, ch, "Hm, the document didn't come out right. Ask me again in a bit?")
+            return
+        data, filename, blob = made
+        await self._hand_over(a, ch, where, data["title"], filename, blob, f"(shared the document {filename}: {data['title']})", data if kind == "external" else None)
+        self.remember_doc(a, data, kind)
+
+    async def make_doc(self, a: Agent, ch: Channel, request: str, kind: str) -> tuple[dict, str, bytes] | None:
+        """(content, file name, file), or None if the model's answer was no good."""
         external = kind == "external"
         data = None
         try:
@@ -1896,20 +1933,16 @@ class World:
         except Exception:
             log.warning("Document generation failed", exc_info=True)
         if data is None:
-            if asked:  # a document nobody asked for just never shows up
-                note = (await language.labels(self))("Hm, the document didn't come out right. Ask me again in a bit?")
-                await self.say(ch.id, a, note)
-                self.state.add_message(ch.id, a.id, a.name, a.role, note, True, ts=self.now())
-            return
+            return None
         t, now = await language.labels(self), self.local_now()
         if external:
             blob = build_external_docx(data, self.s.company, self.s.player_full_name, self.s.player_title, language.date_text(now, t), t)
         else:
             blob = build_docx(data, self.s.company, a.name, a.role, f"{language.date_text(now, t, True)}, {now:%H:%M}", self.state.stats(), f"{self.s.player_full_name}, {self.s.player_title}", t)
-        filename = f"{data['filename']}.docx"
-        await self.send_file(ch.id, a, filename, blob)
-        self.state.add_message(ch.id, a.id, a.name, a.role, f"(shared the document {filename}: {data['title']})", True, ts=self.now())
-        if external:  # the office knows what came in, and later documents stay consistent with it
+        return data, f"{data['filename']}.docx", blob
+
+    def remember_doc(self, a: Agent, data: dict, kind: str) -> None:
+        if kind == "external":  # the office knows what came in, and later documents stay consistent with it
             self.state.put("inbox", json.dumps((self.inbox() + [{"ts": self.now(), "kind": data["kind"], "sender": data["sender"], "subject": data["subject"], "reference": data["reference"]}])[-20:]))
             if self.s.settings.memory_enabled:
                 self.state.add_memory("*", f"{data['kind'].title()} from {data['sender']}: {data['subject'] or data['title']}", 2, self.now())

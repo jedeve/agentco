@@ -5,6 +5,10 @@ services:
     env_file: .env            # tokens, API key, and SCENARIO=<which company or companies to run>
     environment:
       TZ: ${TZ:-UTC}
+      PC_BIND: 0.0.0.0        # inside the container; who can reach it is decided by "ports" below
+      PC_PORT: "8420"
+    ports:
+      - "${PC_BIND:-127.0.0.1}:${PC_PORT:-8420}:8420"   # the office PC
     volumes:
       - ./data:/app/data               # saved chat + stats, one .db per company
       - ./scenarios:/app/scenarios:ro  # edit a scenario.yaml, then just restart (no rebuild)
