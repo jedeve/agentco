@@ -1,0 +1,238 @@
+"""SQLite persistence: chat log, company stats, small key/value store.
+One database file per scenario, so a new company idea = a fresh world."""
+from __future__ import annotations
+
+import sqlite3
+import time
+
+
+class State:
+    def __init__(self, path: str = ":memory:"):
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                channel TEXT NOT NULL,
+                author_id TEXT NOT NULL,      -- agent id, 'player' or 'system'
+                author_name TEXT NOT NULL,
+                author_role TEXT NOT NULL,
+                text TEXT NOT NULL,
+                is_agent INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_msg_channel ON messages(channel, id);
+            CREATE TABLE IF NOT EXISTS memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id TEXT NOT NULL,       -- agent id, or '*' for company-wide memories
+                ts REAL NOT NULL,
+                text TEXT NOT NULL,
+                importance INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_mem_agent ON memories(agent_id, id);
+            CREATE TABLE IF NOT EXISTS ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                stat TEXT NOT NULL,
+                delta REAL NOT NULL,
+                new_value REAL NOT NULL,
+                reason TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS stats (key TEXT PRIMARY KEY, value REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS people (
+                id TEXT PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT 'active',   -- active | left
+                salary REAL NOT NULL DEFAULT 0,          -- per year
+                role TEXT,
+                reports_to TEXT,
+                hired_ts REAL NOT NULL,
+                left_ts REAL,
+                left_reason TEXT,
+                last_review_ts REAL,
+                last_raise_ts REAL,
+                rating INTEGER,
+                spec TEXT                                -- JSON of the agent, for people hired while the company runs
+            );
+            CREATE TABLE IF NOT EXISTS reviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                agent_id TEXT NOT NULL,
+                rating INTEGER NOT NULL,
+                strengths TEXT NOT NULL,
+                improve TEXT NOT NULL,
+                recommendation TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS proposals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                kind TEXT NOT NULL,                      -- hire | fire | promote | raise | perk | timeoff
+                agent_id TEXT,
+                payload TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',  -- pending | approved | declined
+                decided_ts REAL
+            );
+            """
+        )
+        self.db.commit()
+
+    # --- messages -----------------------------------------------------
+    def add_message(self, channel, author_id, author_name, author_role, text, is_agent, ts=None):
+        self.db.execute(
+            "INSERT INTO messages(ts,channel,author_id,author_name,author_role,text,is_agent) VALUES(?,?,?,?,?,?,?)",
+            (ts if ts is not None else time.time(), channel, author_id, author_name, author_role, text, int(is_agent)),
+        )
+        self.db.commit()
+
+    def recent(self, channel: str, n: int) -> list[sqlite3.Row]:
+        rows = self.db.execute("SELECT * FROM messages WHERE channel=? ORDER BY id DESC LIMIT ?", (channel, n)).fetchall()
+        return list(reversed(rows))
+
+    def last_message_ts(self, channel: str) -> float | None:
+        row = self.db.execute("SELECT ts FROM messages WHERE channel=? ORDER BY id DESC LIMIT 1", (channel,)).fetchone()
+        return row[0] if row else None
+
+    def last_message_by(self, channel: str, author_id: str) -> float | None:
+        row = self.db.execute("SELECT ts FROM messages WHERE channel=? AND author_id=? ORDER BY id DESC LIMIT 1", (channel, author_id)).fetchone()
+        return row[0] if row else None
+
+    def agent_streak(self, channel: str) -> int:
+        """Agent messages in this channel since the boss last spoke there."""
+        return self.db.execute(
+            """SELECT COUNT(*) FROM messages WHERE channel=? AND is_agent=1 AND id >
+               COALESCE((SELECT MAX(id) FROM messages WHERE channel=? AND author_id='player'),0)""",
+            (channel, channel),
+        ).fetchone()[0]
+
+    def last_agent_speaker(self, channel: str) -> str | None:
+        row = self.db.execute(
+            "SELECT author_id FROM messages WHERE channel=? AND is_agent=1 ORDER BY id DESC LIMIT 1", (channel,)
+        ).fetchone()
+        return row[0] if row else None
+
+    def agent_messages_since(self, ts: float) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM messages WHERE is_agent=1 AND ts>=?", (ts,)).fetchone()[0]
+
+    def messages_after(self, after_id: int, limit: int) -> list[sqlite3.Row]:
+        """The newest `limit` messages with an id above `after_id`, oldest first."""
+        rows = self.db.execute("SELECT * FROM messages WHERE id>? ORDER BY id DESC LIMIT ?", (after_id, limit)).fetchall()
+        return list(reversed(rows))
+
+    def recent_by_author(self, author_id: str, n: int) -> list[sqlite3.Row]:
+        """Newest first."""
+        return self.db.execute("SELECT * FROM messages WHERE author_id=? ORDER BY id DESC LIMIT ?", (author_id, n)).fetchall()
+
+    def messages_by_author_since(self, ts: float) -> dict[str, int]:
+        rows = self.db.execute("SELECT author_id, COUNT(*) FROM messages WHERE is_agent=1 AND ts>=? GROUP BY author_id", (ts,)).fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    # --- HR: people, reviews, proposals ---------------------------------
+    PERSON_COLS = {"status", "salary", "role", "reports_to", "left_ts", "left_reason", "last_review_ts", "last_raise_ts", "rating"}
+
+    def ensure_person(self, pid: str, hired_ts: float, salary: float = 0.0, role: str | None = None,
+                      reports_to: str | None = None, spec: str | None = None) -> None:
+        self.db.execute(
+            "INSERT OR IGNORE INTO people(id,hired_ts,salary,role,reports_to,spec) VALUES(?,?,?,?,?,?)",
+            (pid, hired_ts, salary, role, reports_to, spec),
+        )
+        self.db.commit()
+
+    def update_person(self, pid: str, **fields) -> None:
+        bad = set(fields) - self.PERSON_COLS
+        if bad or not fields:
+            raise ValueError(f"cannot update {sorted(bad) or 'nothing'}")
+        sets = ",".join(f"{k}=?" for k in fields)
+        self.db.execute(f"UPDATE people SET {sets} WHERE id=?", (*fields.values(), pid))
+        self.db.commit()
+
+    def person(self, pid: str) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM people WHERE id=?", (pid,)).fetchone()
+
+    def people(self) -> list[sqlite3.Row]:
+        return self.db.execute("SELECT * FROM people ORDER BY hired_ts, rowid").fetchall()
+
+    def add_review(self, ts: float, agent_id: str, rating: int, strengths: str, improve: str, recommendation: str) -> int:
+        cur = self.db.execute(
+            "INSERT INTO reviews(ts,agent_id,rating,strengths,improve,recommendation) VALUES(?,?,?,?,?,?)",
+            (ts, agent_id, rating, strengths, improve, recommendation),
+        )
+        self.db.commit()
+        return cur.lastrowid
+
+    def reviews(self, agent_id: str, limit: int = 5) -> list[sqlite3.Row]:
+        """Newest first."""
+        return self.db.execute("SELECT * FROM reviews WHERE agent_id=? ORDER BY id DESC LIMIT ?", (agent_id, limit)).fetchall()
+
+    def add_proposal(self, ts: float, kind: str, agent_id: str | None, payload: str, summary: str) -> int:
+        cur = self.db.execute(
+            "INSERT INTO proposals(ts,kind,agent_id,payload,summary) VALUES(?,?,?,?,?)", (ts, kind, agent_id, payload, summary)
+        )
+        self.db.commit()
+        return cur.lastrowid
+
+    def proposal(self, pid: int) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM proposals WHERE id=?", (pid,)).fetchone()
+
+    def pending_proposals(self) -> list[sqlite3.Row]:
+        return self.db.execute("SELECT * FROM proposals WHERE status='pending' ORDER BY id").fetchall()
+
+    def decide_proposal(self, pid: int, status: str, ts: float) -> bool:
+        cur = self.db.execute("UPDATE proposals SET status=?, decided_ts=? WHERE id=? AND status='pending'", (status, ts, pid))
+        self.db.commit()
+        return cur.rowcount == 1
+
+    # --- memories -----------------------------------------------------
+    def add_memory(self, agent_id: str, text: str, importance: int = 2, ts: float | None = None, keep: int = 80) -> bool:
+        text = text.strip()
+        dupes = self.db.execute("SELECT text FROM memories WHERE agent_id=? ORDER BY id DESC LIMIT 20", (agent_id,)).fetchall()
+        if not text or any(r[0].lower() == text.lower() for r in dupes):
+            return False
+        self.db.execute(
+            "INSERT INTO memories(agent_id,ts,text,importance) VALUES(?,?,?,?)",
+            (agent_id, ts if ts is not None else time.time(), text, max(1, min(3, int(importance)))),
+        )
+        excess = self.db.execute("SELECT COUNT(*) FROM memories WHERE agent_id=?", (agent_id,)).fetchone()[0] - keep
+        if excess > 0:  # forget the oldest of the least important
+            self.db.execute(
+                "DELETE FROM memories WHERE id IN (SELECT id FROM memories WHERE agent_id=? ORDER BY importance ASC, id ASC LIMIT ?)",
+                (agent_id, excess),
+            )
+        self.db.commit()
+        return True
+
+    def memories(self, agent_id: str, limit: int = 40) -> list[sqlite3.Row]:
+        """Newest first."""
+        return self.db.execute("SELECT * FROM memories WHERE agent_id=? ORDER BY id DESC LIMIT ?", (agent_id, limit)).fetchall()
+
+    # --- ledger: every change to a stat, so spreadsheets can show real history -------
+    def add_ledger(self, ts: float, stat: str, delta: float, new_value: float, reason: str) -> None:
+        self.db.execute("INSERT INTO ledger(ts,stat,delta,new_value,reason) VALUES(?,?,?,?,?)", (ts, stat, delta, new_value, reason))
+        self.db.commit()
+
+    def ledger(self, limit: int = 100) -> list[sqlite3.Row]:
+        """Newest first."""
+        return self.db.execute("SELECT * FROM ledger ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+    # --- stats --------------------------------------------------------
+    def init_stats(self, initial: dict[str, float]) -> None:
+        for k, v in initial.items():
+            self.db.execute("INSERT OR IGNORE INTO stats(key,value) VALUES(?,?)", (k, v))
+        self.db.commit()
+
+    def stats(self) -> dict[str, float]:
+        return {r["key"]: r["value"] for r in self.db.execute("SELECT key,value FROM stats ORDER BY rowid")}
+
+    def set_stat(self, key: str, value: float) -> None:
+        self.db.execute("INSERT INTO stats(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+        self.db.commit()
+
+    # --- kv -----------------------------------------------------------
+    def get(self, key: str, default: str | None = None) -> str | None:
+        row = self.db.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        return row[0] if row else default
+
+    def put(self, key: str, value: str) -> None:
+        self.db.execute("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+        self.db.commit()

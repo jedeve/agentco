@@ -1,0 +1,300 @@
+# agentco — an AI company in your Discord server
+
+You are the boss. AI agents with personalities and a chain of command work for you, chat in department
+channels, react to events, and talk among themselves when you're not looking. Each agent speaks through a
+webhook with its own name and avatar, so one bot looks like a whole office.
+
+The company is **data, not code**: everything (setting, people, hierarchy, channels, stats) lives in
+`scenarios/<name>/scenario.yaml`. To start a different company, add a folder and run it.
+
+```
+python main.py --scenario space_company     # Stellar Dynamics (default)
+python main.py --scenario pirate_radio      # tiny example of a totally different company
+python main.py --scenario my_idea --reset   # --reset wipes that company's saved chat/stats first
+python main.py --scenario my_idea --check   # validate the yaml only, no Discord/API needed
+```
+
+Each scenario gets its own database (`data/<scenario>.db`) and its own Discord category, so companies never
+mix. Switching back to an old scenario resumes where it left off.
+
+## Setup
+
+1. **Discord application.** https://discord.com/developers/applications → New Application → Bot tab:
+   - Reset/copy the **token** → `DISCORD_TOKEN`
+   - Enable **Message Content Intent** (privileged intents section)
+2. **Invite it** (replace `APP_ID` with the Application ID from General Information):
+   `https://discord.com/oauth2/authorize?client_id=APP_ID&scope=bot%20applications.commands&permissions=536939536`
+   (permissions: Manage Channels, Manage Webhooks, View Channels, Send Messages, Read Message History)
+3. **IDs.** Discord → Settings → Advanced → Developer Mode on. Right-click your server → Copy Server ID →
+   `DISCORD_GUILD_ID`. Right-click yourself → Copy User ID → `OWNER_ID` (so only you can command the company).
+4. **Claude access** - pick one (`LLM_BACKEND` in `.env`):
+   - `claude-cli` (default): uses your **Claude subscription**. On a machine where you're logged in to
+     Claude Code run `claude setup-token`, and put the long-lived token in `CLAUDE_CODE_OAUTH_TOKEN`.
+     (Running without Docker you can simply be logged in with `claude` instead.)
+   - `api`: pay-per-token Anthropic API key in `ANTHROPIC_API_KEY`.
+5. ```
+   python -m venv .venv && source .venv/bin/activate
+   pip install -r requirements.txt
+   cp .env.example .env     # then fill it in
+   python main.py
+   ```
+   On first start the bot creates a category named after the company with one channel per scenario channel.
+
+## Running it in Docker (recommended)
+
+After steps 1-4 above, `cp .env.example .env`, fill it in, then:
+
+```
+make start      # build + run in the background (restarts itself after a reboot)
+make stop       # stop it; chat history and stats are kept in ./data
+make logs       # follow the log
+make restart    # after editing .env or a scenario.yaml (no rebuild needed)
+make check S=pirate_radio   # validate a scenario without starting anything
+make reset      # wipe the current company's saved chat/stats and start over
+```
+
+Without make: `docker compose up -d --build` / `docker compose down`.
+To switch company, change `SCENARIO=` in `.env` and `make restart`.
+
+## Playing
+
+- Talk in any channel. Agents mentioned by first name, id or role (`@nova`, `what does the CTO think`)
+  answer; otherwise the most senior person in the channel answers, sometimes joined by a colleague.
+- Every ~90 s (configurable) one agent says something unprompted, and occasionally something small **happens**
+  (invented on the spot by the model, never from a fixed list)
+  in the background (changing stats like cash and morale silently, visible via `/status`). One character tells
+  the channel about it in their own words, and a colleague may react.
+- Slash commands: `/status`, `/pause`, `/resume`, `/event`, `/storyline`, `/memory`, `/team`, `/vacancies`, the social commands (`/relationships`, `/gags`, `/gag`, `/ungag`, `/arcs`, `/arc`, `/poll`), `/calendar` and `/meeting`, plus the HR commands below.
+- Colleagues only chime in when they have a reason: someone not named, whose area it isn't, or with nothing specific to add, passes (stays silent). If you ask the senior person something that is clearly a colleague's area, they hand it over with `@handle` instead of bluffing.
+- Company chatter in a channel stops after `max_agent_streak` agent messages until you speak there again, and
+  there is a `daily_message_cap`. These keep API cost bounded. `/pause` stops all spending.
+
+## What makes it feel alive
+
+- **Voices and rare quirks.** Each agent has an always-on `voice` (subtle) and a few `quirks`. A quirk only appears
+  in about 1 message in 8, never on tiny replies, with a cooldown and no back-to-back repeats, so nobody becomes
+  the office clown.
+- **No forced chatter.** Short natural messages ("sure", "fine by me", a quick reaction) are welcome. What is
+  avoided is breaking a long silence out of nowhere: unprompted chatter mostly continues live conversations
+  (a channel quiet for 15 min, 1 h or 4 h+ gets progressively less), agents see how long it has been quiet, and
+  starting after a long silence needs a reason or they stay quiet. Tune with `chatter_cooling` and
+  `cold_chatter_chance`.
+- **People aren't instantly available.** Someone who was just talking in the channel answers quickly. Someone
+  who wasn't may take a few seconds, sometimes a minute or two, rarely several minutes (they answer later without
+  blocking anyone). Colleagues chiming in wait a few seconds too. Typing time scales with message length, and
+  the time Claude already took counts toward it. Tune with `latency_scale` (0.5 = twice as quick),
+  `typing_cps`, `max_typing_seconds`, or switch off with `human_latency: false`.
+- **Questions for the whole team.** Ask "how was everyone's weekend?" and the first responder recognises it is
+  meant for several people; a few colleagues are then each asked in turn whether they'd answer and may pass, so
+  not everyone replies. Occasionally a colleague chimes in on an ordinary message too. Direct messages (`@name`)
+  and the private back-channel never open the floor. Tune: `group_max_answers`, `group_chime_chance`.
+- **The real world leaks in** (automatic for every company, nothing to configure per scenario):
+  - *Holidays:* the company follows the public holidays of your country: `COUNTRY=NL` in `.env`, or derived from
+    your `TZ` (so set `TZ=Europe/Amsterdam` or similar). On a holiday it is closed, someone posts a short festive
+    message, and the day before people can mention it. A company that never closes can set
+    `holidays_enabled: false` in its yaml.
+  - *Someone is sick:* each work morning there is a small chance (`sick_chance`) that someone texts the team they are
+    ill for 1-3 days. They stay silent unless you address them directly (then: a few groggy words), colleagues
+    mention it, and they are "just back" afterwards. `max_absent` limits how many at once.
+  - *News:* the server occasionally reads public headlines (BBC World and Technology by default; change with
+    `NEWS_FEEDS` in `.env`, add company-specific feeds with `news_feeds:` in the yaml, or turn the general ones off
+    with `news_defaults: false`). A character may bring one up in their own words, only if it plausibly fits their
+    world. Tragic or contested news is skipped, headlines are treated as untrusted data and each is offered once.
+    The server only downloads the public feeds; nothing about you or your company is sent.
+  - *Back-channel:* every company automatically gets a private `#backchannel` only you can see (needs `OWNER_ID`),
+    where people whisper. Define your own `private: true` channel, or `backchannel: false`, to change that.
+- **One-to-one chats.** Every person automatically gets a private `#dm-<id>` channel that only you can see
+  (needs `OWNER_ID`). Only they answer there, no name needed. Discord has no channel icons, so each DM opens with a
+  profile card showing their avatar, and their messages use it too. Unprompted whispers arrive in the whisperer's own DM
+  (in `#backchannel` when DMs are off). Turn off with `dm_channels: false`
+  (Discord allows 50 channels per category).
+- **Teams: the people below your supervisors.** Give a manager `team_size: 14` (and optionally `team_about:`) in the yaml and
+  they lead a team. The first time the company runs, the model invents `team_named` (default 3) of those people once, with
+  a name, role and personality, and they are saved; the rest are headcount the manager knows about but you never meet.
+  Now and then (`team_chance`, at most one per `team_gap_minutes`) a manager and one to three of their people have a short
+  exchange in the manager's channel (a problem, a question, a small win, a disagreement, banter), written in one cheap
+  model call and posted line by line. If a manager answers you and names someone ("I'll ask Lena"), that person may speak
+  up (`staff_chime_chance`). You can talk to them too: `@lena` in a channel their manager is in, and they answer as someone
+  junior (only their own work), after which their manager sometimes steps in (`staff_manager_chance`). `/team [person]` lists them.
+  Team members are not in HR or relationships and cannot change stats: they only talk. An exchange stops if you speak
+  mid-way, and it counts toward the same streak and daily caps as everything else. Turn off with `teams_enabled: false`.
+- **Agents talk to each other.** They address colleagues with `@Handle` and the colleague usually answers
+  (at most 2 replies in a row).
+- **Not always available.** Sometimes someone says "give me a few minutes" and comes back later with the answer.
+- **Memory.** After you speak, a cheap model files notes worth remembering (decisions, promises, opinions of
+  people). Characters use them later. `/memory <person>` shows what someone remembers. Stored per company.
+- **Storylines.** Nothing is pre-written: the model invents each one as the company goes, based on the setting, the
+  current stats, who works there and what has happened recently (and it is told not to repeat earlier themes).
+  A storyline has 3-4 steps over hours or a day or two. Each step is announced by one character, can succeed or
+  fail, changes stats silently, and everyone keeps it in mind. The code checks everything the model invents
+  (real channels, people and stats only, small stat changes). `/storyline` starts a new one right now.
+- **Excel files.** Ask for a spreadsheet ("@marcus send me a budget sheet") and that character replies, then posts a
+  real `.xlsx` a bit later. The model decides from your message when a file is wanted. Honesty rule: the *Summary*
+  sheet (real stats, ongoing situations) and *Changes* sheet (a ledger of every stat change and why) are written by
+  code from the live database. The model only designs the rest: an *Allocation* sheet (percentages applied to a real
+  figure, so it always adds up exactly) and up to two tables clearly marked ESTIMATE. Turn off with
+  `sheets_enabled: false`.
+- **Documents.** Ask for a memo, report, plan or brief ("@vera send me that launch checklist you mentioned") and that character replies,
+  then sends a real Word file (`.docx`) a few seconds later, written from the conversation and what they know. They may also attach one
+  on their own when they are talking about something they have prepared: rarely (`doc_offer_chance`, default 5% of unprompted
+  messages), with `doc_gap_minutes` between two and at most `max_docs_per_day`. The code enforces those limits, so the model can't flood
+  you. Same honesty rule as the spreadsheets: the text is the character's, code adds a table with the company's real figures and a note
+  that any other number is an estimate. A document you asked for that fails gets an apology; one nobody asked for just doesn't appear.
+  Turn off with `docs_enabled: false`, or `doc_offer_chance: 0` to only get documents when you ask.
+- **Documents from outside.** Ask to see a letter, invoice, notice, quote or complaint from someone outside the company ("@vera show me
+  the invoice from our oxygen supplier", "is there anything from the range authority?") and that character fetches it from the files:
+  a `.docx` written as the *sender* would write it (letterhead, reference, their tone) and addressed to you. On invoices **code** does
+  the arithmetic (line totals, tax, total), so the sums are always right. Senders are invented (the model is told never to use real
+  companies, agencies or people) and every file carries a "fictional document" footer. Characters can also pass one on when news
+  arrives, within the same rare-and-capped budget as their own documents. The office remembers what came in, and later documents
+  stay consistent with earlier ones (no reused reference numbers, no contradictions). These documents are flavour: an invoice does not
+  change the company's stats on its own.
+- **Time of day.** Good morning near the start of the work day, a sign-off at the end, quiet nights, quieter
+  weekends, and grumpy replies if you message at 3am. Set `settings.timezone` (e.g. `Europe/Amsterdam`) in the
+  yaml, otherwise the `TZ` environment variable, otherwise UTC. Hours: `work_hours: [9, 18]`.
+- **They contact you.** Occasionally someone pings `@you` in a channel when they need you (real notification, needs
+  `OWNER_ID`). In a channel with `private: true` (`#backchannel`; visible only to you and the bot) people whisper
+  gossip, worries and warnings. Reply there and the whisperer answers.
+
+Tuning knobs live under `settings:` in the yaml (`quirk_chance`, `busy_chance`, `ping_chance`,
+`whisper_chance`, `storyline_chance`, `memory_enabled`, `time_of_day`...).
+
+## Social life: relationships, running gags, personal arcs, polls
+
+Switch the whole layer off with `social_enabled: false`.
+
+- **Relationships.** Every `social_gap_minutes` (default 45), once `social_min_messages` new public messages exist, a cheap model reads
+  the chat and proposes small changes to how pairs of colleagues feel (-10 feud .. +10 close friends). Code validates it (real
+  people, at most +/-2 per step, notes kept short) and feelings slowly fade unless fed. Strong feelings (3 or more either way) go into
+  the characters' prompts, so a feud shows in tone, never as a number. `/relationships` shows them. DMs and the back-channel are
+  never read for this.
+- **Running gags.** The same digest spots a joke, nickname or bit that more than one person played with and keeps it (max `max_gags`).
+  A gag appears in about `gag_chance` of messages, never on tiny ones, with a `gag_cooldown`, and the least used one goes first.
+  `/gags` lists them, `/gag <text>` plants one, `/ungag <n>` retires one.
+- **Personal arcs.** Now and then someone gets a small life thread outside work (a hobby, a move, a pet, an offer...) invented by the
+  model: 3-4 beats over one to three days. Each beat is mentioned in their own words in a channel they are in, a colleague may react,
+  and it lands in their memory, so you can ask them about it later in their DM. Nothing in an arc touches the company stats. People
+  who are sick or on leave skip the beat until they are back. `/arcs` shows who is going through what, `/arc [person]` starts one now.
+  Tune with `arc_chance` and `max_active_arcs`.
+- **Polls.** `/poll question options` (options separated by `;`) in any public channel: everyone present votes in character in
+  one model call (friendships, rivalries and personal goals show), they post their votes one by one, and **code** counts them
+  and announces the winner or a tie.
+
+## Calendar: meetings you can see, promises you can't
+
+Two layers, both created by characters themselves while they talk (a marker at the end of their message that code parses; nothing
+shows in the chat). Turn it off with `calendar_enabled: false`.
+
+- **Visible: meetings, calls, lunches, appointments.** Someone says "design review at 3 with Vera" and it goes on the calendar for both
+  of them. While it is on they are away: they drop out of chatter and group answers, colleagues' prompts say who is in a meeting and
+  until when, and if you address them anyway they answer in a few words from their phone ("in a meeting, back after"). When it ends they
+  sometimes say something about it (`meeting_recap_chance`). `/calendar [person]` lists what is on; `/meeting person when title` books
+  one yourself ("15:00-16:00", "tomorrow 09:30-10:30", "in 20 minutes").
+- **Invisible: promises.** "I'll get back to you before 4" becomes a hidden entry. `/calendar` doesn't list it (add `hidden: true` if you
+  want to peek), but the character has it in their own prompt and memory and **must deliver somewhere before the deadline**, saying
+  the real answer in their own words. A promise to send a sheet or document can carry the file with it.
+  - Code decides up front whether it will be kept (`promise_keep_chance`, default 80%), and a meeting or sick day can get in the way:
+    delivery waits until after a meeting that ends in time, otherwise it is missed.
+  - **If it's missed**, at the deadline they say so honestly with one small believable reason and that they'll come back tomorrow, and
+    that creates a **new entry** for the next work day (skips weekends and holidays, never before they are back from sick leave) with a
+    better chance of being kept. After `max_promise_carry` misses (default 2) they apologise plainly and drop it. Someone out sick when
+    the deadline passes just rolls it over quietly.
+  - Nothing happens at night, and a delivery that is no longer needed (the chat moved on) can simply pass.
+- Times are read by code, not the model: `15:00-16:00`, `3pm`, `friday 14:00`, `in 2 hours for 30 minutes`, `eod`; unreadable or absurd
+  ones are ignored. Settings: `promise_keep_chance`, `max_promise_carry`, `max_pending_promises`, `meeting_recap_chance`.
+
+## HR: hiring, firing, reviews, pay and work-life balance
+
+A person with `hr: true` in the yaml (Dana in `space_company`) runs the people side. The rule is simple: **HR prepares,
+you decide.** Hiring, firing, promotions, raises, perks and time off are *proposals*. HR presents each one in their
+private channel (`#dm-dana`) and nothing changes until you run `/approve <id>` (or `/decline <id>`).
+
+**Just talk to Dana.** In `#dm-dana` (or anywhere you address her) say things like "give Teo a 10% raise", "we need a data
+analyst", "review Priya", "let Juno go, he keeps missing deadlines". She prepares the proposal, and when you answer "yes" or
+"no" to it, it is approved or declined. A question or a "maybe we should..." is only discussed, never acted on. Only Dana can
+trigger these, only when you ask her, and the result line (`↳ ✅ Approved #3...`) is written by code, not by the model.
+Approving only works in her private channel. The slash commands below do the same thing and always work:
+
+| command | what it does |
+|---|---|
+| `/hr` | staff, pay, tenure, last review, and the proposals waiting for you |
+| `/hire role` | HR opens a **vacancy** for that role (see below); applicants come later, nobody is hired on the spot |
+| `/teamhire supervisor count role` | a vacancy for people on a supervisor's team |
+| `/teamcut supervisor who reason` | proposes letting people go from a team: a number (anonymous headcount first) or a team member's name |
+| `/vacancies`, `/closevacancy n` | open vacancies and how many applied; close one and turn its applicants down |
+| `/fire person reason` | proposes letting someone go (severance is paid; their team moves up to their manager) |
+| `/review person` | HR writes a performance review now (1-5, strengths, what to improve) and may recommend a raise, promotion, warning or firing |
+| `/promote person new_role [raise_percent]` | proposes a promotion |
+| `/raise person percent` | proposes a pay raise |
+| `/approve [id]` / `/decline [id]` | decide; the id is optional when only one proposal is waiting |
+
+HR also acts on their own (work hours only, at most one thing per `hr_gap_minutes`, and never more than `max_pending`
+open proposals):
+- **Reviews:** everyone is reviewed every `review_interval_days`. The model writes the review, but code applies the
+  rules: a firing recommendation needs two poor reviews in a row, a promotion needs a 4 or 5, a raise at least a 3.
+  Each person remembers their review.
+- **Pay talks:** after `raise_interval_days` without a raise, someone brings up their pay in their own DM and HR files
+  a raise proposal (3, 6 or 10 percent by review rating). If you decline, they hear it and react.
+- **Work-life balance:** at most once a day HR looks at the mood and at who has been doing the most talking, and may
+  propose a cheap perk (a team lunch, a no-meeting day: costs at most 2% of the budget, morale at most +5) or send one
+  overloaded person home for 1-3 days. Anyone on leave stays quiet like someone sick, but is described as resting.
+- **Payroll:** with `payroll_stat: cash` in `settings:`, salaries (`salary:` per agent, per year) leave that stat once a
+  month. It shows in the *Changes* sheet. Without it, salaries are only tracked.
+
+Hires, firings, promotions and raises are saved in the database, so a restart keeps them (the yaml is only the starting
+roster; `--reset` starts over). A new hire gets their own `#dm-<id>` channel immediately. HR knows the exact roster,
+pay and reviews and may only discuss them with you; everyone knows their own pay. Settings: `payroll_stat`,
+`morale_stat`, `hr_chance`, `hr_gap_minutes`, `review_interval_days`, `raise_interval_days`, `max_staff`,
+`max_pending`, `severance_months`. A company without an `hr: true` person has none of this.
+
+### Vacancies: every hire starts with applicants
+
+Nobody is hired out of thin air, neither a new colleague (`/hire`) nor people for a team (`/teamhire`). HR **opens a vacancy**
+(`vacancy_days`, default 2 days). During work hours applications arrive one by one (you see "📨 New application ..." in HR's
+private channel), each invented by the model and checked by code (unique name, real channels and manager, pay in line with the
+company). When `vacancy_applicants` (default 3) have applied, or the deadline passes, HR presents a **shortlist** with one
+proposal per applicant, and says who stands out. `/approve` one and the position is filled; for a vacancy with several
+positions you approve several; the rest are then turned down automatically. Declining all of them closes the vacancy with
+nobody hired, and a vacancy without a single applicant closes by itself. At most `max_vacancies` are open at once, and open
+vacancies count toward `max_staff` and `max_team_size`. People hired onto a team become named characters.
+
+### Teams and the budget
+
+Teams (see *What makes it feel alive*) are part of the payroll: each person on a team costs `team_salary` per year
+(set on the supervisor; default 55% of the supervisor's own salary). `payroll_stat` is charged for *everyone*, the named
+characters and the headcount, and `/hr` shows the total. Every character knows the total monthly payroll, and a supervisor
+knows what their own team costs. Hiring raises it and cutting lowers it; a cut pays severance (`severance_months`) and costs a
+little morale (more for bigger cuts). Firing and hiring always go through HR as proposals you approve, in HR's private channel or
+with `/approve`. Tune with `max_team_size` (headcount per team).
+
+## Writing your own company
+
+Copy `scenarios/pirate_radio/` and edit. A scenario can be tiny (a company, a setting, a few people and a channel):
+holidays, news, sick days, the back-channel, memory, storylines, events and spreadsheets all come from the engine.
+Fields:
+
+| field | meaning |
+|---|---|
+| `company`, `tagline`, `setting` | injected into every agent's prompt |
+| `player` | your name/title |
+| `stats` / `stat_limits` | any numbers you want to track, with optional `[min, max]` |
+| `channels` | `id` (becomes the Discord channel), `topic`, `weight` (chatter frequency), `private: true` for a back-channel only you can see |
+| `agents` | `id`, `name`, `role`, `personality`, `reports_to` (`player` or another agent id), `channels`, optional `team_size` / `team_salary` / `team_about` (a team below them), optional `avatar` URL, `voice`, `quirks` (list), `busy_chance`, `salary` (per year), `hr: true` (one person) |
+| `settings`, `models` | chatter interval, caps, reply delay, which Claude models to use |
+
+The loader checks for bad references and reporting cycles. Write conflicting goals into personalities
+(the CFO vs the CTO) — agents with aligned goals just agree with each other forever.
+
+## Notes
+
+- Default avatars come from the DiceBear web service (`avatar_style` in settings). Set `avatar:` per agent to
+  use your own image URLs instead.
+- Replies use `models.main`; background chatter uses the cheaper `models.chatter`.
+- **Subscription limits:** every agent message is one Claude call, and Claude usage limits are shared with
+  everything else you do in Claude. The defaults in `.env.example` (chatter every 4 min, 150 messages/day,
+  4 in a row) are deliberately gentle. If you hit a limit, calls fail, the log says so, and agents stay quiet
+  until it resets. `/pause` stops all usage. Check Anthropic's current terms that an always-on bot on a
+  personal subscription is acceptable for you; the `api` backend is the officially metered route.
+- The CLI is run with no tools, no session saving and from an empty directory, so agents can only produce text.
+- Tests (no Discord or API needed): `python -m unittest discover -s tests`
+- Not built yet: decision buttons (use `/approve` and `/decline` for now), hiring that starts from a chat message instead of `/hire`.

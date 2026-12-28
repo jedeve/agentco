@@ -1,0 +1,10 @@
+services:
+  agentco:
+    build: .
+    restart: unless-stopped
+    env_file: .env            # tokens, API key, and SCENARIO=<which company to run>
+    environment:
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ./data:/app/data               # saved chat + stats, one .db per company
+      - ./scenarios:/app/scenarios:ro  # edit a scenario.yaml, then just restart (no rebuild)

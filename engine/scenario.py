@@ -1,0 +1,331 @@
+"""Scenario loading. A scenario is a folder containing scenario.yaml that fully
+describes a company: setting, channels, agents, hierarchy and stats. Events and storylines are invented by the model as it runs.
+Nothing else in the engine knows anything about space (or pirates)."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+PLAYER = "player"
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+
+class ScenarioError(ValueError):
+    pass
+
+
+@dataclass
+class Agent:
+    id: str
+    name: str
+    role: str
+    personality: str
+    reports_to: str = PLAYER
+    channels: list[str] = field(default_factory=list)
+    avatar: str | None = None
+    voice: str = ""  # always-on writing style (mild, so it never gets tiring)
+    quirks: list[str] = field(default_factory=list)  # rare flourishes, used occasionally with a cooldown
+    busy_chance: float | None = None  # chance they stall before answering the boss; None = global setting
+    salary: float = 0.0  # per year, in the unit of the payroll stat; 0 = unpaid/unknown
+    hr: bool = False  # this person runs HR: hiring, reviews, raises, wellbeing (see engine/hr.py)
+    team_size: int = 0  # people on this person's team below them (see engine/teams.py); 0 = no team
+    team_salary: float = 0.0  # yearly pay of one team member (everyone on the team costs this); 0 = 55% of this person's salary
+    team_about: str = ""  # optional: what the team does, to help the model invent fitting people
+    rank: int = 1  # 1 = reports directly to the player; computed on load
+
+    @property
+    def handle(self) -> str:
+        """Short name other characters use with @ (a quoted nickname wins)."""
+        m = re.search(r'"([^"]+)"', self.name)
+        if m:
+            return m.group(1)
+        toks = [t for t in self.name.split() if not t.endswith(".")] or [self.name]
+        if len(toks) > 1 and toks[0].isupper() and len(toks[0]) <= 3:
+            return toks[1]
+        return toks[0]
+
+    def aliases(self) -> list[str]:
+        """Lowercase strings that count as 'mentioning' this agent."""
+        out = {self.id.lower(), self.role.lower()}
+        if self.hr:
+            out.add("hr")
+        for tok in self.name.split():
+            if len(tok) >= 3 and not tok.endswith("."):
+                out.add(tok.strip('"\'').lower())
+        return sorted(out)
+
+
+@dataclass
+class Channel:
+    id: str
+    topic: str = ""
+    weight: float = 1.0  # how often background chatter happens here
+    private: bool = False  # back-channel: only you see it; agents whisper to you there
+    agent: str | None = None  # set for a one-to-one DM channel with that agent
+
+
+@dataclass
+class Settings:
+    chatter_interval_seconds: float = 90
+    max_history: int = 15
+    max_agent_streak: int = 6  # agent msgs in a channel with no boss message before it goes quiet
+    daily_message_cap: int = 300
+    event_chance: float = 0.08
+    reply_delay: tuple[float, float] = (0.5, 2.0)  # "reading" pause before the typing indicator starts
+    typing_cps: float = 8.0  # simulated typing speed, characters per second
+    max_typing_seconds: float = 10.0
+    # people are not instantly available: someone who was not just in the conversation may take a while to notice
+    human_latency: bool = True
+    latency_scale: float = 1.0  # 0.5 = twice as quick, 2 = twice as slow
+    max_briefing_chars: int = 1500  # limit for reports you explicitly ask for (Discord max is 2000)
+    max_chars: int = 350  # replies longer than this are trimmed to the last full sentence that fits
+    max_tokens: int = 250
+    main_model: str = "claude-sonnet-5-5"  # replies to the boss
+    chatter_model: str = "claude-haiku-5-5"  # background agent-to-agent chatter
+    avatar_style: str = "personas"  # dicebear style used when an agent has no avatar
+    # voice and quirks
+    quirk_chance: float = 0.12  # chance a message carries a quirk (never on tiny messages)
+    quirk_cooldown: int = 4  # an agent's messages that must pass between two quirks
+    # agents talking to each other
+    group_max_answers: int = 3  # colleagues asked when you address the whole team (each may pass)
+    group_chime_chance: float = 0.15  # chance a colleague chimes in on an ordinary, unaddressed message
+    followup_chance: float = 0.7  # an @mentioned colleague answers
+    max_chain: int = 2  # max colleague-to-colleague replies in a row
+    chatter_cooling: bool = True  # unprompted chatter mostly continues live conversations
+    cold_chatter_chance: float = 0.1  # relative chance to start talking in a channel that has been silent for hours
+    pass_backoff_minutes: tuple[float, float] = (8.0, 25.0)  # after nobody had anything to say in a channel
+    # not always instantly available
+    busy_chance: float = 0.10
+    callback_delay_seconds: tuple[float, float] = (90.0, 300.0)
+    # memory
+    memory_enabled: bool = True
+    memory_recent: int = 5  # recent memories shown to an agent...
+    memory_important: int = 4  # ...plus this many of the most important older ones
+    # time of day
+    time_of_day: bool = True
+    timezone: str = ""  # IANA name; empty = the TZ environment variable, else UTC
+    work_hours: tuple[float, float] = (9.0, 18.0)
+    # agents reaching out to you
+    ping_chance: float = 0.05  # per scheduler tick, during work hours
+    whisper_chance: float = 0.03  # per tick, needs a channel with private: true
+    ping_gap_minutes: float = 90
+    # storylines
+    storyline_chance: float = 0.05  # per scheduler tick, during work hours
+    max_active_storylines: int = 1
+    # the real world
+    country: str = ""  # ISO code (NL, US, GB...). Empty: COUNTRY in .env, else derived from the timezone
+    holidays_enabled: bool = True  # every company follows public holidays; set false for one that never closes
+    dm_channels: bool = True  # every person gets a private one-to-one channel (#dm-<id>) with you
+    backchannel: bool = True  # every company gets a private channel where people whisper to you
+    sick_chance: float = 0.03  # per person per work day
+    max_absent: int = 1
+    news_defaults: bool = True  # also use the general feeds from NEWS_FEEDS in .env (or the built-in ones)
+    news_feeds: list = field(default_factory=list)  # extra public RSS/Atom URLs for this company
+    news_chance: float = 0.04  # per scheduler tick, during work hours
+    news_gap_minutes: float = 120
+    # HR (only when an agent has `hr: true`)
+    payroll_stat: str = ""  # stat that salaries are paid from, once a month ("" = salaries are not charged)
+    morale_stat: str = "morale"  # stat that perks, firings and time off nudge, if it exists
+    hr_chance: float = 0.06  # per scheduler tick, during work hours (HR acts on their own)
+    hr_gap_minutes: float = 180  # minimum time between two things HR starts on their own
+    review_interval_days: float = 14  # each person gets a performance review this often
+    raise_interval_days: float = 60  # after this long without a raise, a person may ask about pay
+    max_staff: int = 15  # hiring stops here
+    max_pending: int = 4  # open proposals waiting for your decision; HR stops suggesting beyond this
+    severance_months: float = 1.0  # paid out of the payroll stat when someone is let go
+    # social layer: relationships, running gags, personal arcs (engine/social.py)
+    social_enabled: bool = True  # master switch for the digest (relationships + gags) and personal arcs
+    social_gap_minutes: float = 45  # minimum time between two reads of the chat for relationships and gags
+    social_min_messages: int = 8  # new public messages needed before the chat is read again
+    gag_chance: float = 0.08  # chance a message carries a running gag (never on tiny messages)
+    gag_cooldown: int = 6  # messages that must pass between two gags
+    max_gags: int = 6
+    arc_chance: float = 0.04  # per scheduler tick, during work hours
+    max_active_arcs: int = 2
+    # teams: the people below your supervisors (engine/teams.py)
+    teams_enabled: bool = True  # managers with `team_size` get a team that talks with them
+    team_named: int = 3  # how many people per team get a name and personality (the rest are headcount)
+    team_chance: float = 0.12  # per scheduler tick, during work hours: a manager and their people have a short exchange
+    team_gap_minutes: float = 25  # minimum time between two such exchanges
+    team_max_lines: int = 5  # messages in one exchange
+    staff_chime_chance: float = 0.5  # a manager names someone on their team: chance that person answers
+    staff_manager_chance: float = 0.5  # you talk to someone's team member: chance their manager steps in afterwards
+    # calendar (engine/agenda.py): visible meetings and invisible promises
+    calendar_enabled: bool = True
+    promise_keep_chance: float = 0.8  # chance a promise ("I'll get back to you before 4") is delivered in time; a miss rolls to the next work day
+    max_promise_carry: int = 2  # how many times a missed promise is rescheduled before they give up and apologise
+    max_pending_promises: int = 3  # open promises per person
+    meeting_recap_chance: float = 0.35  # chance someone says something about a meeting when it ends
+    max_team_size: int = 40  # headcount limit per team
+    # vacancies: every hire starts as a vacancy that applicants answer over the next days (engine/vacancies.py)
+    vacancy_days: float = 2.0  # how long applications stay open
+    vacancy_applicants: int = 3  # applicants HR collects before presenting a shortlist
+    max_vacancies: int = 3  # open at the same time
+    # files
+    sheets_enabled: bool = True  # agents can share Excel files when you ask for one
+    docs_enabled: bool = True  # agents can share Word documents (memos, reports, plans) when you ask, or when they feel like it
+    doc_offer_chance: float = 0.05  # chance an unprompted message offers to attach a document (0 = only when you ask)
+    doc_gap_minutes: float = 180  # minimum time between two documents nobody asked for
+    max_docs_per_day: int = 3  # unprompted documents per day
+
+
+@dataclass
+class Scenario:
+    key: str  # folder name, also used for the database file name
+    company: str
+    tagline: str
+    setting: str
+    player_name: str
+    player_title: str
+    settings: Settings
+    channels: list[Channel]
+    agents: list[Agent]
+    stats: dict[str, float]
+    stat_limits: dict[str, tuple[float, float]]
+
+    def channel(self, cid: str) -> Channel | None:
+        return next((c for c in self.channels if c.id == cid), None)
+
+    def agent(self, aid: str) -> Agent | None:
+        return next((a for a in self.agents if a.id == aid), None)
+
+    def members(self, cid: str) -> list[Agent]:
+        return [a for a in self.agents if cid in a.channels]
+
+    def reports_of(self, aid: str) -> list[Agent]:
+        return [a for a in self.agents if a.reports_to == aid]
+
+
+def compute_ranks(agents: list[Agent]) -> None:
+    """rank = depth in the chain of command (1 = reports to the player), with a cycle guard."""
+    by_id = {a.id: a for a in agents}
+    for a in agents:
+        depth, cur, seen = 1, a, {a.id}
+        while cur.reports_to != PLAYER:
+            cur = by_id[cur.reports_to]
+            if cur.id in seen:
+                raise ScenarioError(f"reporting cycle involving '{a.id}'")
+            seen.add(cur.id)
+            depth += 1
+        a.rank = depth
+
+
+def add_dm_channel(channels: list[Channel], a: Agent) -> Channel:
+    """Give an agent a private one-to-one channel with the player."""
+    cid = f"dm-{a.id}"
+    if cid in {c.id for c in channels}:
+        raise ScenarioError(f"channel id '{cid}' clashes with the DM channel of agent {a.id}")
+    ch = Channel(cid, f"Private one-to-one chat with {a.name}, {a.role}.", 0.0, True, agent=a.id)
+    channels.append(ch)
+    a.channels.append(cid)
+    return ch
+
+
+def _req(d: dict, key: str, where: str):
+    if key not in d or d[key] in (None, ""):
+        raise ScenarioError(f"{where}: missing required field '{key}'")
+    return d[key]
+
+
+def load_scenario(path: str | Path) -> Scenario:
+    path = Path(path)
+    file = path / "scenario.yaml" if path.is_dir() else path
+    if not file.exists():
+        raise ScenarioError(f"No scenario.yaml at {file}")
+    raw = yaml.safe_load(file.read_text(encoding="utf-8")) or {}
+    key = file.parent.name
+
+    player = raw.get("player") or {}
+    s_raw = dict(raw.get("settings") or {})
+    defaults = Settings()
+    for k, v in list(s_raw.items()):
+        if isinstance(getattr(defaults, k, None), tuple):
+            s_raw[k] = tuple(float(x) for x in v)
+    models = raw.get("models") or {}
+    if "main" in models:
+        s_raw["main_model"] = models["main"]
+    if "chatter" in models:
+        s_raw["chatter_model"] = models["chatter"]
+    unknown = set(s_raw) - set(Settings.__dataclass_fields__)
+    if unknown:
+        raise ScenarioError(f"settings: unknown keys {sorted(unknown)}")
+    settings = Settings(**s_raw)
+
+    channels = []
+    for c in raw.get("channels") or []:
+        cid = str(_req(c, "id", "channel"))
+        if not ID_RE.match(cid):
+            raise ScenarioError(f"channel id '{cid}' must be lowercase letters/digits/-/_")
+        channels.append(Channel(cid, c.get("topic", ""), float(c.get("weight", 1.0)), bool(c.get("private", False))))
+    if not channels:
+        raise ScenarioError("scenario needs at least one channel")
+    if len({c.id for c in channels}) != len(channels):
+        raise ScenarioError("duplicate channel ids")
+
+    agents = []
+    for a in raw.get("agents") or []:
+        aid = str(_req(a, "id", "agent"))
+        if not ID_RE.match(aid) or aid == PLAYER:
+            raise ScenarioError(f"agent id '{aid}' is invalid or reserved")
+        agents.append(
+            Agent(
+                id=aid,
+                name=_req(a, "name", f"agent {aid}"),
+                role=_req(a, "role", f"agent {aid}"),
+                personality=str(_req(a, "personality", f"agent {aid}")).strip(),
+                reports_to=str(a.get("reports_to", PLAYER)),
+                channels=list(a.get("channels") or []),
+                avatar=a.get("avatar"),
+                voice=str(a.get("voice", "")).strip(),
+                quirks=[str(q) for q in (a.get("quirks") or [])],
+                busy_chance=float(a["busy_chance"]) if a.get("busy_chance") is not None else None,
+                salary=float(a.get("salary", 0) or 0),
+                hr=bool(a.get("hr", False)),
+                team_size=max(0, int(a.get("team_size", 0) or 0)),
+                team_salary=max(0.0, float(a.get("team_salary", 0) or 0)),
+                team_about=str(a.get("team_about", "") or "").strip(),
+            )
+        )
+    if not agents:
+        raise ScenarioError("scenario needs at least one agent")
+    ids = {a.id for a in agents}
+    if len(ids) != len(agents):
+        raise ScenarioError("duplicate agent ids")
+
+    if settings.backchannel and not any(c.private for c in channels) and "backchannel" not in {c.id for c in channels}:
+        channels.append(Channel("backchannel", "Private. Only you can see this. People tell you things they won't say in front of the team.", 0.0, True))
+        for a in agents:
+            a.channels.append("backchannel")
+    if settings.dm_channels:
+        for a in agents:
+            add_dm_channel(channels, a)
+    chan_ids = {c.id for c in channels}
+    for a in agents:
+        if a.reports_to != PLAYER and a.reports_to not in ids:
+            raise ScenarioError(f"agent {a.id}: reports_to '{a.reports_to}' is not an agent")
+        for ch in a.channels:
+            if ch not in chan_ids:
+                raise ScenarioError(f"agent {a.id}: unknown channel '{ch}'")
+    compute_ranks(agents)
+    if settings.payroll_stat and settings.payroll_stat not in (raw.get("stats") or {}):
+        raise ScenarioError(f"settings.payroll_stat '{settings.payroll_stat}' is not one of the stats")
+
+    stats = {str(k): float(v) for k, v in (raw.get("stats") or {}).items()}
+    limits = {str(k): (float(v[0]), float(v[1])) for k, v in (raw.get("stat_limits") or {}).items()}
+
+    return Scenario(
+        key=key,
+        company=str(_req(raw, "company", "scenario")),
+        tagline=str(raw.get("tagline", "")),
+        setting=str(_req(raw, "setting", "scenario")).strip(),
+        player_name=str(player.get("name", "Boss")),
+        player_title=str(player.get("title", "Founder & CEO")),
+        settings=settings,
+        channels=channels,
+        agents=agents,
+        stats=stats,
+        stat_limits=limits,
+    )

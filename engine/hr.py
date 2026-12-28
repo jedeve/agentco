@@ -1,0 +1,1098 @@
+"""HR desk: hiring, firing, performance reviews, promotions, pay and work-life balance.
+
+The split is the same as everywhere else in the engine: the model invents people and writes the words, code owns
+the numbers, the rules and the state. Every consequential change (hire, fire, promotion, raise, perk, time off)
+is a *proposal* that waits for you: `/approve <id>` or `/decline <id>`. Nothing happens to anyone before that.
+Discord-free, so it is testable."""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import statistics
+from datetime import datetime, timedelta
+from datetime import time as dtime
+from typing import TYPE_CHECKING
+
+from .vacancies import Vacancies
+from .scenario import ID_RE, PLAYER, Agent, Channel, ScenarioError, add_dm_channel, compute_ranks
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .world import World
+
+log = logging.getLogger("agentco.hr")
+
+DAY = 86400
+HR_MODES = {"hr_post", "welcome", "paytalk", "farewell", "news", "teamnews"}
+
+# (weight, instruction) per mode, merged into World.LENGTHS
+HR_LENGTHS = {
+    "hr_post": [
+        (45, "SHORT: two short sentences."),
+        (45, "MEDIUM: three short sentences."),
+        (10, "LONGER: four short sentences, because there is a lot to say."),
+    ],
+    "welcome": [
+        (40, "MEDIUM: two or three short sentences."),
+        (60, "LONGER: three or four short sentences."),
+    ],
+    "paytalk": [
+        (40, "SHORT: one or two short sentences."),
+        (60, "MEDIUM: two or three short sentences."),
+    ],
+    "farewell": [
+        (50, "SHORT: one or two short sentences."),
+        (50, "MEDIUM: two or three short sentences."),
+    ],
+    "teamnews": [
+        (50, "SHORT: one or two short sentences."),
+        (50, "MEDIUM: two or three short sentences."),
+    ],
+    "news": [
+        (35, "TINY: 1-6 words, a reaction."),
+        (50, "SHORT: exactly one short sentence."),
+        (15, "MEDIUM: two short sentences."),
+    ],
+}
+
+HIRE_SYSTEM = "You invent one job candidate for a workplace roleplay. Output ONLY a JSON object, no prose."
+REVIEW_SYSTEM = "You write a fair, specific performance review for a character in a workplace roleplay. Output ONLY a JSON object, no prose."
+WELLBEING_SYSTEM = "You are an HR manager deciding whether the team needs a morale perk or someone needs time off. Output ONLY a JSON object, no prose."
+
+ACTION_RE = re.compile(r"\[\[\s*HR\s*:\s*(.*?)\]\]", re.I | re.S)
+
+ACTION_RULE = (
+    "ACTIONS: you can act on the boss's request by ending your reply with one marker per action (at most 2), after your normal "
+    "reply: [[HR: hire | what kind of person]] (opens a vacancy; applicants come later)  "
+    "[[HR: teamhire | supervisor id | how many | what kind of people]] (people for a team; also a vacancy)  "
+    "[[HR: teamcut | supervisor id | how many, or a team member's name | reason]]  [[HR: fire | person id | reason]]  [[HR: review | person id]]  "
+    "[[HR: promote | person id | new role | raise percent or 0]]  [[HR: raise | person id | percent]]  "
+    "[[HR: approve | proposal number]]  [[HR: decline | proposal number]]. "
+    "Add a marker ONLY when the boss's LAST message clearly asks for that. A question, a doubt or a 'maybe we should' is not a request: "
+    "talk it through instead. Nobody is hired on the spot: a hire request only opens a vacancy that applicants answer over the next "
+    "days, then you bring a shortlist. approve/decline only when the boss clearly says yes or no to that specific waiting proposal "
+    "(see PROPOSALS WAITING). hire/fire/review/promote/raise only prepare a proposal for the boss to confirm, so say you will "
+    "prepare it, never that it is done. Never mention the marker."
+)
+
+HR_RULES = (
+    "HR RULES\n"
+    "- You prepare things; only the boss decides. Hiring, firing, promotions, raises, perks and time off happen ONLY when the boss "
+    "runs /approve on a proposal. Never say something has been done unless a proposal was approved in the chat.\n"
+    "- When the boss asks for one of these, you prepare a proposal; when they then say yes or no to it, it is carried out or dropped.\n"
+    "- Nobody is hired out of thin air: every hire starts as a vacancy, applicants arrive over the following days, you present a "
+    "shortlist, and the boss picks.\n"
+    "- Use only the facts and numbers given to you (the roster, pay, reviews, proposals). Never invent a salary, rating or date.\n"
+    "- Keep people's pay and reviews confidential: you discuss them with the boss, not in public channels."
+)
+
+PAY_BANDS = {3: 3, 4: 6, 5: 10}  # review rating -> suggested raise in percent
+
+
+class HRError(Exception):
+    """A proposal that can no longer be carried out (the person left, the roster is full...)."""
+
+
+def agent_spec(a: Agent) -> dict:
+    return {
+        "id": a.id, "name": a.name, "role": a.role, "personality": a.personality, "reports_to": a.reports_to,
+        "channels": [c for c in a.channels if not c.startswith("dm-")], "voice": a.voice, "quirks": a.quirks,
+        "salary": a.salary, "avatar": a.avatar,
+    }
+
+
+def agent_from_spec(d: dict) -> Agent:
+    return Agent(
+        id=d["id"], name=d["name"], role=d["role"], personality=d["personality"], reports_to=d.get("reports_to") or PLAYER,
+        channels=list(d.get("channels") or []), avatar=d.get("avatar"), voice=d.get("voice", ""),
+        quirks=list(d.get("quirks") or []), salary=float(d.get("salary") or 0),
+    )
+
+
+def parse_json(raw: str) -> dict | None:
+    start, end = raw.find("{"), raw.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        d = json.loads(raw[start : end + 1])
+    except ValueError:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def money(v: float) -> str:
+    return f"{v:,.0f}"
+
+
+class HRDesk:
+    def __init__(self, world: "World"):
+        self.w = world
+        self.s = world.s
+        self.state = world.state
+        self.vac = Vacancies(self)
+
+    # --- who is HR ------------------------------------------------------
+    @property
+    def agent(self) -> Agent | None:
+        return next((a for a in self.s.agents if a.hr), None)
+
+    @property
+    def enabled(self) -> bool:
+        return self.agent is not None
+
+    def find(self, text: str) -> Agent | None:
+        """An agent by exact id, otherwise by a name or role the text mentions (only if it is unambiguous)."""
+        text = (text or "").strip().lower()
+        if (a := self.s.agent(text)):
+            return a
+        hits = self.w.mentioned(self.s.agents, text)
+        return hits[0] if len(hits) == 1 else None
+
+    def dm(self, a: Agent | None = None) -> Channel | None:
+        """The private channel with this person (default HR). Without DMs it falls back to a private back-channel,
+        and only as a last resort to a public one: pay and reviews must not land in front of the whole company."""
+        a = a or self.agent
+        dm = self.s.channel(f"dm-{a.id}") if a else None
+        if dm:
+            return dm
+        private = [c for c in self.s.channels if c.private and not c.agent and self.s.members(c.id)]
+        return (private[0] if private else None) or self.announce_channel()
+
+    def announce_channel(self) -> Channel | None:
+        """Where company-wide people news is shared: the public channel HR is in that has the most people."""
+        hr = self.agent
+        public = [c for c in self.s.channels if not c.private and self.s.members(c.id)]
+        mine = [c for c in public if hr and c.id in hr.channels]
+        pool = mine or public
+        return max(pool, key=lambda c: len(self.s.members(c.id)), default=None)
+
+    # --- roster: applying what the database says on top of the yaml --------
+    def sync_roster(self) -> None:
+        """Called once at start. The yaml is the starting roster; hires, firings, promotions and raises live in the
+        database, so a restart keeps them."""
+        now = self.w.now()
+        for a in self.s.agents:
+            self.state.ensure_person(a.id, now, a.salary)
+        for r in self.state.people():
+            a = self.s.agent(r["id"])
+            if r["status"] == "left":
+                if a:
+                    self.s.agents.remove(a)
+                self.s.channels = [c for c in self.s.channels if c.agent != r["id"]]
+                continue
+            if a is None and r["spec"]:
+                a = agent_from_spec(json.loads(r["spec"]))
+                self.s.agents.append(a)
+                if self.s.settings.dm_channels:
+                    add_dm_channel(self.s.channels, a)
+            if a is None:
+                continue
+            if r["role"]:
+                a.role = r["role"]
+            if r["reports_to"]:
+                a.reports_to = r["reports_to"]
+            if r["last_raise_ts"] is None:  # never raised: the yaml (or the hire's offer) is still the truth
+                if abs(a.salary - r["salary"]) > 1e-9:
+                    self.state.update_person(a.id, salary=a.salary)
+            else:
+                a.salary = r["salary"]
+        ids = {a.id for a in self.s.agents}
+        for a in self.s.agents:
+            if a.reports_to != PLAYER and a.reports_to not in ids:
+                a.reports_to = PLAYER
+        compute_ranks(self.s.agents)
+
+    # --- facts ----------------------------------------------------------
+    def tenure_days(self, aid: str) -> int:
+        r = self.state.person(aid)
+        return int((self.w.now() - r["hired_ts"]) / DAY) if r else 0
+
+    def monthly_payroll(self) -> float:
+        """Everyone on the payroll: the named characters and the people on their teams."""
+        return (sum(a.salary for a in self.s.agents) + self.w.teams.payroll_yearly()) / 12
+
+    def _age(self, ts: float | None, never: str = "never") -> str:
+        from .world import fmt_dur
+
+        return never if ts is None else f"{fmt_dur(self.w.now() - ts)} ago"
+
+    def person_line(self, a: Agent) -> str:
+        r = self.state.person(a.id)
+        rating = f"{r['rating']}/5 ({self._age(r['last_review_ts'])})" if r and r["rating"] else "not reviewed yet"
+        raised = self._age(r["last_raise_ts"], "no raise yet") if r else "?"
+        up = self.s.agent(a.reports_to)
+        return (
+            f"{a.name} ({a.role}; reports to {up.name if up else 'the boss'}): salary {money(a.salary)}/year, "
+            f"{self.tenure_days(a.id)} days here, review {rating}, last raise: {raised}"
+        )
+
+    def prompt_section(self, a: Agent) -> str:
+        """Extra system-prompt text: everyone knows their own pay; HR knows the whole roster."""
+        r = self.state.person(a.id)
+        out = []
+        if r and (a.salary > 0 or r["rating"]):
+            bits = []
+            if a.salary > 0:
+                bits.append(f"Your salary is {money(a.salary)} per year; last raise: {self._age(r['last_raise_ts'], 'none since you joined')}.")
+            if r["rating"]:
+                bits.append(f"Your latest performance review gave you {r['rating']}/5.")
+            out.append("YOUR PAY AND REVIEWS (private; mention only when it is relevant)\n" + " ".join(bits))
+        if a.hr:
+            roster = "\n".join(f"- {self.person_line(m)}" for m in self.s.agents if m.id != a.id)
+            pending = "\n".join(f"- #{p['id']}: {p['summary']}" for p in self.state.pending_proposals()) or "- none"
+            pay = f" Monthly payroll: {money(self.monthly_payroll())}." if self.s.settings.payroll_stat else ""
+            teams = self.w.teams
+            tl = "\n".join(
+                f"- {m.name}'s team: {teams.size(m)} people at {money(teams.pay(m))}/year each; id {m.id}" for m in teams.managers()
+            ) if self.s.settings.teams_enabled else ""
+            roster += ("\nTEAMS BELOW THEM (headcount is part of the payroll)\n" + tl) if tl else ""
+            roster += f"\nVACANCIES\n{self.vac.text()}"
+            out.append(f"THE ROSTER (confidential, exact)\n{roster}\n{pay}\nPROPOSALS WAITING FOR THE BOSS\n{pending}\n\n{HR_RULES}")
+        return "\n\n".join(out)
+
+    def task_text(self, a: Agent, mode: str, subject: str | None) -> str:
+        from .world import MUST
+
+        if mode == "hr_post":
+            return (
+                f"You are the HR person. Tell the right people the following in your own words, using ONLY the facts here "
+                f"(no new numbers, names or reasons):\n{subject}\nBe professional but human and stay in character.{MUST}"
+            )
+        if mode == "welcome":
+            return (
+                f"It is your first day at {self.s.company} and HR just announced you. Introduce yourself to the team in your own voice: "
+                f"your name, your role, a little about your background and what you'll be working on ({subject}). "
+                f"Say it the way a real new colleague would, a bit nervous or confident as suits you, not like a CV. "
+                f"Don't invent employers or credentials beyond what your personality suggests.{MUST}"
+            )
+        if mode == "paytalk":
+            return (
+                f"You want to talk to the boss about your pay. Facts: {subject}\nRaise it privately and in character (hopeful, "
+                f"awkward, blunt, or businesslike, whatever fits you). Don't demand a number.{MUST}"
+            )
+        if mode == "farewell":
+            return (
+                f"The boss has decided to let you go. {subject}\nWrite your last private message to the boss, in character "
+                f"(dignified, bitter, stunned, relieved...). No threats.{MUST}"
+            )
+        if mode == "teamnews":
+            return f"Something happened on your team. Tell the channel in your own words, using ONLY these facts (no new names or numbers): {subject}{MUST}"
+        if mode == "news":
+            return f"News about you, privately from HR/the boss: {subject}\nReact in your own voice.{MUST}"
+        raise KeyError(mode)
+
+    # --- money ----------------------------------------------------------
+    async def payroll_step(self) -> None:
+        """Once a month the salaries leave the payroll stat. Silent; the Changes ledger shows it."""
+        stat = self.s.settings.payroll_stat
+        if not stat:
+            return
+        t = self.w.local_now()
+        key = f"payroll:{t:%Y-%m}"
+        if self.state.get(key) is not None:
+            return
+        self.state.put(key, "1")
+        total = round(self.monthly_payroll())
+        if total > 0:
+            self.w.apply_effects({stat: -total}, f"Payroll for {t:%B %Y}")
+
+    def _pay_stat(self) -> str | None:
+        stat = self.s.settings.payroll_stat
+        return stat if stat in self.state.stats() else None
+
+    # --- proposals --------------------------------------------------------
+    def pending_for(self, kind: str, agent_id: str | None) -> dict | None:
+        return next((p for p in self.state.pending_proposals() if p["kind"] == kind and p["agent_id"] == agent_id), None)
+
+    async def propose(self, kind: str, agent_id: str | None, payload: dict, summary: str, facts: str, auto: bool = False) -> int | None:
+        """File a proposal and have HR present it in their private channel with you. Autonomous ones respect max_pending."""
+        if auto and len(self.state.pending_proposals()) >= self.s.settings.max_pending:
+            return None
+        pid = self.state.add_proposal(self.w.now(), kind, agent_id, json.dumps(payload), summary)
+        self.w.schedule(self._present(pid, summary, facts))
+        return pid
+
+    async def _present(self, pid: int, summary: str, facts: str) -> None:
+        hr, ch = self.agent, self.dm()
+        if not (hr and ch):
+            return
+        async with self.w.locks[ch.id]:
+            if not self.w.paused:
+                await self.w.speak(hr, ch, "hr_post", subject=f"{facts}\nIt is waiting for the boss's decision.")
+            note = f"📋 **Proposal #{pid}**: {summary}\nSay yes or no here, or use `/approve {pid}` / `/decline {pid}`."
+            await self.w.say(ch.id, None, note)
+            self.state.add_message(ch.id, "system", "HR", "system", f"Proposal #{pid} ({summary}) is waiting for the boss's decision.", False, ts=self.w.now())
+
+    def resolve_pending(self, pid: int | None) -> tuple[int | None, str]:
+        """Which proposal does /approve mean? The given one, or the only one waiting."""
+        pending = self.state.pending_proposals()
+        if pid is not None:
+            return pid, ""
+        if not pending:
+            return None, "Nothing is waiting for a decision."
+        if len(pending) > 1:
+            return None, "Several proposals are waiting, say which:\n" + "\n".join(f"#{p['id']}: {p['summary']}" for p in pending)
+        return pending[0]["id"], ""
+
+    def decide(self, pid: int, approve: bool) -> str:
+        """Carry out or drop a proposal. State changes happen right now; the talking (announcements, reactions) is scheduled."""
+        row = self.state.proposal(pid)
+        if row is None:
+            return f"There is no proposal #{pid}."
+        if row["status"] != "pending":
+            return f"Proposal #{pid} was already {row['status']}."
+        p = json.loads(row["payload"])
+        if not approve:
+            self.state.decide_proposal(pid, "declined", self.w.now())
+            if (coro := self._declined(row["kind"], p)):
+                self.w.schedule(coro)
+            return f"Declined #{pid}: {row['summary']}" + self.vac.on_decision(p, False)
+        try:
+            after = getattr(self, f"_do_{row['kind']}")(p)
+        except HRError as e:
+            self.state.decide_proposal(pid, "declined", self.w.now())
+            return f"Could not carry out #{pid}, so it was dropped: {e}" + self.vac.on_decision(p, False)
+        self.state.decide_proposal(pid, "approved", self.w.now())
+        if after:
+            self.w.schedule(after)
+        return f"Approved #{pid}: {row['summary']}" + self.vac.on_decision(p, True)
+
+    # --- carrying out approved proposals ------------------------------------
+    def _person(self, p: dict) -> Agent:
+        a = self.s.agent(p.get("agent_id", ""))
+        if a is None:
+            raise HRError("that person no longer works here")
+        return a
+
+    def _do_hire(self, p: dict):
+        if self.s.agent(p["id"]) or self.state.person(p["id"]):
+            raise HRError(f"the id '{p['id']}' is already taken")
+        if len(self.s.agents) >= self.s.settings.max_staff:
+            raise HRError(f"the company is at its limit of {self.s.settings.max_staff} people")
+        a = agent_from_spec(p)
+        a.channels = [c for c in a.channels if (ch := self.s.channel(c)) and not ch.private]
+        self.state.ensure_person(a.id, self.w.now(), a.salary, spec=json.dumps(agent_spec(a)))
+        self.s.agents.append(a)
+        if self.s.settings.dm_channels:
+            add_dm_channel(self.s.channels, a)
+        try:
+            compute_ranks(self.s.agents)
+        except ScenarioError as e:  # cannot happen for a new leaf, but never leave the roster broken
+            self.s.agents.remove(a)
+            raise HRError(str(e))
+        if self.s.settings.memory_enabled:
+            self.state.add_memory("*", f"{a.name} joined as {a.role}.", 2, self.w.now())
+        up = self.s.agent(a.reports_to)
+        facts = f"{a.name} has joined today as {a.role}, reporting to {up.name if up else 'the boss'}. Welcome them to the team."
+        intro = f"you are the new {a.role} and report to {up.name if up else 'the boss'}"
+        return self._after_hire(a, facts, intro)
+
+    async def _after_hire(self, a: Agent, facts: str, intro: str) -> None:
+        if self.w.roster_changed:
+            await self.w.roster_changed()
+        ch = self.announce_channel()
+        if ch and ch.id in a.channels:
+            await self._moment(ch, facts, person=a, person_mode="welcome", person_subject=intro, reactors=2, chance=0.85)
+
+    def _do_fire(self, p: dict):
+        a = self._person(p)
+        if a.hr:
+            raise HRError("HR cannot be let go")
+        reason = str(p.get("reason") or "no reason given")
+        dm = self.s.channel(f"dm-{a.id}")
+        stat = self._pay_stat()
+        severance = round(a.salary / 12 * self.s.settings.severance_months) if stat else 0
+        for r in self.s.reports_of(a.id):  # their team moves up to their manager
+            r.reports_to = a.reports_to
+            self.state.update_person(r.id, reports_to=a.reports_to)
+        self.state.update_person(a.id, status="left", left_ts=self.w.now(), left_reason=reason)
+        self.s.agents.remove(a)
+        self.s.channels = [c for c in self.s.channels if c.agent != a.id]
+        compute_ranks(self.s.agents)
+        effects: dict[str, float] = {}
+        if stat and severance:
+            effects[stat] = -severance
+        morale = self.s.settings.morale_stat
+        if morale in self.state.stats():
+            effects.update(self.w.clamp_effects({morale: -3}))
+        if effects:
+            self.w.apply_effects(effects, f"{a.name} was let go (severance and fallout)")
+        if self.s.settings.memory_enabled:
+            self.state.add_memory("*", f"{a.name} ({a.role}) was let go. Reason: {reason}", 3, self.w.now())
+        return self._after_fire(a, reason, dm)
+
+    async def _after_fire(self, a: Agent, reason: str, dm: Channel | None) -> None:
+        if dm and not self.w.paused:
+            async with self.w.locks[dm.id]:
+                await self.w.speak(a, dm, "farewell", subject=f"The reason given: {reason}")
+        ch = self.announce_channel()
+        if ch:
+            await self._moment(ch, f"{a.name} ({a.role}) has left the company as of today. Keep it short and respectful; do not discuss why.")
+
+    def _do_promote(self, p: dict):
+        a = self._person(p)
+        old_role, old_boss, old_salary = a.role, a.reports_to, a.salary
+        a.role = p["new_role"]
+        boss = p.get("new_reports_to")
+        if boss and (boss == PLAYER or (self.s.agent(boss) and boss != a.id)):
+            a.reports_to = boss
+        try:
+            compute_ranks(self.s.agents)
+        except ScenarioError:
+            a.role, a.reports_to = old_role, old_boss
+            compute_ranks(self.s.agents)
+            raise HRError("that change would create a reporting loop")
+        pct = float(p.get("raise_pct") or 0)
+        if pct > 0:
+            a.salary = round(a.salary * (1 + pct / 100))
+            self.state.update_person(a.id, salary=a.salary, last_raise_ts=self.w.now())
+        self.state.update_person(a.id, role=a.role, reports_to=a.reports_to)
+        if self.s.settings.memory_enabled:
+            self.state.add_memory(a.id, f"Promoted from {old_role} to {a.role}." + (f" Salary now {money(a.salary)}." if pct > 0 else ""), 3, self.w.now())
+        pay = f" Their pay goes from {money(old_salary)} to {money(a.salary)} a year (private)." if pct > 0 else ""
+        facts = f"{a.name} has been promoted from {old_role} to {a.role}. Congratulate them publicly (do not mention pay)."
+        return self._after_promote(a, facts, f"You have been promoted to {a.role}.{pay}")
+
+    async def _after_promote(self, a: Agent, facts: str, private: str) -> None:
+        ch = self.announce_channel()
+        if ch:
+            await self._moment(ch, facts, person=a if ch.id in a.channels else None, person_mode="react")
+        await self._news(a, private)
+
+    def _do_raise(self, p: dict):
+        a = self._person(p)
+        old = a.salary
+        new = round(old * (1 + float(p["pct"]) / 100))
+        a.salary = new
+        self.state.update_person(a.id, salary=new, last_raise_ts=self.w.now())
+        if self.s.settings.memory_enabled:
+            self.state.add_memory(a.id, f"Got a raise: salary {money(old)} to {money(new)} a year.", 2, self.w.now())
+        return self._news(a, f"Your raise was approved: salary goes from {money(old)} to {money(new)} a year.")
+
+    def _do_timeoff(self, p: dict):
+        a = self._person(p)
+        if self.w.absence(a.id):
+            raise HRError(f"{a.name} is already out")
+        days = max(1, min(3, int(p["days"])))
+        t = self.w.local_now()
+        end = datetime.combine(t.date() + timedelta(days=days), dtime(0), self.w.tz)
+        self.state.put(f"absent:{a.id}", json.dumps({"reason": "leave", "since": self.w.now(), "until": end.timestamp(), "days": days}))
+        morale = self.s.settings.morale_stat
+        if morale in self.state.stats():
+            self.w.apply_effects(self.w.clamp_effects({morale: 2}), f"{a.name} was sent home to rest")
+        if self.s.settings.memory_enabled:
+            self.state.add_memory(a.id, f"HR sent me home for {days} day{'s' if days != 1 else ''} to rest.", 2, self.w.now())
+        ch = self.announce_channel()
+        facts = f"{a.name} is taking {days} day{'s' if days != 1 else ''} off to recharge. Say who is covering only if the chat says so."
+        return self._moment(ch, facts) if ch else None
+
+    def _do_perk(self, p: dict):
+        stat, cost = self._pay_stat(), float(p.get("cost") or 0)
+        effects: dict[str, float] = {}
+        if cost > 0:
+            if not stat:
+                raise HRError("there is no budget stat to pay for it")
+            if self.state.stats().get(stat, 0) < cost:
+                raise HRError("there is not enough money for it")
+            effects[stat] = -round(cost)
+        morale = self.s.settings.morale_stat
+        if morale in self.state.stats():
+            effects.update(self.w.clamp_effects({morale: float(p.get("morale") or 0)}))
+        if effects:
+            self.w.apply_effects(effects, f"Perk: {p['title']}")
+        if self.s.settings.memory_enabled:
+            self.state.add_memory("*", f"HR arranged: {p['title']}.", 2, self.w.now())
+        ch = self.announce_channel()
+        facts = f"The boss approved a perk for everyone: {p['title']}. {p.get('description', '')}".strip()
+        return self._moment(ch, facts) if ch else None
+
+    def _declined(self, kind: str, p: dict):
+        if kind in ("raise", "promote") and (a := self.s.agent(p.get("agent_id", ""))):
+            what = "a raise" if kind == "raise" else f"a promotion to {p['new_role']}"
+            return self._news(a, f"Your request for {what} was not approved this time.")
+        return None
+
+    # --- talking ------------------------------------------------------------------
+    async def _news(self, a: Agent, subject: str) -> None:
+        dm = self.dm(a)
+        if dm and dm.agent == a.id and not self.w.paused:
+            async with self.w.locks[dm.id]:
+                await self.w.speak(a, dm, "news", subject=subject)
+
+    async def _moment(self, ch: Channel, facts: str, person: Agent | None = None, person_mode: str = "react",
+                      person_subject: str | None = None, reactors: int = 1, chance: float = 0.6) -> None:
+        """HR tells the channel, the person involved answers, and sometimes colleagues chime in (a new hire gets welcomed)."""
+        hr = self.agent
+        if not (hr and ch) or self.w.paused:
+            return
+        async with self.w.locks[ch.id]:
+            if not self.w.absence(hr.id):
+                await self.w.speak(hr, ch, "hr_post", subject=facts)
+            if person and not self.w.absence(person.id):
+                await self.w.speak(person, ch, person_mode, subject=person_subject)
+            others = [m for m in self.w.present(self.s.members(ch.id)) if m.id not in (hr.id, person.id if person else "")]
+            self.w.rng.shuffle(others)
+            for i, other in enumerate(others[:reactors]):
+                if self.w.rng.random() < (chance if i == 0 else chance / 2):
+                    await self.w.speak(other, ch, "react")
+
+    # --- hiring ---------------------------------------------------------------------
+    def _alias_clash(self, cand: Agent) -> bool:
+        mine = {x for x in cand.aliases() if x != cand.role.lower() and x != "hr"}
+        return any(mine & set(o.aliases()) for o in self.s.agents)
+
+    def sanitize_candidate(self, d, role_hint: str) -> dict | None:
+        """Everything the model invents about a candidate is checked: real channels and managers only, a unique
+        id and name, and a salary in line with what the company already pays."""
+        if not isinstance(d, dict):
+            return None
+        name = " ".join(str(d.get("name", "")).split())[:40]
+        role = " ".join(str(d.get("role", "") or role_hint).split())[:60]
+        personality = " ".join(str(d.get("personality", "")).split())[:700]
+        if len(name) < 3 or any(ch.isdigit() for ch in name) or not role or len(personality) < 40:
+            return None
+        cid = re.sub(r"[^a-z0-9]", "", str(d.get("id") or name.split()[0]).lower())[:20]
+        if not cid or not ID_RE.match(cid) or cid in (PLAYER, "hr") or self.state.person(cid) or self.s.channel(f"dm-{cid}"):
+            return None
+        if any(o.name.lower() == name.lower() for o in self.s.agents):
+            return None
+        boss = str(d.get("reports_to") or PLAYER)
+        if boss != PLAYER and not self.s.agent(boss):
+            boss = PLAYER
+        ann = self.announce_channel()
+        chans = [c for c in (d.get("channels") or []) if isinstance(c, str) and (x := self.s.channel(c)) and not x.private]
+        if ann and ann.id not in chans:
+            chans.append(ann.id)
+        if not chans:
+            return None
+        paid = [a.salary for a in self.s.agents if a.salary > 0]
+        salary = 0.0
+        if paid:
+            mid = statistics.median(paid)
+            try:
+                salary = max(mid * 0.5, min(mid * 2, float(d.get("salary") or mid)))
+            except (TypeError, ValueError):
+                salary = mid
+            salary = round(salary, -2) if salary >= 1000 else round(salary)
+        quirks = [" ".join(str(q).split())[:120] for q in (d.get("quirks") or [])[:3] if str(q).strip()] if isinstance(d.get("quirks"), list) else []
+        spec = {
+            "id": cid, "name": name, "role": role, "personality": personality, "reports_to": boss, "channels": chans[:5],
+            "voice": " ".join(str(d.get("voice", "")).split())[:200], "quirks": quirks, "salary": salary, "avatar": None,
+        }
+        if self._alias_clash(agent_from_spec(spec)):
+            return None
+        return spec
+
+    def hire_prompt(self, role_text: str) -> str:
+        people = "\n".join(f"- {a.id}: {a.name}, {a.role}, reports to {a.reports_to}, pays {money(a.salary)}" for a in self.s.agents)
+        chans = "\n".join(f"- {c.id}: {c.topic}" for c in self.s.channels if not c.private and self.s.members(c.id))
+        return (
+            f"Company: {self.s.company}. {self.s.tagline}\n{self.s.setting}\n\nCurrent people:\n{people}\n\nPublic channels:\n{chans}\n\n"
+            f"The boss wants to hire: {role_text}\n\n"
+            "Invent ONE realistic candidate who fits. Give them a personality with a clear goal that could conflict with someone "
+            "already here (people who only agree are boring), a subtle writing voice and 1-2 small quirks. "
+            "A first name that nobody here has. Output ONLY JSON: "
+            '{"id": "<first name, lowercase letters only>", "name": "<full name>", "role": "<job title>", '
+            '"personality": "<3-4 sentences>", "voice": "<one sentence on how they write>", "quirks": ["...", "..."], '
+            '"reports_to": "<an existing person id above, or player>", "channels": ["<2-3 public channel ids above>"], '
+            '"salary": <yearly salary in line with the current pay>}'
+        )
+
+    async def cmd_hire(self, role_text: str) -> str:
+        """Open a vacancy for a new colleague. Applicants arrive over the next days; nobody is hired directly."""
+        role_text = " ".join(role_text.split())[:200]
+        if not self.enabled:
+            return "There is no HR person in this company."
+        if not role_text:
+            return "Say what kind of person you want to hire."
+        vac, err = self.vac.open("agent", role_text)
+        if vac is None:
+            return err
+        await self._announce_vacancy(vac)
+        return f"HR is opening a vacancy: {self.vac.describe(vac)}. Applications come in over the next days; you will get a shortlist in #{self.dm().id}."
+
+    async def cmd_teamhire(self, manager: str, count: int, role_text: str) -> str:
+        """Open a vacancy for people on a supervisor's team."""
+        if not self.enabled:
+            return "There is no HR person in this company."
+        if not self.s.settings.teams_enabled:
+            return "Teams are switched off in this company."
+        m, err = self._check(manager)
+        if not m:
+            return err
+        count = max(1, min(10, int(count)))
+        role_text = " ".join(role_text.split())[:200]
+        if not role_text:
+            return "Say what kind of people the team needs."
+        vac, err = self.vac.open("team", role_text, m, count)
+        if vac is None:
+            return err
+        each = self.w.teams.pay(m)
+        await self._announce_vacancy(vac, f" Each would cost about {money(each)} a year ({money(each / 12)} a month).")
+        return f"HR is opening a vacancy: {self.vac.describe(vac)}. You will get a shortlist in #{self.dm().id}."
+
+    async def _announce_vacancy(self, vac: dict, extra: str = "") -> None:
+        home = self.dm()
+        if home:
+            await self.w.say(home.id, None, self.vac.opened_text(vac) + extra)
+            self.state.add_message(home.id, "system", "HR", "system", f"Vacancy {self.vac.describe(vac)} was opened.", False, ts=self.w.now())
+
+    def _do_teamhire(self, p: dict):
+        m = self.s.agent(p["manager_id"])
+        if m is None:
+            raise HRError("that supervisor no longer works here")
+        t = self.w.teams
+        if t.size(m) >= self.s.settings.max_team_size:
+            raise HRError(f"{m.name}'s team is at its limit of {self.s.settings.max_team_size} people")
+        person = dict(p["person"])
+        if any(d["id"] == person["id"] for d in t._named_specs(m)):
+            raise HRError("that person is already on the team")
+        t.add_person(m, person)
+        if self.s.settings.memory_enabled:
+            self.state.add_memory(m.id, f"{person['name']} joined my team as {person['role']}.", 2, self.w.now())
+        return self._after_teamhire(m, person)
+
+    async def _after_teamhire(self, m: Agent, person: dict) -> None:
+        ch = next((c for c in (self.s.channel(x) for x in m.channels) if c and not c.private), None)
+        if not ch or self.w.paused:
+            return
+        new = next((p for p in self.w.teams.staff_of(m.id) if p.id == person["id"]), None)
+        async with self.w.locks[ch.id]:
+            if not self.w.absence(m.id):
+                await self.w.speak(m, ch, "teamnews", subject=f"{person['name']} ({person['role']}) has just joined your team. Introduce them to the channel in your own words.")
+            if new:
+                await self.w.teams.staff_say(new, ch, f"You just joined {m.name}'s team as {person['role']} and {m.name} introduced you. Say hello.", False, "SHORT: one short sentence.")
+
+    async def cmd_teamcut(self, manager: str, who: str, reason: str) -> str:
+        """Propose letting people go from a team: a number, or a named team member."""
+        if not self.enabled:
+            return "There is no HR person in this company."
+        m, err = self._check(manager)
+        if not m:
+            return err
+        t = self.w.teams
+        size = t.size(m)
+        if size <= 0:
+            return f"{m.name} has no team."
+        named = t.find_named(m, who)
+        digits = re.search(r"\d+", who or "")
+        count = 1 if named else (int(digits.group()) if digits else 0)
+        if count < 1:
+            return "Say how many people, or which team member."
+        count = min(count, size)
+        if self.pending_for("teamcut", m.id):
+            return f"Already waiting: #{self.pending_for('teamcut', m.id)['id']}."
+        reason = " ".join((reason or "no reason given").split())[:200]
+        sev = round(count * t.pay(m) / 12 * self.s.settings.severance_months) if self._pay_stat() else 0
+        saving = count * t.pay(m) / 12
+        what = f"{named.name} ({named.role})" if named else f"{count} {'person' if count == 1 else 'people'}"
+        summary = f"Let {what} go from {m.name}'s team, saves {money(saving)}/month" + (f", severance {money(sev)}" if sev else "")
+        facts = (
+            f"The boss wants to let {what} go from {m.name}'s team ({size} people). Reason: {reason}. "
+            f"That saves {money(saving)} a month" + (f" and costs {money(sev)} in severance" if sev else "") + ". "
+            + ("Anonymous team members go first; named ones only if there are not enough." if not named else "")
+            + " Add your honest HR view in one sentence (fairness, risk, the team)."
+        )
+        payload = {"manager_id": m.id, "count": count, "reason": reason, "staff_id": named.id if named else None}
+        pid = await self.propose("teamcut", m.id, payload, summary, facts)
+        return f"Proposal #{pid} is with HR: {summary}. Say yes to go ahead (or `/approve {pid}`)."
+
+    def _do_teamcut(self, p: dict):
+        m = self.s.agent(p["manager_id"])
+        if m is None:
+            raise HRError("that supervisor no longer works here")
+        t = self.w.teams
+        count = min(int(p["count"]), t.size(m))
+        if count < 1:
+            raise HRError("the team has nobody left to let go")
+        who = next((x for x in t.staff_of(m.id) if x.id == p.get("staff_id")), None)
+        if p.get("staff_id") and who is None:
+            raise HRError("that person is no longer on the team")
+        stat = self._pay_stat()
+        sev = round(count * t.pay(m) / 12 * self.s.settings.severance_months) if stat else 0
+        gone = t.remove_people(m, count, who)
+        effects: dict[str, float] = {}
+        if stat and sev:
+            effects[stat] = -sev
+        morale = self.s.settings.morale_stat
+        if morale in self.state.stats():
+            effects.update(self.w.clamp_effects({morale: -1 if count == 1 else -2 if count <= 3 else -4}))
+        if effects:
+            self.w.apply_effects(effects, f"{count} let go from {m.name}'s team (severance and fallout)")
+        names = ", ".join(x.name for x in gone)
+        if self.s.settings.memory_enabled:
+            self.state.add_memory("*", f"{count} {'person was' if count == 1 else 'people were'} let go from {m.name}'s team" + (f" ({names})" if names else "") + ".", 3, self.w.now())
+        return self._after_teamcut(m, count, names)
+
+    async def _after_teamcut(self, m: Agent, count: int, names: str) -> None:
+        ch = next((c for c in (self.s.channel(x) for x in m.channels) if c and not c.private), None)
+        if ch and not self.w.paused and not self.w.absence(m.id):
+            facts = (
+                f"{count} {'person has' if count == 1 else 'people have'} been let go from your team" + (f" ({names})" if names else "")
+                + ". Say something short and human to the channel; do not discuss why."
+            )
+            async with self.w.locks[ch.id]:
+                await self.w.speak(m, ch, "teamnews", subject=facts)
+
+    # --- the boss's own requests ----------------------------------------------------
+    def _check(self, person: str) -> tuple[Agent | None, str]:
+        if not self.enabled:
+            return None, "There is no HR person in this company."
+        a = self.find(person)
+        if a is None:
+            return None, f"I don't know who '{person}' is."
+        return a, ""
+
+    async def cmd_fire(self, person: str, reason: str) -> str:
+        a, err = self._check(person)
+        if not a:
+            return err
+        if a.hr:
+            return "HR cannot be let go."
+        if (old := self.pending_for("fire", a.id)):
+            return f"Already waiting: #{old['id']}."
+        reason = " ".join((reason or "no reason given").split())[:200]
+        sev = round(a.salary / 12 * self.s.settings.severance_months) if self._pay_stat() else 0
+        summary = f"Let {a.name} ({a.role}) go" + (f", severance {money(sev)}" if sev else "")
+        facts = (
+            f"The boss wants to let {a.name} ({a.role}) go. Reason: {reason}. {self.person_line(a)}."
+            + (f" Severance would be {money(sev)}." if sev else "")
+            + " Add your honest HR view in one sentence (fairness, risk, the team)."
+        )
+        pid = await self.propose("fire", a.id, {"agent_id": a.id, "reason": reason}, summary, facts)
+        return f"Proposal #{pid} is with HR: {summary}. Say yes to go ahead (or `/approve {pid}`)."
+
+    async def cmd_promote(self, person: str, new_role: str, raise_pct: int = 0) -> str:
+        a, err = self._check(person)
+        if not a:
+            return err
+        new_role = " ".join(new_role.split())[:60]
+        if not new_role or new_role.lower() == a.role.lower():
+            return "Give a new role that differs from the current one."
+        if (old := self.pending_for("promote", a.id)):
+            return f"Already waiting: #{old['id']}."
+        pct = max(0, min(50, int(raise_pct)))
+        summary = f"Promote {a.name} from {a.role} to {new_role}" + (f" with a {pct}% raise" if pct else "")
+        facts = f"The boss wants to promote {a.name}: {self.person_line(a)}. New role: {new_role}" + (f", with a {pct}% raise." if pct else ".")
+        pid = await self.propose("promote", a.id, {"agent_id": a.id, "new_role": new_role, "raise_pct": pct}, summary, facts)
+        return f"Proposal #{pid}: {summary}. Say yes to confirm (or `/approve {pid}`)."
+
+    async def cmd_raise(self, person: str, pct: int) -> str:
+        a, err = self._check(person)
+        if not a:
+            return err
+        if a.salary <= 0:
+            return f"{a.name} has no salary on record."
+        if (old := self.pending_for("raise", a.id)):
+            return f"Already waiting: #{old['id']}."
+        pct = max(1, min(50, int(pct)))
+        new = round(a.salary * (1 + pct / 100))
+        summary = f"Raise for {a.name}: {money(a.salary)} to {money(new)} a year (+{pct}%)"
+        facts = f"The boss wants to give {a.name} a raise. {self.person_line(a)}. New salary would be {money(new)} (+{pct}%)."
+        pid = await self.propose("raise", a.id, {"agent_id": a.id, "pct": pct}, summary, facts)
+        return f"Proposal #{pid}: {summary}. Say yes to confirm (or `/approve {pid}`)."
+
+    # --- performance reviews --------------------------------------------------------
+    def review_prompt(self, a: Agent) -> str:
+        said = [r["text"] for r in self.state.recent_by_author(a.id, 12)]
+        past = [f"{r['rating']}/5 ({r['recommendation']})" for r in self.state.reviews(a.id, 3)]
+        return (
+            f"Company: {self.s.company}. {self.s.setting}\nCompany state: {self.w.stats_line()}\n"
+            f"Ongoing situations: {self.w.ongoing() or 'none'}\n\n"
+            f"Person: {self.person_line(a)}\nPersonality: {a.personality}\n"
+            f"Their memories: {self.w.memory_lines(a.id) or 'none'}\nPast reviews: {past or 'none'}\n"
+            f"Things they said recently: {said or 'nothing recorded'}\n\n"
+            "Write a fair review based only on the above. Output ONLY JSON: "
+            '{"rating": <1-5, most people are 3 or 4>, "strengths": "<max 25 words>", "improve": "<max 25 words>", '
+            '"recommendation": "none|warn|raise|promote|fire", "new_role": "<only for promote>", "reason": "<max 20 words, why>"}'
+        )
+
+    def sanitize_review(self, d, a: Agent) -> dict | None:
+        """The model proposes, the rules decide: a fire needs two low reviews in a row, a promotion needs a 4 or 5,
+        a raise needs at least a 3."""
+        if not isinstance(d, dict):
+            return None
+        try:
+            rating = max(1, min(5, int(d.get("rating"))))
+        except (TypeError, ValueError):
+            return None
+        rec = str(d.get("recommendation", "none")).strip().lower()
+        prev = self.state.reviews(a.id, 1)
+        new_role = " ".join(str(d.get("new_role", "")).split())[:60]
+        if rec == "fire" and not (rating <= 1 and prev and prev[0]["rating"] <= 2):
+            rec = "warn" if rating <= 2 else "none"
+        if rec == "promote" and (rating < 4 or not new_role or new_role.lower() == a.role.lower()):
+            rec = "raise" if rating >= 3 else "none"
+        if rec == "raise" and rating < 3:
+            rec = "none"
+        if rec not in ("none", "warn", "raise", "promote", "fire"):
+            rec = "none"
+        return {
+            "rating": rating, "rec": rec, "new_role": new_role,
+            "strengths": " ".join(str(d.get("strengths", "")).split())[:200] or "no specifics",
+            "improve": " ".join(str(d.get("improve", "")).split())[:200] or "no specifics",
+            "reason": " ".join(str(d.get("reason", "")).split())[:160],
+        }
+
+    async def cmd_review(self, person: str) -> str:
+        a, err = self._check(person)
+        if not a:
+            return err
+        if a.hr:
+            return "HR does not review themselves. Review someone else."
+        self.w.schedule(self.run_review(a))
+        return f"HR is reviewing {a.name}. The result will appear in #{self.dm().id}."
+
+    async def run_review(self, a: Agent, auto: bool = False) -> bool:
+        try:
+            raw = await self.w.llm.complete(self.s.settings.main_model, REVIEW_SYSTEM, self.review_prompt(a), 500)
+        except Exception:
+            log.exception("Review failed for %s", a.id)
+            return False
+        rv = self.sanitize_review(parse_json(raw), a)
+        hr, ch = self.agent, self.dm()
+        if not (rv and hr and ch):
+            return False
+        self.state.add_review(self.w.now(), a.id, rv["rating"], rv["strengths"], rv["improve"], rv["rec"])
+        self.state.update_person(a.id, last_review_ts=self.w.now(), rating=rv["rating"])
+        if self.s.settings.memory_enabled:
+            self.state.add_memory(a.id, f"HR review: {rv['rating']}/5. Strengths: {rv['strengths']} To improve: {rv['improve']}" + (" HR gave me a formal warning." if rv["rec"] == "warn" else ""), 2, self.w.now())
+        what = {"none": "no changes", "warn": "a formal warning", "raise": "a raise", "promote": "a promotion", "fire": "letting them go"}[rv["rec"]]
+        facts = (
+            f"Performance review of {a.name} ({a.role}): {rv['rating']} out of 5. Strengths: {rv['strengths']} To improve: {rv['improve']} "
+            f"Your recommendation: {what}." + (f" Why: {rv['reason']}" if rv["reason"] else "")
+        )
+        async with self.w.locks[ch.id]:
+            if not self.w.paused:
+                await self.w.speak(hr, ch, "hr_post", subject=facts)
+            await self.w.say(ch.id, None, f"🗒️ **Review: {a.name}** {rv['rating']}/5, recommends {what}.")
+            self.state.add_message(ch.id, "system", "HR", "system", f"Review of {a.name}: {rv['rating']}/5, recommends {what}.", False, ts=self.w.now())
+        rec = rv["rec"]
+        if rec == "raise" and not self.pending_for("raise", a.id) and a.salary > 0:
+            pct = PAY_BANDS[rv["rating"]]
+            await self.cmd_raise_auto(a, pct, f"{a.name} earned a raise in their review ({rv['rating']}/5)", auto)
+        elif rec == "promote" and not self.pending_for("promote", a.id):
+            summary = f"Promote {a.name} from {a.role} to {rv['new_role']} with a {PAY_BANDS[rv['rating']]}% raise"
+            payload = {"agent_id": a.id, "new_role": rv["new_role"], "raise_pct": PAY_BANDS[rv["rating"]] if a.salary > 0 else 0}
+            await self.propose("promote", a.id, payload, summary, f"Following the review, you recommend promoting {a.name} to {rv['new_role']}. {rv['reason']}", auto=auto)
+        elif rec == "fire" and not self.pending_for("fire", a.id) and not a.hr:
+            summary = f"Let {a.name} ({a.role}) go after two poor reviews"
+            await self.propose("fire", a.id, {"agent_id": a.id, "reason": f"Two poor reviews in a row. {rv['reason']}".strip()}, summary, f"After a second poor review you recommend letting {a.name} go. {rv['reason']}", auto=auto)
+        return True
+
+    async def cmd_raise_auto(self, a: Agent, pct: int, why: str, auto: bool) -> int | None:
+        new = round(a.salary * (1 + pct / 100))
+        summary = f"Raise for {a.name}: {money(a.salary)} to {money(new)} a year (+{pct}%)"
+        return await self.propose("raise", a.id, {"agent_id": a.id, "pct": pct}, summary, f"{why}. Suggested raise: {pct}%, from {money(a.salary)} to {money(new)} a year.", auto=auto)
+
+    # --- pay talks --------------------------------------------------------------------
+    async def pay_talk(self, a: Agent) -> bool:
+        """The person brings up their pay in their private channel; HR files a raise proposal for you."""
+        dm = self.dm(a)
+        if not dm or dm.agent != a.id or a.salary <= 0:
+            return False
+        r = self.state.person(a.id)
+        rating = r["rating"] or 3
+        facts = f"You have been here {self.tenure_days(a.id)} days, last raise: {self._age(r['last_raise_ts'], 'never')}, latest review: {rating}/5."
+        async with self.w.locks[dm.id]:
+            said = await self.w.speak(a, dm, "paytalk", subject=facts)
+        self.state.put(f"paytalk:{a.id}", str(self.w.now()))
+        if said is None:
+            return False
+        pct = PAY_BANDS.get(rating, 3)
+        await self.cmd_raise_auto(a, pct, f"{a.name} raised the subject of their pay themselves. {self.person_line(a)}", True)
+        return True
+
+    # --- work-life balance --------------------------------------------------------------
+    def _load(self) -> dict[str, int]:
+        return self.state.messages_by_author_since(self.w.now() - DAY)
+
+    def wellbeing_prompt(self) -> str:
+        load = self._load()
+        stats = self.state.stats()
+        people = "\n".join(
+            f"- {a.id}: {a.name}, {a.role}; messages in the last 24h: {load.get(a.id, 0)}; "
+            f"{'currently out' if self.w.absence(a.id) else 'working'}; days here: {self.tenure_days(a.id)}"
+            for a in self.s.agents if not a.hr
+        )
+        return (
+            f"Company: {self.s.company}. {self.s.setting}\nCompany state: {self.w.stats_line()}\nOngoing situations: {self.w.ongoing() or 'none'}\n"
+            f"People:\n{people}\n\nThe boss's money for perks is the stat '{self.s.settings.payroll_stat or 'none'}' (now {stats.get(self.s.settings.payroll_stat, 0):,.0f}).\n\n"
+            "Decide whether the team needs a morale perk (a team lunch, a quiet-hours rule, a no-meeting day, a small offsite), whether ONE person "
+            "looks overloaded and should take 1-3 days off, or neither. Prefer 'none' unless there is a real reason. "
+            'Output ONLY JSON: {"action": "perk|timeoff|none", "title": "<perk, max 8 words>", "description": "<one sentence>", '
+            '"cost": <small number, 0 if free>, "morale": <1-5>, "person": "<person id for timeoff>", "days": <1-3>, "why": "<one sentence>"}'
+        )
+
+    def sanitize_wellbeing(self, d) -> tuple[str, dict, str] | None:
+        """(kind, payload, summary) or None. Perks are cheap (at most 2% of the budget) and timeoff is for real people."""
+        if not isinstance(d, dict):
+            return None
+        action = str(d.get("action", "none")).lower()
+        why = " ".join(str(d.get("why", "")).split())[:200]
+        if action == "perk":
+            title = " ".join(str(d.get("title", "")).split())[:80]
+            if not title:
+                return None
+            stat = self._pay_stat()
+            try:
+                cost = max(0.0, float(d.get("cost") or 0))
+                morale = max(1.0, min(5.0, float(d.get("morale") or 2)))
+            except (TypeError, ValueError):
+                return None
+            cap = max(self.state.stats().get(stat, 0) * 0.02, 0) if stat else 0
+            cost = round(min(cost, cap)) if stat else 0
+            payload = {"title": title, "description": " ".join(str(d.get("description", "")).split())[:200], "cost": cost, "morale": morale, "why": why}
+            return "perk", payload, f"Perk: {title}" + (f" (costs {money(cost)})" if cost else " (free)")
+        if action == "timeoff":
+            a = self.s.agent(str(d.get("person", "")))
+            if not a or a.hr or self.w.absence(a.id):
+                return None
+            try:
+                days = max(1, min(3, int(d.get("days") or 1)))
+            except (TypeError, ValueError):
+                days = 1
+            return "timeoff", {"agent_id": a.id, "days": days, "why": why}, f"Send {a.name} home to rest for {days} day{'s' if days != 1 else ''}"
+        return None
+
+    async def wellbeing_check(self) -> bool:
+        """Once a day at most: HR looks at the load and mood, and may suggest a perk or time off."""
+        key, now = "wellbeing_ts", self.w.now()
+        if now - float(self.state.get(key, "0")) < DAY:
+            return False
+        stat = self.s.settings.morale_stat
+        lim = self.s.stat_limits.get(stat)
+        low = stat in self.state.stats() and lim and (self.state.stats()[stat] - lim[0]) / max(lim[1] - lim[0], 1) < 0.5
+        if self.w.rng.random() >= (0.7 if low else 0.25):
+            return False
+        self.state.put(key, str(now))
+        try:
+            raw = await self.w.llm.complete(self.s.settings.main_model, WELLBEING_SYSTEM, self.wellbeing_prompt(), 500)
+        except Exception:
+            log.exception("Wellbeing check failed")
+            return False
+        res = self.sanitize_wellbeing(parse_json(raw))
+        if not res:
+            return False
+        kind, payload, summary = res
+        who = self.s.agent(payload.get("agent_id", ""))
+        facts = f"{summary}. Why: {payload.get('why') or 'general wellbeing'}." + (f" {payload.get('description', '')}" if kind == "perk" else "")
+        if who and self.pending_for("timeoff", who.id):
+            return False
+        return await self.propose(kind, who.id if who else None, payload, summary, facts, auto=True) is not None
+
+    # --- the scheduler hook ------------------------------------------------------------------
+    async def step(self) -> bool:
+        """Called every work-hours tick. Pays salaries once a month; now and then HR starts something on their own:
+        a review that is due, a pay talk, a wellbeing suggestion."""
+        if not self.enabled:
+            return False
+        await self.payroll_step()
+        if await self.vac.step():
+            return True
+        st, hr = self.s.settings, self.agent
+        if self.w.absence(hr.id) or self.w.now() - float(self.state.get("hr_ts", "0")) < st.hr_gap_minutes * 60:
+            return False
+        if self.w.rng.random() >= st.hr_chance or len(self.state.pending_proposals()) >= st.max_pending:
+            return False
+        for action in (self._due_review, self._due_paytalk, self.wellbeing_check):
+            if await action():
+                self.state.put("hr_ts", str(self.w.now()))
+                return True
+        return False
+
+    async def _due_review(self) -> bool:
+        st, now = self.s.settings, self.w.now()
+        due = []
+        for a in self.s.agents:
+            r = self.state.person(a.id)
+            base = (r["last_review_ts"] or r["hired_ts"]) if r else now
+            if not a.hr and not self.w.absence(a.id) and now - base >= st.review_interval_days * DAY:
+                due.append((base, a))
+        if not due:
+            return False
+        return await self.run_review(min(due, key=lambda x: x[0])[1], auto=True)
+
+    async def _due_paytalk(self) -> bool:
+        st, now = self.s.settings, self.w.now()
+        ready = []
+        for a in self.s.agents:
+            r = self.state.person(a.id)
+            if a.hr or a.salary <= 0 or not r or self.w.absence(a.id) or self.pending_for("raise", a.id):
+                continue
+            if (r["rating"] or 3) < 3:
+                continue
+            base = r["last_raise_ts"] or r["hired_ts"]
+            asked = float(self.state.get(f"paytalk:{a.id}", "0"))
+            if now - base >= st.raise_interval_days * DAY and now - asked >= st.raise_interval_days * DAY:
+                ready.append(a)
+        if not ready:
+            return False
+        return await self.pay_talk(self.w.rng.choice(ready))
+
+    # --- /hr overview ------------------------------------------------------------------------
+    def dashboard_text(self) -> str:
+        if not self.enabled:
+            return "There is no HR person in this company."
+        lines = [f"**People at {self.s.company}** ({len(self.s.agents)} of max {self.s.settings.max_staff})"]
+        if self.s.settings.payroll_stat:
+            lines.append(f"Payroll: {money(self.monthly_payroll())} a month ({self.s.settings.payroll_stat})")
+        teams = self.w.teams
+        if teams.enabled:
+            lines.append(f"Teams below them: {sum(teams.size(m) for m in teams.managers())} people, {money(teams.payroll_yearly() / 12)} a month (see /team)")
+        for a in self.s.agents:
+            r = self.state.person(a.id)
+            rating = f"{r['rating']}/5" if r and r["rating"] else "-"
+            out = " (out)" if self.w.absence(a.id) else ""
+            lines.append(f"- {a.name}, {a.role}{out}: {money(a.salary) if a.salary else '-'}/yr, {self.tenure_days(a.id)}d, review {rating}")
+        lines += ["", "**Vacancies**", self.vac.text()]
+        pend = self.state.pending_proposals()
+        lines += ["", "**Waiting for you**"] + ([f"- #{p['id']}: {p['summary']}" for p in pend] if pend else ["- nothing"])
+        return "\n".join(lines)[:1990]
+
+    # --- acting on what the boss says in normal chat -------------------------------------------
+    async def run_actions(self, ch: Channel, actions: list[str]) -> None:
+        """Markers HR wrote at the end of a reply to the boss. Everything goes through the same checked code as the slash
+        commands, and the outcome is stated by code (not by the model) in HR's private channel."""
+        hr, home = self.agent, self.dm()
+        if not (hr and home):
+            return
+        seen: set[str] = set()
+        for raw in actions[:2]:
+            key = " ".join(raw.split()).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            result = await self._one_action(ch, [x.strip() for x in raw.split("|")])
+            if result:
+                await self.w.say(home.id, None, f"↳ {result}")
+                self.state.add_message(home.id, "system", "HR", "system", result, False, ts=self.w.now())
+
+    async def _one_action(self, ch: Channel, parts: list[str]) -> str:
+        verb, args = parts[0].lower(), parts[1:] + [""] * 4
+        if verb == "hire":
+            return await self.cmd_hire(args[0])
+        if verb == "teamhire":
+            m = re.search(r"\d+", args[1])
+            return await self.cmd_teamhire(args[0], int(m.group()) if m else 1, args[2])
+        if verb == "teamcut":
+            return await self.cmd_teamcut(args[0], args[1], " | ".join(x for x in parts[3:] if x))
+        if verb == "fire":
+            return await self.cmd_fire(args[0], " | ".join(x for x in parts[2:] if x))
+        if verb == "review":
+            return await self.cmd_review(args[0])
+        if verb == "promote":
+            m = re.search(r"\d+", args[2])
+            return await self.cmd_promote(args[0], args[1], int(m.group()) if m else 0)
+        if verb == "raise":
+            m = re.search(r"\d+", args[1])
+            return await self.cmd_raise(args[0], int(m.group())) if m else "I need a percentage for the raise."
+        if verb in ("approve", "decline"):
+            if ch.agent != (self.agent.id if self.agent else None):
+                return f"Decisions are made in #{self.dm().id} (or with /approve and /decline), so I'm sure which proposal you mean."
+            m = re.search(r"\d+", args[0])
+            pid, err = self.resolve_pending(int(m.group()) if m else None)
+            if pid is None:
+                return err
+            return ("✅ " if verb == "approve" else "❌ ") + self.decide(pid, verb == "approve")
+        return ""
