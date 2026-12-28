@@ -147,7 +147,7 @@ class SetupTests(unittest.TestCase):
             (root / "scenarios" / "old" / "scenario.yaml").write_text("company: Old Co\n")
             inputs = ["abc", "111111111111111111", "Mars/Base", "Europe/Amsterdam",  # .env, with two mistakes
                       "old co", "Crumb & Co", "a bakery", "Dutch", "", "Robin", "Vale", "", "3", "",
-                      "more drama", "", "y"]
+                      "more drama", "", "maybe", "next"]
             with mock.patch.dict("os.environ"):
                 code, calls, out = self.setup_run(root, inputs, ["nonsense", json.dumps(draft()), json.dumps(draft(tagline="Drama."))])
             self.assertEqual(code, 0, out)
@@ -158,7 +158,7 @@ class SetupTests(unittest.TestCase):
             self.assertEqual((s.company, s.tagline, s.language, s.player_full_name), ("Crumb & Co", "Drama.", "Dutch", "Robin Vale"))
             text = (root / ".env").read_text()
             self.assertEqual(text, "# my notes\nDISCORD_TOKEN=secret\nDISCORD_GUILD_ID=123456789012345678\nOWNER_ID=111111111111111111\n"
-                                   "CLAUDE_CODE_OAUTH_TOKEN=tok\nTZ=Europe/Amsterdam\nSCENARIO=crumb_co\n")
+                                   "CLAUDE_CODE_OAUTH_TOKEN=tok\nTZ=Europe/Amsterdam\nSCENARIO=old,crumb_co\n")
             self.assertNotIn("secret", out)
             self.assertEqual((root / "scenarios" / "old" / "scenario.yaml").read_text(), "company: Old Co\n")
 

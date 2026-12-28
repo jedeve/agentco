@@ -19,9 +19,9 @@ from test_world import FakeLLM, run  # noqa: E402
 OWNER = 42
 
 
-def bot(owner=OWNER):
+def bot(owner=OWNER, keys=("space_company",)):
     async def build():
-        return CompanyBot(load_scenario(ROOT / "scenarios" / "space_company"), State(), FakeLLM(), 1, owner)
+        return CompanyBot([(load_scenario(ROOT / "scenarios" / k), State()) for k in keys], FakeLLM(), 1, owner)
     return run(build())
 
 
@@ -52,8 +52,8 @@ class SplitTests(unittest.TestCase):
         b, i = bot(), interaction()
         for n in range(20):
             for who in ("nova", "*"):
-                b.world.state.add_memory(who, f"{n} " + "remember this " * 13)
-        self.assertGreater(len(b.world.memory_text("nova")), 2000)
+                b.offices[0].world.state.add_memory(who, f"{n} " + "remember this " * 13)
+        self.assertGreater(len(b.offices[0].world.memory_text("nova")), 2000)
         call(b, "memory", i, agent="nova")
         sent = i.response.send_message.await_args_list + i.followup.send.await_args_list
         self.assertGreater(len(sent), 1)
@@ -64,24 +64,24 @@ class CommandTests(unittest.TestCase):
     def test_only_the_owner_commands(self):
         b, i = bot(), interaction(user=99)
         call(b, "pause", i)
-        self.assertFalse(b.world.paused)
+        self.assertFalse(b.offices[0].world.paused)
         self.assertIn("Only the boss", i.response.send_message.await_args.args[0])
         call(b, "pause", interaction())
-        self.assertTrue(b.world.paused)
+        self.assertTrue(b.offices[0].world.paused)
 
     def test_spending_commands_explain_a_pause(self):
         b = bot()
-        b.world.set_paused(True)
+        b.offices[0].world.set_paused(True)
         for name, kw in (("arc", {}), ("event", {}), ("storyline", {}), ("review", {"person": "teo"})):
             i = interaction()
             call(b, name, i, **kw)
             self.assertIn("paused", i.response.send_message.await_args.args[0], name)
-        self.assertEqual(b.world.llm.calls, [])
+        self.assertEqual(b.offices[0].world.llm.calls, [])
 
     def test_messages_from_others_are_ignored(self):
         b = bot()
-        b.chan_key_by_discord_id[7] = "boardroom"
-        b.world.on_boss_message = AsyncMock()
+        b.offices[0].chan_key_by_discord_id[7] = "boardroom"
+        b.offices[0].world.on_boss_message = AsyncMock()
 
         def msg(uid):
             return NS(author=NS(bot=False, id=uid), webhook_id=None, channel=NS(id=7), content="hi", type=discord.MessageType.default)
@@ -92,7 +92,7 @@ class CommandTests(unittest.TestCase):
             await b.on_message(msg(OWNER))
             await asyncio.sleep(0.01)
         run(f())
-        b.world.on_boss_message.assert_called_once_with("boardroom", "hi", to=None, quote="")
+        b.offices[0].world.on_boss_message.assert_called_once_with("boardroom", "hi", to=None, quote="")
 
 
 class PrivacyTests(unittest.TestCase):
@@ -105,14 +105,14 @@ class PrivacyTests(unittest.TestCase):
     def test_a_visible_private_channel_is_closed(self):
         b = bot()
         guild, dch = self.setup_channel(None)
-        run(b._make_private(guild, b.scenario.channel("dm-dana"), dch))
+        run(b.offices[0]._make_private(guild, b.offices[0].scenario.channel("dm-dana"), dch))
         ow = dch.edit.await_args.kwargs["overwrites"]
         self.assertIs(ow[guild.default_role].view_channel, False)
 
     def test_an_already_private_channel_is_left_alone(self):
         b = bot()
         guild, dch = self.setup_channel(False)
-        run(b._make_private(guild, b.scenario.channel("dm-dana"), dch))
+        run(b.offices[0]._make_private(guild, b.offices[0].scenario.channel("dm-dana"), dch))
         dch.edit.assert_not_awaited()
 
     def test_missing_permission_is_reported_and_startup_goes_on(self):
@@ -120,7 +120,7 @@ class PrivacyTests(unittest.TestCase):
         guild, dch = self.setup_channel(None)
         dch.edit.side_effect = forbidden()
         with self.assertLogs("agentco.discord", "ERROR") as logs:
-            run(b._make_private(guild, b.scenario.channel("dm-dana"), dch))
+            run(b.offices[0]._make_private(guild, b.offices[0].scenario.channel("dm-dana"), dch))
         self.assertIn("EVERYONE CAN READ IT", logs.output[0])
 
 

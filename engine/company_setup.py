@@ -317,10 +317,17 @@ def run(root: Path, llm_factory=None) -> int:
         (folder / key).mkdir(parents=True)  # fails rather than overwrite
         (folder / key / "scenario.yaml").write_text(to_yaml(data), encoding="utf-8")
         print(f"\nSaved scenarios/{key}/scenario.yaml")
-        if ask("Make this the active company? Another company keeps its history and can be switched back to (y/n)", "y").lower().startswith("n"):
-            print(f"To use it later: set SCENARIO={key} in .env, then run `make start`.")
+        current = [k for k in (n.strip() for n in have.get("SCENARIO", "").split(",")) if k and (folder / k / "scenario.yaml").exists()]
+        choice = "instead"
+        if current:
+            # Next to a company you have really been running; the untouched example in a fresh .env is simply replaced.
+            played = any((root / "data" / f"{k}.db").exists() for k in current)
+            choice = ask(f"{', '.join(current)} is active now. Run the new one next to it, instead of it, or not yet? (next/instead/no)",
+                         "next" if played else "instead", check=lambda v: v.lower() in ("next", "instead", "no"), hint="Type next, instead or no.").lower()
+        if choice == "no":
+            print(f"To use it later: add {key} to SCENARIO in .env, then run `make start`.")
         else:
-            set_env(env, "SCENARIO", key)
+            set_env(env, "SCENARIO", ",".join([*current, key] if choice == "next" else [key]))
             print("Now run `make start`.")
         return 0
     except (KeyboardInterrupt, EOFError):

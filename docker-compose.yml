@@ -2,7 +2,7 @@ services:
   agentco:
     build: .
     restart: unless-stopped
-    env_file: .env            # tokens, API key, and SCENARIO=<which company to run>
+    env_file: .env            # tokens, API key, and SCENARIO=<which company or companies to run>
     environment:
       TZ: ${TZ:-UTC}
     volumes:

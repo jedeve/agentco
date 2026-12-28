@@ -115,6 +115,7 @@ class World:
         self.news_fetch = news_fetch or self._default_news_fetch
         self.roster_changed = roster_changed  # called after a hire so the front-end can open the new person's channel
         self.locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.sharing: list[World] = [self]  # every company of this bot: together they have one daily budget
         self._tasks: set[asyncio.Task] = set()
         self._quiet: dict[str, float] = {}  # channel -> time before which background chatter is skipped
         self._interruptible: dict[str, asyncio.Task] = {}  # channel -> a scripted line being typed; stops when the boss speaks
@@ -183,17 +184,19 @@ class World:
         d = json.loads(self.state.get("llm_calls", "{}"))
         return d.get("n", 0) if d.get("day") == self.local_now().date().isoformat() else 0
 
+    def messages_today(self) -> int:
+        return self.state.agent_messages_since(self.local_now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+
     async def complete(self, model: str, system: str, user: str, max_tokens: int) -> str:
         """Every model call goes through here, so calls that never become a message (a PASS, notes, storylines) count too."""
         self.state.put("llm_calls", json.dumps({"day": self.local_now().date().isoformat(), "n": self.calls_today() + 1}))
         return await self.llm.complete(model, system + language.rule(self.s.language), user, max_tokens)
 
     def cap_reached(self) -> bool:
-        """The daily budget (local day): messages posted, or model calls made."""
+        """The daily budget (local day), shared by all companies of this bot: messages posted, or model calls made."""
         st = self.s.settings
-        day_start = self.local_now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         calls = st.daily_call_cap or 4 * st.daily_message_cap
-        return self.state.agent_messages_since(day_start) >= st.daily_message_cap or self.calls_today() >= calls
+        return sum(w.messages_today() for w in self.sharing) >= st.daily_message_cap or sum(w.calls_today() for w in self.sharing) >= calls
 
     def blocked(self) -> str:
         """Why nothing new may start right now, in words for the boss ("" = go ahead)."""

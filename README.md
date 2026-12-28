@@ -54,12 +54,23 @@ make stop       # stop it; chat history and stats are kept in ./data
 make logs       # follow the log
 make restart    # after editing .env or a scenario.yaml (no rebuild needed)
 make check S=pirate_radio   # validate a scenario without starting anything
-make reset      # wipe the current company's saved chat/stats and start over
+make reset      # wipe the current company's saved chat/stats and start over (several companies: make reset S=pirate_radio)
 ```
 
 Without make: `docker compose up -d --build` / `docker compose down`, and `docker compose up -d --force-recreate` after
 editing `.env` (`docker compose restart` keeps the old values).
 To switch company, change `SCENARIO=` in `.env` and `make restart`.
+
+### Several companies at once
+
+List them in `.env`: `SCENARIO=space_company,pirate_radio` (or answer "next" at the end of `make setup`). One bot and one token run
+them all, each in its own Discord category with its own people, memories, money and language.
+
+- The channel you are in decides which company you talk to, for messages and for slash commands. `/pause` and `/resume` have an
+  `everywhere` option.
+- They share one daily limit (`DAILY_MESSAGE_CAP`, `DAILY_CALL_CAP`), and unprompted chatter slows down with the number of
+  companies, so a second one doesn't double your usage. Raise the limit if it gets too quiet.
+- Company names must differ, because the category is found by name. `make reset` needs `S=<company>`.
 
 ## Playing
 

@@ -44,45 +44,28 @@ async def send_long(interaction: discord.Interaction, text: str, ephemeral: bool
         await interaction.followup.send(part, ephemeral=ephemeral)
 
 
-class CompanyBot(discord.Client):
-    def __init__(self, scenario: Scenario, state: State, llm, guild_id: int, owner_id: int | None):
-        intents = discord.Intents.default()
-        intents.message_content = True  # privileged: enable it in the developer portal
-        super().__init__(intents=intents)
+class Office:
+    """One company in Discord: its category, its channels, its people and its background chatter."""
+
+    def __init__(self, bot: "CompanyBot", scenario: Scenario, state: State, llm):
+        self.bot = bot
         self.scenario = scenario
-        self.guild_id = guild_id
-        self.owner_id = owner_id
-        self.tree = app_commands.CommandTree(self)
         self.world = World(scenario, state, llm, self._say, send_file=self._send_file, roster_changed=self._on_roster_change)
         self.channels_by_id: dict[str, discord.TextChannel] = {}
         self.chan_key_by_discord_id: dict[int, str] = {}
         self.webhooks: dict[str, discord.Webhook] = {}
         self._chatter_task: asyncio.Task | None = None
         self._ensure_lock = asyncio.Lock()
-        self._register_commands()
 
-    # --- startup ------------------------------------------------------
-    async def setup_hook(self):
-        guild = discord.Object(id=self.guild_id)
-        self.tree.copy_global_to(guild=guild)
-        await self.tree.sync(guild=guild)
-
-    async def on_ready(self):
-        guild = self.get_guild(self.guild_id)
-        if guild is None:
-            log.error("Bot is not in guild %s. Invite it first.", self.guild_id)
-            await self.close()
-            return
-        if not self.owner_id:
-            log.warning("OWNER_ID is not set: ANYONE in this server can command the company, and private channels are visible to everyone.")
+    async def open(self, guild: discord.Guild) -> None:
         await self._ensure_channels(guild)
         if self._chatter_task is None:
-            self._chatter_task = asyncio.create_task(self._chatter_loop())
+            self._chatter_task = asyncio.create_task(self.chatter_loop())
         log.info("%s is open for business in %s", self.scenario.company, guild.name)
 
     async def _on_roster_change(self):
         """Someone was hired or a channel was added: open it (existing channels are left alone)."""
-        guild = self.get_guild(self.guild_id)
+        guild = self.bot.get_guild(self.bot.guild_id)
         if guild is not None:
             await self._ensure_channels(guild)
 
@@ -102,14 +85,14 @@ class CompanyBot(discord.Client):
                 dch = await guild.create_text_channel(
                     ch.id, category=category, topic=ch.topic or None, overwrites=await self._private_overwrites(guild, ch)
                 )
-            elif ch.private and self.owner_id:
+            elif ch.private and self.bot.owner_id:
                 await self._make_private(guild, ch, dch)
             elif ch.added and (dch.topic or "") != ch.topic:
                 await dch.edit(topic=ch.topic)
             self.channels_by_id[ch.id] = dch
             self.chan_key_by_discord_id[dch.id] = ch.id
             hooks = await dch.webhooks()
-            hook = next((h for h in hooks if h.user and h.user.id == self.user.id), None)
+            hook = next((h for h in hooks if h.user and h.user.id == self.bot.user.id), None)
             self.webhooks[ch.id] = hook or await dch.create_webhook(name=self.scenario.company[:80])
             agent = self.scenario.agent(ch.agent) if ch.agent else None
             if agent and is_new:  # Discord has no channel icons, so open the DM with a profile card
@@ -142,13 +125,13 @@ class CompanyBot(discord.Client):
         """A private back-channel is visible only to you and the bot."""
         if not ch.private:
             return discord.utils.MISSING
-        if not self.owner_id:
+        if not self.bot.owner_id:
             log.warning("Channel #%s is private but OWNER_ID is not set, so it is created as a normal channel.", ch.id)
             return discord.utils.MISSING
         try:
-            owner = await guild.fetch_member(self.owner_id)
+            owner = await guild.fetch_member(self.bot.owner_id)
         except discord.NotFound:
-            log.warning("OWNER_ID %s is not a member of the server; #%s is created as a normal channel.", self.owner_id, ch.id)
+            log.warning("OWNER_ID %s is not a member of the server; #%s is created as a normal channel.", self.bot.owner_id, ch.id)
             return discord.utils.MISSING
         allow = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
         return {
@@ -164,7 +147,7 @@ class CompanyBot(discord.Client):
         if base == channel_id:
             return self.channels_by_id[base], {}
         tid = int(channel_id.split(THREAD_SEP, 1)[1])
-        return self.get_partial_messageable(tid), {"thread": discord.Object(id=tid)}
+        return self.bot.get_partial_messageable(tid), {"thread": discord.Object(id=tid)}
 
     def _avatar(self, a: Agent) -> str:
         return a.avatar or f"https://api.dicebear.com/9.x/{self.scenario.settings.avatar_style}/png?seed={quote(a.id)}"
@@ -175,9 +158,9 @@ class CompanyBot(discord.Client):
         if agent is None:
             await dch.send(text)
             return
-        allowed = discord.AllowedMentions(everyone=False, roles=False, users=[discord.Object(id=self.owner_id)] if self.owner_id else False)
-        if self.owner_id:  # "@Boss" written by an agent becomes a real ping that notifies you
-            text = re.sub(rf"@{re.escape(self.scenario.player_name)}\b", f"<@{self.owner_id}>", text, flags=re.I)
+        allowed = discord.AllowedMentions(everyone=False, roles=False, users=[discord.Object(id=self.bot.owner_id)] if self.bot.owner_id else False)
+        if self.bot.owner_id:  # "@Boss" written by an agent becomes a real ping that notifies you
+            text = re.sub(rf"@{re.escape(self.scenario.player_name)}\b", f"<@{self.bot.owner_id}>", text, flags=re.I)
         read, typing = self.world.wait_plan(text, waited)  # time spent generating already counts
         if read:
             await asyncio.sleep(read)  # "reading" the chat first
@@ -202,19 +185,6 @@ class CompanyBot(discord.Client):
         )
 
     # --- input --------------------------------------------------------
-    async def on_message(self, message: discord.Message):
-        if message.author.bot or message.webhook_id:
-            return
-        if message.type not in (discord.MessageType.default, discord.MessageType.reply):
-            return  # "started a thread", "pinned a message"...
-        thread = message.channel if isinstance(message.channel, discord.Thread) else None
-        key = self.chan_key_by_discord_id.get(thread.parent_id if thread else message.channel.id)
-        if key is None:
-            return
-        if self.owner_id and message.author.id != self.owner_id:
-            return
-        asyncio.create_task(self._guarded(self._from_boss(message, key, thread)))
-
     async def _from_boss(self, message: discord.Message, key: str, thread: discord.Thread | None):
         to, quote = None, ""
         if thread:
@@ -263,273 +233,349 @@ class CompanyBot(discord.Client):
         try:
             await coro
         except Exception:
-            log.exception("Unhandled error in simulation task")
+            log.exception("Unhandled error in %s", self.scenario.company)
 
-    async def _chatter_loop(self):
-        base = self.scenario.settings.chatter_interval_seconds
-        while not self.is_closed():
+    async def chatter_loop(self):
+        while not self.bot.is_closed():
+            # Companies share the daily budget, so with more of them each one goes about its day at a slower pace.
+            base = self.scenario.settings.chatter_interval_seconds * len(self.bot.offices)
             await asyncio.sleep(base * random.uniform(0.7, 1.3))
             await self._guarded(self.world.chatter_tick())
+
+
+class CompanyBot(discord.Client):
+    """The bot account: one login that runs one or more companies. The channel you are in decides which company you talk to."""
+
+    def __init__(self, companies: list[tuple[Scenario, State]], llm, guild_id: int, owner_id: int | None):
+        intents = discord.Intents.default()
+        intents.message_content = True  # privileged: enable it in the developer portal
+        super().__init__(intents=intents)
+        self.guild_id = guild_id
+        self.owner_id = owner_id
+        self.tree = app_commands.CommandTree(self)
+        self.offices = [Office(self, scenario, state, llm) for scenario, state in companies]
+        worlds = [o.world for o in self.offices]
+        for w in worlds:
+            w.sharing = worlds  # one daily budget for all of them
+        self._register_commands()
+
+    # --- startup ------------------------------------------------------
+    async def setup_hook(self):
+        guild = discord.Object(id=self.guild_id)
+        self.tree.copy_global_to(guild=guild)
+        await self.tree.sync(guild=guild)
+
+    async def on_ready(self):
+        guild = self.get_guild(self.guild_id)
+        if guild is None:
+            log.error("Bot is not in guild %s. Invite it first.", self.guild_id)
+            await self.close()
+            return
+        if not self.owner_id:
+            log.warning("OWNER_ID is not set: ANYONE in this server can command the company, and private channels are visible to everyone.")
+        for office in self.offices:
+            try:
+                await office.open(guild)
+            except Exception:  # one company that can't open must not keep the others closed
+                log.exception("Could not open %s", office.scenario.company)
+
+    # --- which company? -------------------------------------------------
+    def office_at(self, channel_id: int | None) -> Office | None:
+        return next((o for o in self.offices if channel_id in o.chan_key_by_discord_id), None)
+
+    def office_for(self, interaction: discord.Interaction) -> Office | None:
+        """The company whose channel (or thread, or category) a command was typed in. With one company it works anywhere."""
+        ch = getattr(interaction, "channel", None)
+        office = self.office_at(interaction.channel_id) or self.office_at(getattr(ch, "parent_id", None))
+        if office is None and (category := getattr(ch, "category_id", None)):
+            office = next((o for o in self.offices if any(d.category_id == category for d in o.channels_by_id.values())), None)
+        return office or (self.offices[0] if len(self.offices) == 1 else None)
+
+    # --- input --------------------------------------------------------
+    async def on_message(self, message: discord.Message):
+        if message.author.bot or message.webhook_id:
+            return
+        if message.type not in (discord.MessageType.default, discord.MessageType.reply):
+            return  # "started a thread", "pinned a message"...
+        thread = message.channel if isinstance(message.channel, discord.Thread) else None
+        cid = thread.parent_id if thread else message.channel.id
+        office = self.office_at(cid)
+        if office is None:
+            return
+        if self.owner_id and message.author.id != self.owner_id:
+            return
+        asyncio.create_task(office._guarded(office._from_boss(message, office.chan_key_by_discord_id[cid], thread)))
 
     # --- slash commands -----------------------------------------------
     def _is_owner(self, interaction: discord.Interaction) -> bool:
         return not self.owner_id or interaction.user.id == self.owner_id
 
     def _register_commands(self):
-        w = self.world
+        async def here(interaction: discord.Interaction) -> Office | None:
+            if (office := self.office_for(interaction)) is None:
+                names = ", ".join(o.scenario.company for o in self.offices)
+                await interaction.response.send_message(f"Which company? Use this in a channel of one of them: {names}.", ephemeral=True)
+            return office
 
-        async def guard(interaction: discord.Interaction) -> bool:
+        async def guard(interaction: discord.Interaction) -> Office | None:
+            """The company this command is for, or None (and an explanation was sent)."""
             if self._is_owner(interaction):
-                return True
+                return await here(interaction)
             await interaction.response.send_message("Only the boss can do that.", ephemeral=True)
-            return False
+            return None
 
         @self.tree.command(name="status", description="Company stats")
         async def status(interaction: discord.Interaction):
-            await send_long(interaction, w.status_text(), ephemeral=False)
+            if (o := await here(interaction)):
+                await send_long(interaction, o.world.status_text(), ephemeral=False)
 
-        @self.tree.command(name="pause", description="Freeze the company (stops all API spending)")
-        async def pause(interaction: discord.Interaction):
-            if await guard(interaction):
-                w.set_paused(True)
-                await interaction.response.send_message("⏸️ Company paused. Everyone goes quiet.")
+        async def set_paused(interaction: discord.Interaction, value: bool, everywhere: bool, text: str):
+            if everywhere and self._is_owner(interaction):
+                for office in self.offices:
+                    office.world.set_paused(value)
+                await interaction.response.send_message(f"{text} ({', '.join(o.scenario.company for o in self.offices)})")
+            elif (o := await guard(interaction)):
+                o.world.set_paused(value)
+                await interaction.response.send_message(text)
 
-        @self.tree.command(name="resume", description="Unfreeze the company")
-        async def resume(interaction: discord.Interaction):
-            if await guard(interaction):
-                w.set_paused(False)
-                await interaction.response.send_message("▶️ Back to work, everyone.")
+        @self.tree.command(name="pause", description="Freeze this company (it stops all API spending)")
+        @app_commands.describe(everywhere="All your companies, not just this one")
+        async def pause(interaction: discord.Interaction, everywhere: bool = False):
+            await set_paused(interaction, True, everywhere, "⏸️ Company paused. Everyone goes quiet.")
+
+        @self.tree.command(name="resume", description="Unfreeze this company")
+        @app_commands.describe(everywhere="All your companies, not just this one")
+        async def resume(interaction: discord.Interaction, everywhere: bool = False):
+            await set_paused(interaction, False, everywhere, "▶️ Back to work, everyone.")
 
         @self.tree.command(name="storyline", description="Start a new, freshly invented storyline now")
         async def storyline(interaction: discord.Interaction):
-            if await guard(interaction):
-                if (why := w.blocked()):
+            if (o := await guard(interaction)):
+                if (why := o.world.blocked()):
                     await interaction.response.send_message(why, ephemeral=True)
                     return
                 await interaction.response.send_message("Something is brewing...", ephemeral=True)
-                asyncio.create_task(self._guarded(w.start_storyline()))
+                asyncio.create_task(o._guarded(o.world.start_storyline()))
 
         async def person_choices(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
             # live list, so people hired after startup show up and people who left disappear
+            if (o := self.office_for(interaction)) is None:
+                return []
             cur = current.lower()
             return [
                 app_commands.Choice(name=f"{a.name} ({a.role})"[:100], value=a.id)
-                for a in self.scenario.agents if cur in a.name.lower() or cur in a.id or cur in a.role.lower()
+                for a in o.scenario.agents if cur in a.name.lower() or cur in a.id or cur in a.role.lower()
             ][:25]
 
         async def proposal_choices(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[int]]:
-            return [app_commands.Choice(name=f"#{p['id']} {p['summary']}"[:100], value=p["id"]) for p in w.state.pending_proposals()][:25]
+            if (o := self.office_for(interaction)) is None:
+                return []
+            return [app_commands.Choice(name=f"#{p['id']} {p['summary']}"[:100], value=p["id"]) for p in o.world.state.pending_proposals()][:25]
 
         @self.tree.command(name="channel", description="Create a channel for the company, or change who is in one")
         @app_commands.describe(name="Channel name (an existing one is changed)", topic="What it is for (needed for a new one)",
                                people="Who joins: names separated by commas, or all (default for a new one)",
                                social="Only for fun and off-topic talk?", remove="Who leaves: names separated by commas")
         async def channel(interaction: discord.Interaction, name: str, topic: str = "", people: str = "", social: bool | None = None, remove: str = ""):
-            if await guard(interaction):
+            if (o := await guard(interaction)):
                 await interaction.response.defer(ephemeral=True)  # creating it can take Discord a few seconds
-                await interaction.followup.send((await w.chans.make(name, topic, people, social, remove))[:1990], ephemeral=True)
+                await interaction.followup.send((await o.world.chans.make(name, topic, people, social, remove))[:1990], ephemeral=True)
 
         @self.tree.command(name="closechannel", description="Stop using a channel you added (its history stays in Discord)")
         async def closechannel(interaction: discord.Interaction, name: str):
-            if await guard(interaction):
-                await interaction.response.send_message(w.chans.close(name), ephemeral=True)
+            if (o := await guard(interaction)):
+                await interaction.response.send_message(o.world.chans.close(name), ephemeral=True)
 
         @self.tree.command(name="remember", description="Make someone (or everyone) remember something for good")
         @app_commands.describe(text="What to remember", person="Who (leave empty for the whole company)")
         @app_commands.autocomplete(person=person_choices)
         async def remember(interaction: discord.Interaction, text: str, person: str | None = None):
-            if await guard(interaction):
-                await interaction.response.send_message(w.remember(text, person or "*"), ephemeral=True)
+            if (o := await guard(interaction)):
+                await interaction.response.send_message(o.world.remember(text, person or "*"), ephemeral=True)
 
         @self.tree.command(name="pin", description="Pin a memory so it is never dropped, or unpin it")
         @app_commands.describe(number="The number shown by /memory")
         async def pin(interaction: discord.Interaction, number: int):
-            if await guard(interaction):
-                await interaction.response.send_message(w.toggle_pin(number), ephemeral=True)
+            if (o := await guard(interaction)):
+                await interaction.response.send_message(o.world.toggle_pin(number), ephemeral=True)
 
         @self.tree.command(name="forget", description="Remove a memory")
         @app_commands.describe(number="The number shown by /memory")
         async def forget(interaction: discord.Interaction, number: int):
-            if await guard(interaction):
-                await interaction.response.send_message(w.forget(number), ephemeral=True)
+            if (o := await guard(interaction)):
+                await interaction.response.send_message(o.world.forget(number), ephemeral=True)
 
         @self.tree.command(name="memory", description="See what a character remembers")
         @app_commands.describe(agent="Which character", everything="Also what is stored but not in mind right now")
         @app_commands.autocomplete(agent=person_choices)
         async def memory(interaction: discord.Interaction, agent: str, everything: bool = False):
-            if await guard(interaction):
-                if self.scenario.agent(agent) is None:
+            if (o := await guard(interaction)):
+                if o.scenario.agent(agent) is None:
                     await interaction.response.send_message("I don't know that person.", ephemeral=True)
                     return
-                await send_long(interaction, w.memory_text(agent, everything))
+                await send_long(interaction, o.world.memory_text(agent, everything))
 
         @self.tree.command(name="team", description="Who works for your supervisors")
         @app_commands.describe(person="A supervisor (leave empty for every team)")
         @app_commands.autocomplete(person=person_choices)
         async def team(interaction: discord.Interaction, person: str | None = None):
-            if await guard(interaction):
-                who = self.scenario.agent(person) if person else None
+            if (o := await guard(interaction)):
+                who = o.scenario.agent(person) if person else None
                 if person and who is None:
                     await interaction.response.send_message("I don't know that person.", ephemeral=True)
                     return
-                await send_long(interaction, w.teams.overview(who))
+                await send_long(interaction, o.world.teams.overview(who))
 
         # --- social layer: relationships, running gags, personal arcs, polls ------------------
-        soc = w.social
-
         @self.tree.command(name="relationships", description="Who gets along with whom (friction and friendships)")
         async def relationships(interaction: discord.Interaction):
-            if await guard(interaction):
-                await send_long(interaction, soc.relations_text())
+            if (o := await guard(interaction)):
+                await send_long(interaction, o.world.social.relations_text())
 
         @self.tree.command(name="gags", description="The office's running jokes")
         async def gags(interaction: discord.Interaction):
-            if await guard(interaction):
-                await send_long(interaction, soc.gags_text())
+            if (o := await guard(interaction)):
+                await send_long(interaction, o.world.social.gags_text())
 
         @self.tree.command(name="gag", description="Plant a running joke in the office")
         @app_commands.describe(text="The joke, e.g. 'the coffee machine is haunted'")
         async def gag(interaction: discord.Interaction, text: str):
-            if await guard(interaction):
-                ok = soc.add_gag(text)
+            if (o := await guard(interaction)):
+                ok = o.world.social.add_gag(text)
                 await interaction.response.send_message("Planted. It may come up now and then." if ok else "That's too short or already a gag.", ephemeral=True)
 
         @self.tree.command(name="ungag", description="Retire a running joke (see /gags for the numbers)")
         async def ungag(interaction: discord.Interaction, number: int):
-            if await guard(interaction):
-                gone = soc.remove_gag(number)
+            if (o := await guard(interaction)):
+                gone = o.world.social.remove_gag(number)
                 await interaction.response.send_message(f"Retired: {gone}" if gone else "No gag with that number.", ephemeral=True)
 
         @self.tree.command(name="arcs", description="What people are going through outside work")
         async def arcs(interaction: discord.Interaction):
-            if await guard(interaction):
-                await send_long(interaction, soc.arcs_text())
+            if (o := await guard(interaction)):
+                await send_long(interaction, o.world.social.arcs_text())
 
         @self.tree.command(name="poll", description="Ask the people in this channel to vote, in character")
         @app_commands.describe(question="What to ask", options="2-6 options separated by ; (or commas)")
         async def poll(interaction: discord.Interaction, question: str, options: str):
-            if not await guard(interaction):
+            if (o := await guard(interaction)) is None:
                 return
-            key = self.chan_key_by_discord_id.get(interaction.channel_id)
+            key = o.chan_key_by_discord_id.get(interaction.channel_id)
             if key is None:
                 await interaction.response.send_message("Use this in one of the company channels.", ephemeral=True)
                 return
-            opts = soc.parse_options(options)
+            opts = o.world.social.parse_options(options)
             await interaction.response.send_message("Calling a vote...", ephemeral=True)
-            asyncio.create_task(self._poll(interaction, key, question, opts))
+            asyncio.create_task(o._poll(interaction, key, question, opts))
 
         @self.tree.command(name="arc", description="Start a new personal storyline for someone now")
         @app_commands.describe(person="Who (random if left empty)")
         @app_commands.autocomplete(person=person_choices)
         async def arc(interaction: discord.Interaction, person: str | None = None):
-            if await guard(interaction):
-                if (why := w.blocked()):
+            if (o := await guard(interaction)):
+                if (why := o.world.blocked()):
                     await interaction.response.send_message(why, ephemeral=True)
                     return
-                who = self.scenario.agent(person) if person else None
+                who = o.scenario.agent(person) if person else None
                 await interaction.response.send_message("Something is going on in someone's life...", ephemeral=True)
-                asyncio.create_task(self._guarded(soc.start_arc(who)))
+                asyncio.create_task(o._guarded(o.world.social.start_arc(who)))
 
         # --- calendar: visible meetings, hidden promises -------------------------------------------
-        cal = w.cal
-
         @self.tree.command(name="calendar", description="Meetings and appointments (optionally the promises nobody sees)")
         @app_commands.describe(person="Only this person", hidden="Also show the promises people made to get back to someone")
         @app_commands.autocomplete(person=person_choices)
         async def calendar(interaction: discord.Interaction, person: str | None = None, hidden: bool = False):
-            if await guard(interaction):
-                await send_long(interaction, cal.calendar_text(person, hidden))
+            if (o := await guard(interaction)):
+                await send_long(interaction, o.world.cal.calendar_text(person, hidden))
 
         @self.tree.command(name="meeting", description="Put a meeting in someone's calendar")
         @app_commands.describe(person="Who", when="e.g. 15:00-16:00, tomorrow 09:30-10:30, in 20 minutes", title="What it is",
                                with_person="Optional second attendee")
         @app_commands.autocomplete(person=person_choices, with_person=person_choices)
         async def meeting(interaction: discord.Interaction, person: str, when: str, title: str, with_person: str | None = None):
-            if not await guard(interaction):
+            if (o := await guard(interaction)) is None:
                 return
-            a = self.scenario.agent(person)
-            other = self.scenario.agent(with_person) if with_person else None
+            a = o.scenario.agent(person)
+            other = o.scenario.agent(with_person) if with_person else None
             if a is None:
                 await interaction.response.send_message("I don't know that person.", ephemeral=True)
                 return
-            entry = cal.add_event(a, None, when, title + (f" @{other.handle}" if other else ""), source="boss")
+            entry = o.world.cal.add_event(a, None, when, title + (f" @{other.handle}" if other else ""), source="boss")
             await interaction.response.send_message(
                 "Scheduled." if entry else "I couldn't read that time (try 15:00-16:00, 'tomorrow 09:30' or 'in 20 minutes'), or it is already booked.",
                 ephemeral=True,
             )
 
         # --- HR: everything consequential becomes a proposal that waits for /approve ------------
-        hr = w.hr
-
         @self.tree.command(name="hr", description="Staff, pay and proposals waiting for your decision")
         async def hr_overview(interaction: discord.Interaction):
-            if await guard(interaction):
-                await send_long(interaction, hr.dashboard_text())
+            if (o := await guard(interaction)):
+                await send_long(interaction, o.world.hr.dashboard_text())
 
         @self.tree.command(name="hire", description="Ask HR to find a candidate (you approve or decline)")
         @app_commands.describe(role="What kind of person, e.g. 'a data analyst who loves spreadsheets'")
         async def hire(interaction: discord.Interaction, role: str):
-            if await guard(interaction):
-                await interaction.response.send_message(await hr.cmd_hire(role), ephemeral=True)
+            if (o := await guard(interaction)):
+                await interaction.response.send_message(await o.world.hr.cmd_hire(role), ephemeral=True)
 
         @self.tree.command(name="teamhire", description="Open a vacancy for people on a supervisor's team")
         @app_commands.describe(supervisor="Whose team", count="How many people (1-10)", role="What kind of people")
         @app_commands.autocomplete(supervisor=person_choices)
         async def teamhire(interaction: discord.Interaction, supervisor: str, count: int, role: str):
-            if await guard(interaction):
-                await interaction.response.send_message(await hr.cmd_teamhire(supervisor, count, role), ephemeral=True)
+            if (o := await guard(interaction)):
+                await interaction.response.send_message(await o.world.hr.cmd_teamhire(supervisor, count, role), ephemeral=True)
 
         @self.tree.command(name="teamcut", description="Propose letting people go from a team (nothing happens until you approve)")
         @app_commands.describe(supervisor="Whose team", who="A number of people, or a team member's name", reason="Why")
         @app_commands.autocomplete(supervisor=person_choices)
         async def teamcut(interaction: discord.Interaction, supervisor: str, who: str, reason: str):
-            if await guard(interaction):
-                await interaction.response.send_message(await hr.cmd_teamcut(supervisor, who, reason), ephemeral=True)
+            if (o := await guard(interaction)):
+                await interaction.response.send_message(await o.world.hr.cmd_teamcut(supervisor, who, reason), ephemeral=True)
 
         @self.tree.command(name="vacancies", description="Open vacancies and how many have applied")
         async def vacancies(interaction: discord.Interaction):
-            if await guard(interaction):
-                await send_long(interaction, hr.vac.text())
+            if (o := await guard(interaction)):
+                await send_long(interaction, o.world.hr.vac.text())
 
         @self.tree.command(name="closevacancy", description="Close a vacancy and turn down its applicants")
         @app_commands.describe(vacancy="Vacancy number")
         async def closevacancy(interaction: discord.Interaction, vacancy: int):
-            if await guard(interaction):
-                await interaction.response.send_message(hr.vac.close(vacancy), ephemeral=True)
+            if (o := await guard(interaction)):
+                await interaction.response.send_message(o.world.hr.vac.close(vacancy), ephemeral=True)
 
         @self.tree.command(name="fire", description="Propose letting someone go (nothing happens until you approve)")
         @app_commands.describe(person="Who", reason="Why")
         @app_commands.autocomplete(person=person_choices)
         async def fire(interaction: discord.Interaction, person: str, reason: str):
-            if await guard(interaction):
-                await interaction.response.send_message(await hr.cmd_fire(person, reason), ephemeral=True)
+            if (o := await guard(interaction)):
+                await interaction.response.send_message(await o.world.hr.cmd_fire(person, reason), ephemeral=True)
 
         @self.tree.command(name="review", description="Have HR run a performance review now")
         @app_commands.describe(person="Who")
         @app_commands.autocomplete(person=person_choices)
         async def review(interaction: discord.Interaction, person: str):
-            if await guard(interaction):
-                await interaction.response.send_message(await hr.cmd_review(person), ephemeral=True)
+            if (o := await guard(interaction)):
+                await interaction.response.send_message(await o.world.hr.cmd_review(person), ephemeral=True)
 
         @self.tree.command(name="promote", description="Propose a promotion")
         @app_commands.describe(person="Who", new_role="New job title", raise_percent="Raise that comes with it (0-50)")
         @app_commands.autocomplete(person=person_choices)
         async def promote(interaction: discord.Interaction, person: str, new_role: str, raise_percent: int = 0):
-            if await guard(interaction):
-                await interaction.response.send_message(await hr.cmd_promote(person, new_role, raise_percent), ephemeral=True)
+            if (o := await guard(interaction)):
+                await interaction.response.send_message(await o.world.hr.cmd_promote(person, new_role, raise_percent), ephemeral=True)
 
         @self.tree.command(name="raise", description="Propose a pay raise")
         @app_commands.describe(person="Who", percent="Raise in percent (1-50)")
         @app_commands.autocomplete(person=person_choices)
         async def raise_pay(interaction: discord.Interaction, person: str, percent: int):
-            if await guard(interaction):
-                await interaction.response.send_message(await hr.cmd_raise(person, percent), ephemeral=True)
+            if (o := await guard(interaction)):
+                await interaction.response.send_message(await o.world.hr.cmd_raise(person, percent), ephemeral=True)
 
         async def decide(interaction: discord.Interaction, proposal: int | None, approve: bool):
-            if not await guard(interaction):
+            if (o := await guard(interaction)) is None:
                 return
-            pid, err = hr.resolve_pending(proposal)
-            await send_long(interaction, err if pid is None else hr.decide(pid, approve))
+            pid, err = o.world.hr.resolve_pending(proposal)
+            await send_long(interaction, err if pid is None else o.world.hr.decide(pid, approve))
 
         @self.tree.command(name="approve", description="Approve a proposal from HR")
         @app_commands.describe(proposal="Which one (optional if only one is waiting)")
@@ -545,9 +591,9 @@ class CompanyBot(discord.Client):
 
         @self.tree.command(name="event", description="Trigger a random company event now")
         async def event(interaction: discord.Interaction):
-            if await guard(interaction):
-                if (why := w.blocked()):
+            if (o := await guard(interaction)):
+                if (why := o.world.blocked()):
                     await interaction.response.send_message(why, ephemeral=True)
                     return
                 await interaction.response.send_message("Something's happening...", ephemeral=True)
-                asyncio.create_task(self._guarded(w.fire_event()))
+                asyncio.create_task(o._guarded(o.world.fire_event()))

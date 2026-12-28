@@ -70,8 +70,8 @@ class WorldSideTests(unittest.TestCase):
 class DiscordSideTests(unittest.TestCase):
     def setUp(self):
         self.b = bot()
-        self.b.chan_key_by_discord_id[7] = "boardroom"
-        self.b.world.on_boss_message = AsyncMock()
+        self.b.offices[0].chan_key_by_discord_id[7] = "boardroom"
+        self.b.offices[0].world.on_boss_message = AsyncMock()
 
     def hook_msg(self, name, text):
         m = MagicMock(spec=discord.Message)
@@ -85,7 +85,7 @@ class DiscordSideTests(unittest.TestCase):
             await self.b.on_message(msg)
             await asyncio.sleep(0.01)
         run(f())
-        return self.b.world.on_boss_message
+        return self.b.offices[0].world.on_boss_message
 
     def test_reply_button(self):
         for resolved in (True, False):
@@ -100,23 +100,23 @@ class DiscordSideTests(unittest.TestCase):
     def test_thread_on_a_message(self):
         th = MagicMock(spec=discord.Thread)
         th.id, th.parent_id, th.name = 555, 7, "Money"
-        self.b.channels_by_id["boardroom"] = NS(fetch_message=AsyncMock(return_value=self.hook_msg("Marcus Hale · CFO", "We are broke")))
+        self.b.offices[0].channels_by_id["boardroom"] = NS(fetch_message=AsyncMock(return_value=self.hook_msg("Marcus Hale · CFO", "We are broke")))
         self.send(channel=th).assert_awaited_with(T, "why?", to="marcus", quote="")
-        self.assertIn("We are broke", self.b.world.state.recent(T, 1)[0]["text"])
+        self.assertIn("We are broke", self.b.offices[0].world.state.recent(T, 1)[0]["text"])
 
     def test_answers_go_into_the_thread_through_the_channels_webhook(self):
         hook = NS(send=AsyncMock())
-        self.b.webhooks["boardroom"] = hook
-        self.b.channels_by_id["boardroom"] = NS(typing=AsyncMock())
-        self.b.world.wait_plan = lambda *a: (0, 0.001)
+        self.b.offices[0].webhooks["boardroom"] = hook
+        self.b.offices[0].channels_by_id["boardroom"] = NS(typing=AsyncMock())
+        self.b.offices[0].world.wait_plan = lambda *a: (0, 0.001)
         bad = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403, reason="x"), "no"))
         self.b.get_partial_messageable = lambda i: NS(typing=bad)
-        vera = self.b.scenario.agent("vera")
-        run(self.b._say(T, vera, "hi"))  # not being allowed to show "typing" doesn't stop the message
+        vera = self.b.offices[0].scenario.agent("vera")
+        run(self.b.offices[0]._say(T, vera, "hi"))  # not being allowed to show "typing" doesn't stop the message
         self.assertEqual(hook.send.await_args.kwargs["thread"].id, 555)
-        run(self.b._say("boardroom", vera, "hi"))
+        run(self.b.offices[0]._say("boardroom", vera, "hi"))
         self.assertNotIn("thread", hook.send.await_args.kwargs)
-        run(self.b._send_file(T, vera, "a.txt", b"x"))
+        run(self.b.offices[0]._send_file(T, vera, "a.txt", b"x"))
         self.assertEqual(hook.send.await_args.kwargs["thread"].id, 555)
 
 

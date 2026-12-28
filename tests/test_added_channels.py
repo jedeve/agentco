@@ -176,7 +176,7 @@ class CommandTests(unittest.TestCase):
     def test_commands(self):
         b, i = bot(), interaction()
         i.response.defer = AsyncMock()
-        b.world.roster_changed = AsyncMock()
+        b.offices[0].world.roster_changed = AsyncMock()
 
         def channel(user, **kw):
             it = interaction(user)
@@ -184,17 +184,17 @@ class CommandTests(unittest.TestCase):
 
             async def f():
                 await b.tree.get_command("channel").callback(it, **kw)
-                for t in list(b.world._tasks):
+                for t in list(b.offices[0].world._tasks):
                     t.cancel()
             run(f())
             return it
         channel(99, name="books", topic="Books")
-        self.assertIsNone(b.scenario.channel("books"))
+        self.assertIsNone(b.offices[0].scenario.channel("books"))
         self.assertIn("Created", channel(42, name="books", topic="Books").followup.send.await_args.args[0])
         call(b, "remember", i, text="No meetings on Friday")
         self.assertIn("Everyone", i.response.send_message.await_args.args[0])
         call(b, "closechannel", i, name="books")
-        self.assertIsNone(b.scenario.channel("books"))
+        self.assertIsNone(b.offices[0].scenario.channel("books"))
 
 
 if __name__ == "__main__":

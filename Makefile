@@ -21,7 +21,8 @@ logs:     ## follow the log
 check:    ## validate the scenario in .env (or: make check S=pirate_radio)
 	docker compose run --rm agentco python main.py --check $(if $(S),--scenario $(S))
 
-reset:    ## wipe saved chat/stats for the company in .env, then start fresh
+reset:    ## wipe saved chat/stats of one company, then start fresh (with several in .env: make reset S=pirate_radio)
+	@if [ -z "$(S)" ] && grep -q '^SCENARIO=.*,' .env; then echo "You run several companies. Say which one to wipe: make reset S=<company>"; exit 1; fi
 	docker compose down
-	docker compose run --rm agentco python main.py --reset --check
+	docker compose run --rm agentco python main.py --reset --check $(if $(S),--scenario $(S))
 	docker compose up -d

@@ -368,3 +368,21 @@ def load_scenario(path: str | Path) -> Scenario:
         stats=stats,
         stat_limits=limits,
     )
+
+
+def load_companies(folder: Path, names: str) -> list[Scenario]:
+    """`names`: folder names separated by commas (SCENARIO in .env)."""
+    keys = list(dict.fromkeys(k for k in (n.strip() for n in names.split(",")) if k))
+    if not keys:
+        raise ScenarioError("no company given; set SCENARIO in .env")
+    out = []
+    for key in keys:
+        try:
+            out.append(load_scenario(folder / key))
+        except ScenarioError as e:
+            raise ScenarioError(f"{key}: {e}") from e
+    seen: dict[str, str] = {}
+    for s in out:  # the Discord category is found by the company's name
+        if (other := seen.setdefault(s.company.strip().lower(), s.key)) != s.key:
+            raise ScenarioError(f"{other} and {s.key} have the same company name '{s.company}'; give one of them another name")
+    return out
