@@ -88,7 +88,7 @@ class Channels:
         if bad or bad2:
             return f"I don't know who {', '.join(bad + bad2)} is, so nothing was changed. (People on a team follow their manager.)"
         old = self.s.channel(cid)
-        if cid.startswith("dm-") or (old and old.private):
+        if cid.startswith("dm-") or cid == "backchannel" or (old and old.private):
             return f"#{cid} is a private channel, so that can't be changed."
         if old:
             result = await self._change(old, topic, add, out, social, by)

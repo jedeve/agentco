@@ -178,7 +178,7 @@ agents:
 
 settings:
   payroll_stat: cash   # HR: salaries are paid from this stat once a month
-  # Extra, on-topic feeds. General news, holidays and the private back-channel are automatic for every company.
+  # Extra, on-topic feeds. General news, holidays and private DMs are automatic for every company.
   news_feeds:
     - https://spacenews.com/feed/
     - https://www.nasa.gov/feed/

@@ -184,12 +184,11 @@ words come from the conversation; Claude is told to keep the company's and peopl
     with `news_defaults: false`). A character may bring one up in their own words, only if it plausibly fits their
     world, with the link. Tragic or contested news is skipped, headlines are treated as untrusted data and each is offered once.
     The server only downloads the public feeds; nothing about you or your company is sent.
-  - *Back-channel:* every company automatically gets a private `#backchannel` only you can see (needs `OWNER_ID`),
-    where people whisper. Define your own `private: true` channel, or `backchannel: false`, to change that.
 - **One-to-one chats.** Every person automatically gets a private `#dm-<id>` channel that only you can see
   (needs `OWNER_ID`). Only they answer there, no name needed. Discord has no channel icons, so each DM opens with a
   profile card showing their avatar, and their messages use it too. Unprompted whispers arrive in the whisperer's own DM
-  (in `#backchannel` when DMs are off). Turn off with `dm_channels: false`
+  for gossip, worries and warnings. Turn off with `dm_channels: false`: people then whisper in one shared private
+  `#backchannel` instead (`backchannel: false` for neither). A `#backchannel` left in Discord from before can be deleted
   (Discord allows 50 channels per category).
 - **Teams: the people below your supervisors.** Give a manager `team_size: 14` (and optionally `team_about:`) in the yaml and
   they lead a team. The first time the company runs, the model invents `team_named` (default 3) of those people once, with
@@ -239,7 +238,7 @@ words come from the conversation; Claude is told to keep the company's and peopl
   weekends, and grumpy replies if you message at 3am. Set `settings.timezone` (e.g. `Europe/Amsterdam`) in the
   yaml, otherwise the `TZ` environment variable, otherwise UTC. Hours: `work_hours: [9, 18]`.
 - **They contact you.** Occasionally someone pings `@you` in a channel when they need you (real notification, needs
-  `OWNER_ID`). In a channel with `private: true` (`#backchannel`; visible only to you and the bot) people whisper
+  `OWNER_ID`). In their DM (or a channel with `private: true`, visible only to you and the bot) people whisper
   gossip, worries and warnings. Reply there and the whisperer answers.
 
 Tuning knobs live under `settings:` in the yaml (`quirk_chance`, `busy_chance`, `ping_chance`,
@@ -367,7 +366,7 @@ included. The slash commands and the bot's own notices (proposals, `/status`...)
 **By hand:**
 
 Copy `scenarios/pirate_radio/` and edit. A scenario can be tiny (a company, a setting, a few people and a channel):
-holidays, news, sick days, the back-channel, memory, storylines, events and spreadsheets all come from the engine.
+holidays, news, sick days, DMs, memory, storylines, events and spreadsheets all come from the engine.
 Fields:
 
 | field | meaning |

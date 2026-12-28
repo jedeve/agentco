@@ -499,10 +499,14 @@ class NewFeatureTests(unittest.TestCase):
         self.assertEqual(len(said), 2)  # only the whisperer answers
 
     def test_whisper_falls_back_to_backchannel_without_dms(self):
-        w, said, _ = make(whisper_chance=1.0, event_chance=0.0, max_agent_streak=1000)
-        w.s.channels = [c for c in w.s.channels if not c.agent]  # as if dm_channels were off
-        run(w.chatter_tick())
-        self.assertEqual(said[0][0], "backchannel")
+        sc = EveryCompanyGetsItTests.minimal(self, "settings: {dm_channels: false, whisper_chance: 1.0, time_of_day: false}\n")
+        self.assertEqual([c.id for c in sc.channels if c.private], ["backchannel"])
+        said = []
+
+        async def say(ch, agent, text, waited=0.0):
+            said.append(ch)
+        run(World(sc, State(), FakeLLM("Psst."), say, now=lambda: TUESDAY_11)._reach_out("evening"))
+        self.assertEqual(said, ["backchannel"])
 
     def test_every_person_has_a_one_to_one_dm_channel(self):
         w, said, _ = make()
@@ -518,7 +522,7 @@ class NewFeatureTests(unittest.TestCase):
         w, said, _ = make(event_chance=0.0, max_agent_streak=1000)
         for _ in range(80):
             run(w.chatter_tick())
-        self.assertFalse(any(m[0] == "backchannel" for m in said))
+        self.assertFalse(any(m[0].startswith("dm-") for m in said))
 
 
 EVENT = {"channel": "finance", "reporter": "marcus", "text": "A customer paid an invoice two weeks early.", "effects": {"cash": 200000, "fame": 3}}
@@ -793,7 +797,7 @@ class GroupQuestionTests(unittest.TestCase):
         run(w.on_boss_message("watercooler", "@teo how was your weekend?"))
         self.assertEqual(len(said), 1)
         w2, said2, llm2 = self.make()
-        run(w2.on_boss_message("backchannel", "anything else you wanted to tell me?"))
+        run(w2.on_boss_message("dm-teo", "anything else you wanted to tell me?"))
         self.assertEqual(len(said2), 1)
         self.assertNotIn("GROUP:", llm2.calls[0][2])
 
@@ -1021,19 +1025,16 @@ class EveryCompanyGetsItTests(unittest.TestCase):
         )
         return load_scenario(d)
 
-    def test_a_bare_scenario_gets_backchannel_holidays_and_news(self):
+    def test_a_bare_scenario_gets_dms_holidays_and_news(self):
         import os
 
         sc = self.minimal()
-        back = sc.channel("backchannel")
-        self.assertTrue(back.private)
-        self.assertTrue(all("backchannel" in a.channels for a in sc.agents))
+        self.assertEqual([c.id for c in sc.channels if c.private], ["dm-ann", "dm-bo"])  # and no back-channel next to them
         sc.settings.timezone = "Europe/Amsterdam"
         w = World(sc, State(), FakeLLM(), lambda *a: None, now=lambda: TUESDAY_11)
         self.assertEqual(w.country, "NL")  # derived from the timezone
         self.assertTrue(w.holiday_name(datetime(2027, 1, 1).date()))
         self.assertEqual(w.news_feeds(), DEFAULT_NEWS_FEEDS)  # general news without any configuration
-        self.assertIn("backchannel", [c.id for c in sc.channels if c.private])
 
     def test_country_precedence_and_opt_outs(self):
         import os
@@ -1044,7 +1045,7 @@ class EveryCompanyGetsItTests(unittest.TestCase):
         sc2 = self.minimal()  # UTC and no country: nothing to follow, but no crash
         w2 = World(sc2, State(), FakeLLM(), lambda *a: None)
         self.assertEqual((w2.country, w2.holiday_name(datetime(2027, 1, 1).date())), ("", None))
-        sc3 = self.minimal("settings:\n  holidays_enabled: false\n  backchannel: false\n  news_defaults: false\n  timezone: Europe/Amsterdam\n  news_feeds: [https://example.com/f]\n")
+        sc3 = self.minimal("settings:\n  holidays_enabled: false\n  dm_channels: false\n  backchannel: false\n  news_defaults: false\n  timezone: Europe/Amsterdam\n  news_feeds: [https://example.com/f]\n")
         w3 = World(sc3, State(), FakeLLM(), lambda *a: None)
         self.assertEqual(w3.country, "")
         self.assertIsNone(sc3.channel("backchannel"))
@@ -1128,7 +1129,7 @@ class TimingTests(unittest.TestCase):
         self.assertGreater(w.attention_delay(w.s.agent("teo"), w.s.channel("watercooler"), False), 180)
         w.rng = FixedRng(0.99)  # being called by name shifts the roll toward quicker answers
         self.assertLess(w.attention_delay(w.s.agent("teo"), w.s.channel("watercooler"), True), 150)
-        self.assertEqual(w.attention_delay(a, w.s.channel("backchannel"), False), 0.0)  # whisperers hover
+        self.assertEqual(w.attention_delay(a, w.s.channel("dm-nova"), False), 0.0)  # whisperers hover
         teo, wc = w.s.agent("teo"), w.s.channel("watercooler")  # not in the conversation
         w.s.settings.latency_scale = 2.0
         w.rng = FixedRng(0.5)

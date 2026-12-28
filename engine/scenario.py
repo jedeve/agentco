@@ -144,7 +144,7 @@ class Settings:
     country: str = ""  # ISO code (NL, US, GB...). Empty: COUNTRY in .env, else derived from the timezone
     holidays_enabled: bool = True  # every company follows public holidays; set false for one that never closes
     dm_channels: bool = True  # every person gets a private one-to-one channel (#dm-<id>) with you
-    backchannel: bool = True  # every company gets a private channel where people whisper to you
+    backchannel: bool = True  # without DMs: one private channel where people whisper to you (with DMs they do that in their own)
     sick_chance: float = 0.03  # per person per work day
     max_absent: int = 1
     news_defaults: bool = True  # also use the general feeds from NEWS_FEEDS in .env (or the built-in ones)
@@ -344,7 +344,7 @@ def load_scenario(path: str | Path) -> Scenario:
     if len(ids) != len(agents):
         raise ScenarioError("duplicate agent ids")
 
-    if settings.backchannel and not any(c.private for c in channels) and "backchannel" not in {c.id for c in channels}:
+    if settings.backchannel and not settings.dm_channels and not any(c.private for c in channels) and "backchannel" not in {c.id for c in channels}:
         channels.append(Channel("backchannel", "Private. Only you can see this. People tell you things they won't say in front of the team.", 0.0, True))
         for a in agents:
             a.channels.append("backchannel")
