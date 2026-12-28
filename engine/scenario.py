@@ -195,6 +195,16 @@ class Settings:
     max_promise_carry: int = 2  # how many times a missed promise is rescheduled before they give up and apologise
     max_pending_promises: int = 3  # open promises per person
     meeting_recap_chance: float = 0.35  # chance someone says something about a meeting when it ends
+    # meetings that are really held, in a thread (engine/meetings.py)
+    meetings_enabled: bool = True
+    meeting_chance: float = 0.02  # per scheduler tick, during work hours: someone feels something needs a meeting and calls one
+    meeting_gap_minutes: float = 150  # minimum time between two such moments
+    meeting_invite_chance: float = 0.4  # chance they want you there too
+    interview_after_hours: float = 2  # a shortlist you haven't decided on: HR starts arranging interviews after this long
+    meeting_play_chance: float = 0.3  # chance a meeting mentioned in passing ("design review at 3 with Vera") is held too
+    max_own_meetings: int = 2  # meetings they start themselves, at most this many per day
+    meeting_max_messages: int = 12  # planned messages in one meeting; answers to you come on top
+    meeting_wait_minutes: float = 5  # how long they wait for you before starting without you
     max_team_size: int = 40  # headcount limit per team
     # vacancies: every hire starts as a vacancy that applicants answer over the next days (engine/vacancies.py)
     vacancy_days: float = 2.0  # how long applications stay open

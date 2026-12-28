@@ -53,7 +53,7 @@ class Office:
         self.bot = bot
         self.scenario = scenario
         self.world = World(scenario, state, llm, self._say, send_file=self._send_file, roster_changed=self._on_roster_change,
-                           put_reaction=self._react)
+                           put_reaction=self._react, start_thread=self._start_thread)
         self._react_warned = False
         self.channels_by_id: dict[str, discord.TextChannel] = {}
         self.chan_key_by_discord_id: dict[int, str] = {}
@@ -192,6 +192,14 @@ class Office:
             log.info("Could not react with %s: %s", emoji, e)
         return False
 
+    async def _start_thread(self, channel_id: str, title: str) -> int | None:
+        """A meeting starts: open a thread for it."""
+        try:
+            return (await self.channels_by_id[channel_id].create_thread(name=title[:100], type=discord.ChannelType.public_thread)).id
+        except (KeyError, discord.HTTPException) as e:
+            log.warning("Could not open a thread in #%s: %s", channel_id, e)
+            return None
+
     async def _send_file(self, channel_id: str, agent: Agent, filename: str, data: bytes):
         _, where = self._place(channel_id)
         await self.webhooks[base_id(channel_id)].send(
@@ -248,7 +256,7 @@ class Office:
         if m is None or not m.webhook_id:
             return None
         name = m.author.name.split(" · ")[0]
-        return next((p.id for p in [*self.scenario.agents, *self.world.teams.all_staff()] if p.name == name), None)
+        return next((p.id for p in [*self.scenario.agents, *self.world.teams.all_staff()] if p.name == name), None) or self.world.meetings.guest_id(name)
 
     def _quote(self, m: discord.Message) -> str:
         who = m.author.name.split(" · ")[0] if m.webhook_id else "the office" if m.author.bot else "your own message"
@@ -561,21 +569,29 @@ class CompanyBot(discord.Client):
             if (o := await guard(interaction)):
                 await send_long(interaction, o.world.cal.calendar_text(person, hidden))
 
-        @self.tree.command(name="meeting", description="Put a meeting in someone's calendar")
-        @app_commands.describe(person="Who", when="e.g. 15:00-16:00, tomorrow 09:30-10:30, in 20 minutes", title="What it is",
-                               with_person="Optional second attendee")
-        @app_commands.autocomplete(person=person_choices, with_person=person_choices)
-        async def meeting(interaction: discord.Interaction, person: str, when: str, title: str, with_person: str | None = None):
+        @self.tree.command(name="meeting", description="Plan a meeting; it is held in a thread, with you or without you")
+        @app_commands.describe(person="Who leads it", when="e.g. now, 15:00-16:00, tomorrow 09:30-10:30, in 20 minutes", title="What it is about",
+                               with_person="Second attendee", and_person="Third attendee", agenda="Points to discuss, separated by ;",
+                               join="Are you there yourself? (default: yes)")
+        @app_commands.autocomplete(person=person_choices, with_person=person_choices, and_person=person_choices)
+        async def meeting(interaction: discord.Interaction, person: str, when: str, title: str, with_person: str | None = None,
+                          and_person: str | None = None, agenda: str = "", join: bool = True):
             if (o := await guard(interaction)) is None:
                 return
             a = o.scenario.agent(person)
-            other = o.scenario.agent(with_person) if with_person else None
             if a is None:
                 await interaction.response.send_message("I don't know that person.", ephemeral=True)
                 return
-            entry = o.world.cal.add_event(a, None, when, title + (f" @{other.handle}" if other else ""), source="boss")
+            w = o.world
+            others = list(dict.fromkeys(i for i in (with_person, and_person) if i and i != a.id and o.scenario.agent(i)))
+            points = [" ".join(x.split())[:100] for x in agenda.split(";") if x.strip()][:4]
+            held = w.meetings.available and (join or others)  # one person without you has nobody to talk to: they are just away
+            entry = w.cal.add_event(a, None, when, title, source="boss", others=others or None,
+                                    live={"kind": "meeting", "boss": join, "agenda": points} if held else None)
+            if entry and held:
+                w.meetings.soon(entry)
             await interaction.response.send_message(
-                "Scheduled." if entry else "I couldn't read that time (try 15:00-16:00, 'tomorrow 09:30' or 'in 20 minutes'), or it is already booked.",
+                f"Scheduled: {w.cal.when_text(entry)}." + (" A thread opens when it starts" + (", and you will be called in." if join else ".") if held else "") if entry else "I couldn't read that time (try 15:00-16:00, 'tomorrow 09:30' or 'in 20 minutes'), or it is already booked.",
                 ephemeral=True,
             )
 

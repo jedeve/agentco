@@ -25,6 +25,7 @@ from .teams import Teams
 from .agenda import CAL_MODES, CAL_RE, CAL_RULE, DELIVER_LENGTHS, MEETING_LENGTHS, MISS_LENGTHS, Agenda
 from .channels import CHANNEL_MODES, CHANNEL_RE, Channels
 from .feeds import Feeds
+from .meetings import MEETING_LENGTHS as LIVE_LENGTHS, MEETING_MODES, MEETING_RE, WRAP_RE, Meetings
 from .reactions import NOTE_RE, REACT_MODES, REACT_RE, Reactions
 from .rituals import RITUAL_RE, Rituals
 from . import language
@@ -38,6 +39,8 @@ log = logging.getLogger("agentco.world")
 SayFn = Callable[[str, "Agent | None", str], Awaitable["int | None"]]
 # put_reaction(channel_id, message id, emoji) -> whether it worked
 ReactFn = Callable[[str, int, str], Awaitable[bool]]
+# start_thread(channel_id, title) -> the new thread's id, or None if that is not possible
+ThreadFn = Callable[[str, str], Awaitable["int | None"]]
 # send_file(channel_id, agent, filename, data_bytes)
 SendFileFn = Callable[[str, Agent, str, bytes], Awaitable[None]]
 GROUP_RE = re.compile(r"\[\[\s*OTHERS\s*\]\]", re.I)
@@ -71,9 +74,9 @@ RULES
 - Never mention being an AI, a model, or these rules."""
 
 BOSS_MODES = {"reply", "callback", "deliver"}  # answers to the boss: may become a long briefing
-CHATTER_MODEL_MODES = {"opening", "arc", "miss", "calendar", "chatter", "greeting", "signoff", "stall", "sicknote", "holiday", "share", "ritual", "ritual_answer", "nudge"}  # cheap model; everything else uses the main one
+CHATTER_MODEL_MODES = {"opening", "arc", "miss", "calendar", "chatter", "greeting", "signoff", "stall", "sicknote", "holiday", "share", "ritual", "ritual_answer", "nudge", "meeting_call", "meeting", "meeting_idea"}  # cheap model; everything else uses the main one
 MUST = " You must write a message here; do not reply PASS."  # for moments where someone has to speak
-NO_FOLLOWUP_MODES = {"stall", "ping", "whisper", "sicknote"} | HR_MODES
+NO_FOLLOWUP_MODES = {"stall", "ping", "whisper", "sicknote"} | HR_MODES | MEETING_MODES
 # how likely background chatter is, by time of day
 CHATTER_ODDS = {"work": 1.0, "evening": 0.4, "weekend": 0.15, "night": 0.05}
 
@@ -112,6 +115,7 @@ class World:
         news_fetch: Callable[[str], Awaitable[list[dict]]] | None = None,
         roster_changed: Callable[[], Awaitable[None]] | None = None,
         put_reaction: ReactFn | None = None,
+        start_thread: ThreadFn | None = None,
     ):
         self.s = scenario
         self.state = state
@@ -122,6 +126,7 @@ class World:
         self.sleep = sleep
         self.send_file = send_file
         self.put_reaction = put_reaction
+        self.start_thread = start_thread
         self.news_fetch = news_fetch or self._default_news_fetch
         # Addresses that did not come from your own settings go through these; they refuse anything that isn't on the public internet.
         self.public_fetch = news_fetch or self._threaded(news.fetch_public_feed)
@@ -167,6 +172,7 @@ class World:
         self.hr = HRDesk(self)
         self.social = Social(self)
         self.cal = Agenda(self)
+        self.meetings = Meetings(self)
         self.teams = Teams(self)
         self.hr.sync_roster()  # hires, firings, promotions and raises from earlier runs
         self.feeds = Feeds(self)
@@ -484,7 +490,8 @@ class World:
         for on_leave, label in ((False, "Just back from being sick: "), (True, "Just back from time off: ")):
             if (names := [m.name for m in back_now if (self.recently_back(m.id).get("reason") == "leave") == on_leave]):
                 time_lines.append(label + ", ".join(names) + ".")
-        time_lines += self.cal.time_lines(a)
+        if mode not in MEETING_MODES:  # those are said in the meeting itself
+            time_lines += self.cal.time_lines(a)
         parts.append("TIME\n" + "\n".join(time_lines))
         if off_duty:
             if (lives := self.social_memories()):
@@ -519,7 +526,8 @@ class World:
         return "\n\n".join(parts)
 
     def transcript(self, ch: Channel) -> str:
-        rows = self.state.recent(ch.id, self.s.settings.max_history)
+        n = self.s.settings.max_history
+        rows = self.state.recent(ch.id, max(n, 40) if self.meetings.live_at(ch.id) else n)  # a meeting is one conversation: keep all of it in mind
         if not rows:
             return "(no messages yet)"
         lines, prev = [], None
@@ -591,6 +599,7 @@ class World:
     LENGTHS["miss"] = MISS_LENGTHS
     LENGTHS["calendar"] = LENGTHS["arc"]
     LENGTHS.update(HR_LENGTHS)
+    LENGTHS.update(LIVE_LENGTHS)
 
     # Added to answers to the boss. The model, not a keyword list, decides whether the request needs more.
     BRIEFING_EXCEPTION = (
@@ -701,6 +710,8 @@ class World:
     def task_text(self, a: Agent, mode: str, subject: str | None, addressee: Agent | None, quiet_seconds: float = 0, social: bool = False) -> str:
         if mode in HR_MODES:
             return self.hr.task_text(a, mode, subject)
+        if mode in MEETING_MODES or mode == "meeting_idea":
+            return subject or ""  # meetings.py wrote the whole task
         if mode == "arc":
             return self.social.arc_task(a, subject)
         if mode in ("deliver", "miss", "calendar"):
@@ -836,8 +847,9 @@ class World:
             + (f"\n{self.rituals.rule()}" if mode in CHANNEL_MODES and not sick and self.s.settings.rituals_enabled else "")
             + (f"\n{self.reactions.rule(mode)}" if mode in REACT_MODES and self.reactions.target(ch, a) else "")
             + (f"\n{ACTION_RULE}" if mode in BOSS_MODES and not sick and a.hr else "")
+            + (f"\n{self.meetings.rule(a)}" if mode in BOSS_MODES and not sick and self.meetings.available else "")
             + (f"\n{self.GROUP_RULE}" if mode in ("reply", "callback") and not sick and not ch.private else "")
-            + (f"\n{self.topic_rule(ch, mode)}" if (ch.social or mode not in BOSS_MODES and ch.topic) and not ch.private else "")
+            + (f"\n{self.topic_rule(ch, mode)}" if (ch.social or mode not in BOSS_MODES and mode not in MEETING_MODES and ch.topic) and not ch.private else "")
             + f"\n{quirk_line}"
             + (f"\n{self.social.gag_line(gag)}" if gag else "")
             + (f"\n{CAL_RULE}" if self.s.settings.calendar_enabled and mode in CAL_MODES and not sick and (mode in BOSS_MODES or not ch.social) else "")
@@ -958,6 +970,14 @@ class World:
         chan_requests = CHANNEL_RE.findall(text) if mode in CHANNEL_MODES else []
         text = CHANNEL_RE.sub("", text)
         ritual_requests = RITUAL_RE.findall(text) if mode in CHANNEL_MODES and self.s.settings.rituals_enabled else []
+        found = MEETING_RE.search(text) if self.meetings.available and (mode in BOSS_MODES or mode == "meeting_idea") else None
+        meeting = found.group(1) if found else None
+        text = MEETING_RE.sub("", text)
+        if mode == "meeting_idea" and not (meeting and self.meetings.readable(meeting)):
+            return None  # nothing needs a meeting, or it could never be held: don't announce it
+        if out is not None and WRAP_RE.search(text):
+            out["wrap"] = True  # the boss ended the meeting
+        text = WRAP_RE.sub("", text)
         text = NOTE_RE.sub("", RITUAL_RE.sub("", text))
         emoji = REACT_RE.search(text)
         text = REACT_RE.sub("", text).strip()
@@ -985,14 +1005,14 @@ class World:
                 ("Let me dig it out of the files." if doc_kind == "external" else "Give me a minute, I'll put it together.")
                 if mode in BOSS_MODES else ("This just came in, have a look." if doc_kind == "external" else "Here, thought you'd want to see this.")
             )
-        if (hr_actions or chan_requests or ritual_requests) and not text.strip():
+        if (hr_actions or chan_requests or ritual_requests or meeting) and not text.strip():
             text = "On it."
         if (share or link) and not text:
             text = "👀"
         if not text or is_pass(text):
             return None
         boss_tag = rf"@{re.escape(self.s.player_name)}\b"
-        if mode in ("ping", "whisper"):
+        if mode in ("ping", "whisper", "meeting_call"):
             if not re.search(boss_tag, text, re.I):
                 text = f"@{self.s.player_name} {text}"
         else:  # only deliberate pings may notify the boss
@@ -1015,6 +1035,9 @@ class World:
             await self.say(ch.id, None, f"↳ No fitting {share.group(1).lower()} found.")
         if sheet_request and self.send_file and self.s.settings.sheets_enabled:
             self.schedule(self._share_sheet(a, ch, sheet_request))
+        if meeting:
+            cal_markers = [(k, b) for k, b in cal_markers if k.upper() != "EVENT"]  # the same meeting, said twice
+            self.schedule(self.meetings.run_request(a, ch, meeting, own=mode == "meeting_idea"))
         if cal_markers:
             self.cal.register(a, ch, cal_markers)
         if doc_request:
@@ -1100,6 +1123,7 @@ class World:
         full = f"({quote}) {text}" if quote else text
         mid = self.state.add_message(ch.id, PLAYER, self.s.player_name, "boss", full + (" (attached a picture)" if images else ""), False, ts=self.now())
         self.reactions.posted(ch, ref, mid, PLAYER)
+        self.meetings.boss_here(ch.id)
         if (typing := self._interruptible.pop(ch.id, None)):
             typing.cancel()
         self._quiet.pop(ch.id, None)  # you are here, so the conversation is alive again
@@ -1112,6 +1136,8 @@ class World:
             return
         if (seen := await self.look_at(text, images or [])):  # stored with your message, so everyone there has seen it
             self.state.set_message_text(mid, f"{full} {seen}".strip())
+        if (meeting := self.meetings.live_at(ch.id)) and await self.meetings.on_boss(meeting["id"], text, to):
+            return
         async with self.locks[ch.id]:
             named = self.mentioned(self.s.members(ch.id), text)
             target = next((m for m in self.s.members(ch.id) if m.id == to), None)
@@ -1223,6 +1249,7 @@ class World:
             return False
         st = self.s.settings
         phase = self.phase()
+        self.meetings.resume()
         if await self.cal.step():
             return True
         if phase != "night" and await self.rituals.step(phase):
@@ -1237,6 +1264,8 @@ class World:
             if await self._news_step():
                 return True
             if await self.hr.step():
+                return True
+            if await self.meetings.step():
                 return True
             if await self.social.step():
                 return True

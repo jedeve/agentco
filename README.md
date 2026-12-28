@@ -23,8 +23,9 @@ mix. Switching back to an old scenario resumes where it left off.
    - Reset/copy the **token** → `DISCORD_TOKEN`
    - Enable **Message Content Intent** (privileged intents section)
 2. **Invite it** (replace `APP_ID` with the Application ID from General Information):
-   `https://discord.com/oauth2/authorize?client_id=APP_ID&scope=bot%20applications.commands&permissions=536939600`
-   (permissions: Manage Channels, Manage Webhooks, View Channels, Send Messages, Read Message History, Add Reactions)
+   `https://discord.com/oauth2/authorize?client_id=APP_ID&scope=bot%20applications.commands&permissions=309774584912`
+   (permissions: Manage Channels, Manage Webhooks, View Channels, Send Messages, Read Message History, Add Reactions,
+   Create Public Threads, Send Messages in Threads)
 3. **IDs.** Discord → Settings → Advanced → Developer Mode on. Right-click your server → Copy Server ID →
    `DISCORD_GUILD_ID`. Right-click yourself → Copy User ID → `OWNER_ID`. Don't skip this one: without it anyone in the
    server can command the company, and the private channels are visible to everyone. If you set it later, the bot closes
@@ -274,7 +275,7 @@ shows in the chat). Turn it off with `calendar_enabled: false`.
   of them. While it is on they are away: they drop out of chatter and group answers, colleagues' prompts say who is in a meeting and
   until when, and if you address them anyway they answer in a few words from their phone ("in a meeting, back after"). When it ends they
   sometimes say something about it (`meeting_recap_chance`). `/calendar [person]` lists what is on; `/meeting person when title` books
-  one yourself ("15:00-16:00", "tomorrow 09:30-10:30", "in 20 minutes").
+  one yourself ("now", "15:00-16:00", "tomorrow 09:30-10:30", "in 20 minutes"), and that one is really held (see below).
 - **Invisible: promises.** "I'll get back to you before 4" becomes a hidden entry. `/calendar` doesn't list it (add `hidden: true` if you
   want to peek), but the character has it in their own prompt and memory and **must deliver somewhere before the deadline**, saying
   the real answer in their own words. A promise to send a sheet or document can carry the file with it.
@@ -287,6 +288,22 @@ shows in the chat). Turn it off with `calendar_enabled: false`.
   - Nothing happens at night, and a delivery that is no longer needed (the chat moved on) can simply pass.
 - Times are read by code, not the model: `15:00-16:00`, `3pm`, `friday 14:00`, `in 2 hours for 30 minutes`, `eod`; unreadable or absurd
   ones are ignored. Settings: `promise_keep_chance`, `max_promise_carry`, `max_pending_promises`, `meeting_recap_chance`.
+
+### Meetings that are really held
+
+Meetings come out of the conversation, no command needed, and are held in a **thread** in a work channel (a one-to-one agreed in a DM stays there).
+
+- **You want one:** say so. "Nova, let's sit down with Vera at 3 about the budget", "can we talk now?", "Marcus and Teo, sort this out together,
+  without me". No time named: they pick one. "I can't make it", "move it to 4" and "cancel that" work too.
+- **They want one:** when something needs a proper talk, someone calls a meeting in a work channel (`meeting_chance`, at most `max_own_meetings` a
+  day), sometimes with you invited (`meeting_invite_chance`). A meeting mentioned in passing may be held as well (`meeting_play_chance`).
+- If you are expected you are called into the thread. They wait `meeting_wait_minutes` (default 5) and then start without you. You can walk into any
+  other meeting too: just write in its thread.
+- Everyone comes with their own interest. Whoever you name (or reply to) answers, otherwise the last speaker. The others hold back while you talk.
+- It ends when the agenda is done or when you say so ("let's wrap up").
+- Then there are **notes**: decisions go into the company's memory, action items become promises (see above), so people deliver or miss them.
+- Length: `meeting_max_messages` (default 12), plus answers to you. It all counts toward the daily limits; a pause or restart picks the meeting up again.
+- Turn it off with `meetings_enabled: false`. If you invited the bot earlier, check that it may create public threads and write in them.
 
 ## HR: hiring, firing, reviews, pay and work-life balance
 
@@ -342,6 +359,19 @@ proposal per applicant, and says who stands out. `/approve` one and the position
 positions you approve several; the rest are then turned down automatically. Declining all of them closes the vacancy with
 nobody hired, and a vacancy without a single applicant closes by itself. At most `max_vacancies` are open at once, and open
 vacancies count toward `max_staff` and `max_team_size`. People hired onto a team become named characters.
+
+### Interviews
+
+With the shortlist HR says who they would like to talk to first. Just answer: "let me talk to Robin tomorrow at 10", "you two interview Robin, I
+don't need to be there". If you haven't decided after `interview_after_hours` (default 2), HR arranges interviews themselves, at most two per
+vacancy: for a new colleague you are invited, people for a team they see without you. HR and the future manager do the interview, in a thread in
+HR's private channel. Write there at any time and the applicant answers you directly.
+
+- Applicants are outsiders: they only know what is said in the room, never the company's memories, figures or chat. Each has something they'd rather
+  not bring up. Vague questions get dodged, direct ones get answered.
+- Afterwards you get strengths, doubts and advice. **You still decide**: say yes or no to HR.
+- If you and the applicant agree on another salary (within 80-125% of what they asked), the proposal is updated. Not for team members, who all earn the same.
+- If you hire them, they remember their interview.
 
 ### Teams and the budget
 

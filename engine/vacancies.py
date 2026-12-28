@@ -210,6 +210,7 @@ class Vacancies:
             f"The vacancy for {self.describe(vac)} has closed. {n} applicant{'s' if n != 1 else ''}:\n" + "\n".join(lines)
             + f"\nThe boss may hire {'one of them' if want == 1 else f'up to {want} of them'}. Tell the boss in your own words who "
             "stands out and why, using only what is written above; do not invent facts about the applicants."
+            + (" Say who you would like to interview before deciding, and ask if the boss wants to be there." if self.w.meetings.available else "")
         )
         ch = hr.dm()
         if not ch:
@@ -217,7 +218,8 @@ class Vacancies:
         async with w.locks[ch.id]:
             if not w.paused and not w.absence(hr.agent.id):
                 await w.speak(hr.agent, ch, "hr_post", subject=facts)
-            await w.say(ch.id, None, "\n".join(notes) + "\nSay which one (yes/no per proposal), or use `/approve <id>` / `/decline <id>`.")
+            await w.say(ch.id, None, "\n".join(notes) + "\nSay which one (yes/no per proposal), or use `/approve <id>` / `/decline <id>`."
+)
             self.state.add_message(ch.id, "system", "HR", "system", f"Shortlist for vacancy #{vac['id']}: " + "; ".join(notes), False, ts=w.now())
 
     # --- decisions ---------------------------------------------------------------------------------

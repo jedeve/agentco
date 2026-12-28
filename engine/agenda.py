@@ -71,6 +71,8 @@ def parse_when(text: str, now: datetime, work_hours: tuple[float, float] = (9.0,
     t = LEAD_RE.sub("", re.sub(r"\s+", " ", text.lower().strip().rstrip(".")))
     if not t:
         return None
+    if t in ("now", "right now"):
+        return now, None
     rel = re.fullmatch(r"in (\d+(?:\.\d+)?) ?(minutes?|mins?|m|hours?|hrs?|h)(?: for (\d+(?:\.\d+)?) ?(minutes?|mins?|m|hours?|hrs?|h))?", t)
     if rel:
         start = now + timedelta(minutes=_minutes(rel.group(1), rel.group(2)))
@@ -149,6 +151,24 @@ class Agenda:
         entries = [entry if e["id"] == entry["id"] else e for e in self.entries()]
         self.save(entries)
 
+    def entry(self, eid: str) -> dict | None:
+        return next((e for e in self.entries() if e["id"] == eid), None)
+
+    def extend(self, eid: str, until: float) -> None:
+        """A meeting that is still going on lasts at least until then."""
+        if (e := self.entry(eid)) and e["end"] < until:
+            e["end"] = until
+            self._update(e)
+
+    def finish(self, eid: str) -> None:
+        if (e := self.entry(eid)):
+            e["status"], e["end"] = "done", min(e["end"], self.w.now())
+            self._update(e)
+
+    def when_text(self, e: dict) -> str:
+        ts = e["start"] if e["kind"] == "event" else e["deadline"]
+        return f"{'' if e['kind'] == 'event' else 'by '}{self._day_label(ts)} {hhmm(ts, self.w.tz)}"
+
     def _new_id(self) -> str:
         return f"c{int(self.w.now())}{self.w.rng.randrange(1000, 9999)}"
 
@@ -162,7 +182,9 @@ class Agenda:
                 return e
         return None
 
-    def add_event(self, a: Agent, ch: Channel | None, when: str, what: str, source: str = "chat") -> dict | None:
+    def add_event(self, a: Agent, ch: Channel | None, when: str, what: str, source: str = "chat",
+                  live: dict | None = None, others: list[str] | None = None) -> dict | None:
+        """`live`: the meeting is really held, in a thread (see meetings.py); `others`: who attends, if not named in `what`."""
         w, st = self.w, self.s.settings
         parsed = parse_when(when, w.local_now(), st.work_hours)
         title = re.sub(r"\s+", " ", what).strip()[:80]
@@ -175,12 +197,14 @@ class Agenda:
         e_ts = end.timestamp() if end else s_ts + (30 if "in " in when.lower() else 60) * 60
         if not 300 <= e_ts - s_ts <= 4 * 3600:
             e_ts = s_ts + 3600
-        others = [m.id for m in w.mentioned_at([m for m in self.s.agents if m.id != a.id], title)][:3]
+        others = others if others is not None else [m.id for m in w.mentioned_at([m for m in self.s.agents if m.id != a.id], title)][:3]
         for e in self.entries():  # the same meeting said twice is one meeting
             if e["kind"] == "event" and e["status"] != "cancelled" and e["agent"] == a.id and abs(e["start"] - s_ts) < 600 and e["end"] > w.now():
                 return None
         entry = {"id": self._new_id(), "kind": "event", "agent": a.id, "title": title, "start": s_ts, "end": e_ts, "with": others,
                  "ch": ch.id if ch else None, "status": "pending", "source": source, "created": w.now()}
+        if live:
+            entry["live"] = live
         self.save(self.entries() + [entry])
         return entry
 
@@ -239,9 +263,10 @@ class Agenda:
                 if e["agent"] not in ids and e["status"] in ("pending", "active"):
                     e["status"] = "cancelled"
             self.save(entries)
-        if w.phase() == "night":
-            return False
+        night = w.phase() == "night"
         for e in entries:
+            if night and not (e.get("live") or {}).get("boss"):  # at night only what you booked for yourself goes on
+                continue
             if e["status"] not in ("pending", "active"):
                 continue
             if e["kind"] == "event":
@@ -254,8 +279,11 @@ class Agenda:
     async def _event_step(self, e: dict) -> bool:
         w, now = self.w, self.w.now()
         if e["status"] == "pending" and now >= e["start"]:
-            e["status"] = "active"
-            self._update(e)
+            self.start(e)
+        if w.meetings.live(f"m{e['id']}"):  # held in a thread: it ends when they are done
+            return False
+        if (e := self.entry(e["id"])) is None:
+            return False
         if e["status"] != "active" or now < e["end"]:
             return False
         e["status"] = "done"
@@ -268,6 +296,18 @@ class Agenda:
             return False
         async with w.locks[ch.id]:
             return await w.speak(a, ch, "calendar", subject=e["title"]) is not None
+
+    def start(self, e: dict) -> None:
+        w = self.w
+        if (self.entry(e["id"]) or {}).get("status") != "pending":  # started a moment ago
+            return
+        e["status"] = "active"
+        live = e.get("live")
+        if live and (w.now() >= e["end"] or not w.meetings.begin(e)):
+            e["status"] = "cancelled"
+            if e["source"] == "boss" and live["kind"] == "interview":
+                w.schedule(w.say(w.hr.dm().id, None, f"📅 The {e['title']} didn't happen: nobody could be there, or it was already decided. Ask HR for a new time if you still want one."))
+        self._update(e)
 
     def _channel_for(self, a: Agent, preferred: str | None) -> Channel | None:
         ch = self.s.channel(preferred) if preferred else None
@@ -446,6 +486,11 @@ class Agenda:
         for kind, body in markers[:2]:
             when, _, what = body.partition("|")
             if kind.upper() == "EVENT":
-                self.add_event(a, ch, when.strip(), what.strip())
+                e = self.add_event(a, ch, when.strip(), what.strip())
+                if e and e["with"] and self.w.meetings.available:
+                    if self.w.meetings.allowed_today() and self.w.rng.random() < self.s.settings.meeting_play_chance:
+                        self.w.meetings.allowed_today(count=True)
+                        e["live"] = {"kind": "meeting", "boss": False, "agenda": []}
+                        self._update(e)
             else:
                 self.add_promise(a, ch, when.strip(), what.strip())

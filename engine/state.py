@@ -181,6 +181,10 @@ class State:
     def pending_proposals(self) -> list[sqlite3.Row]:
         return self.db.execute("SELECT * FROM proposals WHERE status='pending' ORDER BY id").fetchall()
 
+    def update_proposal(self, pid: int, payload: str, summary: str) -> None:
+        self.db.execute("UPDATE proposals SET payload=?, summary=? WHERE id=? AND status='pending'", (payload, summary, pid))
+        self.db.commit()
+
     def decide_proposal(self, pid: int, status: str, ts: float) -> bool:
         cur = self.db.execute("UPDATE proposals SET status=?, decided_ts=? WHERE id=? AND status='pending'", (status, ts, pid))
         self.db.commit()

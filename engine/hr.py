@@ -68,6 +68,8 @@ ACTION_RULE = (
     "[[HR: teamhire | supervisor id | how many | what kind of people]] (people for a team; also a vacancy)  "
     "[[HR: teamcut | supervisor id | how many, or a team member's name | reason]]  [[HR: fire | person id | reason]]  [[HR: review | person id]]  "
     "[[HR: promote | person id | new role | raise percent or 0]]  [[HR: raise | person id | percent]]  "
+    "[[HR: interview | applicant's name or proposal number | when, like: tomorrow 10:00, in 20 minutes or now | with me or without me]] (someone on the shortlist; "
+    "\"with me\" if the boss wants to be there themselves)  "
     "[[HR: approve | proposal number]]  [[HR: decline | proposal number]]. "
     "Add a marker ONLY when the boss's LAST message clearly asks for that. A question, a doubt or a 'maybe we should' is not a request: "
     "talk it through instead. Nobody is hired on the spot: a hire request only opens a vacancy that applicants answer over the next "
@@ -388,6 +390,8 @@ class HRDesk:
             raise HRError(str(e))
         if self.s.settings.memory_enabled:
             self.state.add_memory("*", f"{a.name} joined as {a.role}.", 2, self.w.now())
+            if p.get("interview"):
+                self.state.add_memory(a.id, f"My job interview here, as the notes put it: {p['interview']}", 3, self.w.now())
         up = self.s.agent(a.reports_to)
         facts = f"{a.name} has joined today as {a.role}, reporting to {up.name if up else 'the boss'}. Welcome them to the team."
         intro = f"you are the new {a.role} and report to {up.name if up else 'the boss'}"
@@ -1128,6 +1132,8 @@ class HRDesk:
         if verb == "raise":
             m = re.search(r"\d+", args[1])
             return await self.cmd_raise(args[0], int(m.group())) if m else "I need a percentage for the raise."
+        if verb == "interview":
+            return self.w.meetings.book_interview(args[0], args[1], join="without" not in args[2].lower())
         if verb in ("approve", "decline"):
             if ch.agent != (self.agent.id if self.agent else None):
                 return f"Decisions are made in #{self.dm().id} (or with /approve and /decline), so I'm sure which proposal you mean."

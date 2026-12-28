@@ -1,0 +1,438 @@
+"""Meetings that are held in a thread, and job interviews."""
+import asyncio
+import json
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from engine.agenda import parse_when  # noqa: E402
+from engine.hr import HIRE_SYSTEM  # noqa: E402
+from engine.meetings import CARD_SYSTEM, NOTES_SYSTEM, PREP_SYSTEM  # noqa: E402
+from engine.vacancies import TEAM_SYSTEM  # noqa: E402
+from test_discord_bot import bot, call, forbidden, interaction  # noqa: E402
+from test_hr import dec, go, shortlist  # noqa: E402
+from test_vacancies import llm as vacancy_llm  # noqa: E402
+from test_world import make, run  # noqa: E402
+
+PREP = {"work_meeting": True, "agenda": ["Engine budget", "Launch date"], "stances": {"nova": "More test time.", "ghost": "x"}}
+CARD = {"background": "Worked at Oddly Ltd.", "strength": "Fixes messy data.", "doubt": "SECRETDOUBT was let go last year.", "wants": "Calm.", "question": "Why is the job open?"}
+NOTES = {"summary": "They agreed.", "decisions": ["Delay the launch by a week"], "open": [], "actions": [
+    {"who": "nova", "what": "send the test plan", "when": "tomorrow 15:00"}, {"who": "ghost", "what": "haunt", "when": ""}]}
+VERDICT = {"summary": "Solid but was let go.", "good": ["clear answers"], "doubts": ["short stay"], "advice": "hire", "pay": None}
+
+
+def world(lines="Fine by me.", prep=PREP, notes=NOTES, thread=555, **kw):
+    applicants = vacancy_llm()
+
+    def reply(model, system, user):
+        if system in (HIRE_SYSTEM, TEAM_SYSTEM):
+            return applicants(model, system, user)
+        for s, d in ((PREP_SYSTEM, prep), (CARD_SYSTEM, CARD), (NOTES_SYSTEM, notes)):
+            if system == s:
+                return d if isinstance(d, str) else json.dumps(d)
+        return lines(model, system, user) if callable(lines) else lines
+    w, said, llm = make(reply=reply, **{"calendar_enabled": True, "meeting_chance": 0.0, "meeting_recap_chance": 0.0, "daily_message_cap": 9999, **kw})
+    w.start_thread = AsyncMock(return_value=thread)
+
+    async def sleep(seconds):  # time passes while people wait
+        w.clock[0] += seconds
+        await asyncio.sleep(0)
+    w.sleep = sleep
+    return w, said, llm
+
+
+def book(w, boss=False, others=("vera",), agenda=(), when="in 10 minutes"):
+    return w.cal.add_event(w.s.agent("nova"), None, when, "engine review", source="boss", others=list(others),
+                           live={"kind": "meeting", "boss": boss, "agenda": list(agenda)})
+
+
+def hold(w):
+    w.clock[0] += 11 * 60
+    go(w, w.cal.step())
+
+
+def with_shortlist(**kw):
+    w, said, llm = world(**{"notes": VERDICT, "payroll_stat": "cash", **kw})
+    go(w, w.hr.cmd_hire("a data analyst"))
+    shortlist(w)
+    said.clear()
+    llm.calls.clear()
+    return w, said, llm
+
+
+class MeetingTests(unittest.TestCase):
+    def test_held_in_a_thread_with_notes_decisions_and_promises(self):
+        w, said, llm = world(memory_enabled=True)
+        e = book(w)
+        hold(w)
+        parent = w.start_thread.await_args.args[0]
+        self.assertFalse(w.s.channel(parent).private or w.s.channel(parent).social)
+        thread = f"{parent}~555"
+        self.assertEqual({c for c, _, _ in said}, {thread})
+        speakers = [a for _, a, _ in said if a]
+        self.assertEqual(speakers, ["nova", "vera"] * 4)  # 2 points, 4 messages each
+        self.assertIn("Engine budget", said[0][2])
+        self.assertIn("Delay the launch by a week", said[-1][2])
+        self.assertNotIn("haunt", said[-1][2])
+        self.assertIn("Delay the launch", " ".join(w.memory_lines("marcus") + w.memory_lines("*")))
+        self.assertEqual([(p["agent"], p["what"], p["ch"]) for p in w.cal.promises()], [("nova", "send the test plan", parent)])
+        self.assertEqual(w.cal.entry(e["id"])["status"], "done")
+        self.assertIsNone(w.cal.in_meeting("vera"))
+        nova = next(c for c in llm.calls if c[1].startswith("You are Dr. Nova"))
+        self.assertIn("More test time.", nova[2])
+        self.assertNotIn("typed quickly from your phone", nova[1])
+        self.assertNotIn("reply PASS if", nova[2].lower())
+        n = len(said)
+        go(w, w.cal.step())  # it is not held twice
+        self.assertEqual(len(said), n)
+
+    def test_your_agenda_is_used(self):
+        w, said, _ = world()
+        book(w, agenda=["The coffee machine"])
+        hold(w)
+        self.assertIn("1. The coffee machine", said[0][2])
+        self.assertNotIn("Engine budget", said[0][2])
+
+    def test_the_boss_is_called_and_they_wait_then_start_anyway(self):
+        w, said, _ = world(meeting_wait_minutes=5)
+        t = {}
+        say = w.say
+
+        async def spy(ch, a, text, **kw):
+            t.setdefault(len(t), w.clock[0])
+            return await say(ch, a, text, **kw)
+        w.say = spy
+        book(w, boss=True)
+        hold(w)
+        self.assertTrue(said[1][2].startswith("@Boss"))
+        self.assertGreaterEqual(t[2] - t[1], 300)
+        self.assertTrue(any("Notes" in x for _, _, x in said))
+
+    def test_boss_joins_is_answered_and_ends_it(self):
+        def lines(model, system, user):
+            return "Right, done. [[WRAP UP]]" if "The boss just spoke" in user and "boss): ok, that's all" in user else "We need more time."
+        w, said, llm = world(lines)
+        book(w, boss=True)
+        w.clock[0] += 11 * 60
+
+        async def f():
+            await w.cal.step()
+            while not any(a for _, a, _ in said):
+                await asyncio.sleep(0)
+            ch = said[-1][0]
+            await w.on_boss_message(ch, "vera, what do you think?")
+            first = next(i for i, c in enumerate(llm.calls) if "The boss just spoke" in c[2])
+            self.assertTrue(llm.calls[first][1].startswith("You are Vera"))
+            self.assertEqual(llm.calls[first][0], w.s.settings.main_model)
+            await w.on_boss_message(ch, "ok, that's all")
+            await w.drain()
+        run(f())
+        self.assertIn(("vera", "We need more time."), [(a, x) for _, a, x in said])
+        self.assertFalse(any("WRAP" in x for _, _, x in said))
+        self.assertIn("Notes", said[-1][2])
+        self.assertLess(sum(1 for _, a, _ in said if a), 8)
+
+    def test_one_to_one_without_you_does_not_happen(self):
+        w, said, _ = world()
+        book(w, boss=True, others=())
+        hold(w)
+        self.assertIn("you weren't there", said[-1][2])
+        self.assertEqual(w.meetings.all()[-1]["status"], "done")
+
+    def test_a_message_just_as_it_ends_is_still_answered(self):
+        w, said, _ = world()
+        book(w)
+        hold(w)
+        m = w.meetings.all()[-1]
+        self.assertFalse(run(w.meetings.on_boss(m["id"], "one more thing", None)))
+        n = len(said)
+        go(w, w.on_boss_message(m["thread"], "one more thing"))
+        self.assertEqual(len(said), n + 1)
+
+    def test_a_pause_interrupts_and_it_goes_on_later(self):
+        w, said, _ = world()
+        book(w)
+        w.clock[0] += 11 * 60
+
+        async def f():
+            await w.cal.step()
+            while sum(1 for _, a, _ in said if a) < 2:
+                await asyncio.sleep(0)
+            w.set_paused(True)
+            await w.drain()
+            n = len(said)
+            self.assertEqual(w.meetings.all()[-1]["status"], "active")
+            w.set_paused(False)
+            w.s.threads.clear()  # as after a restart
+            w.meetings.resume()
+            await w.drain()
+            self.assertGreater(len(said), n)
+        run(f())
+        self.assertEqual(sum(1 for _, a, _ in said if a), 8)
+        self.assertIn("Notes", said[-1][2])
+
+    def test_no_thread_possible_is_explained(self):
+        w, said, _ = world(thread=None)
+        book(w)
+        hold(w)
+        self.assertEqual(len(said), 1)
+        self.assertIn("Create Public Threads", said[0][2])
+        self.assertIsNotNone(w.cal.in_meeting("nova"))  # still an ordinary entry in the calendar
+
+    def test_unusable_model_output_still_ends_the_meeting(self):
+        w, said, _ = world(prep="no json", notes="no json")
+        book(w)
+        hold(w)
+        self.assertIn("Nobody took notes", said[-1][2])
+
+    def test_missed_while_the_bot_was_off(self):
+        w, said, _ = world()
+        e = book(w)
+        w.clock[0] += 5 * 3600
+        go(w, w.cal.step())
+        self.assertEqual((said, w.cal.entry(e["id"])["status"]), ([], "cancelled"))
+
+    def test_at_night_only_what_you_booked_for_yourself(self):
+        for boss in (True, False):
+            w, said, _ = world()
+            w.clock[0] += 12 * 3600  # 23:00
+            book(w, boss=boss)
+            hold(w)
+            self.assertEqual(bool(said), boss)
+
+    def test_their_own_meetings(self):
+        text = "Sure. [[EVENT: in 10 minutes | design review with @Vera]]"
+        for prep, chance, held in ((PREP, 1.0, True), ({"work_meeting": False}, 1.0, False), (PREP, 0.0, False)):
+            w, said, _ = world(text, prep=prep, meeting_play_chance=chance)
+            go(w, w.speak(w.s.agent("nova"), w.s.channel("engineering"), "chatter"))
+            hold(w)
+            self.assertEqual(w.start_thread.await_count, int(held))
+            self.assertIsNone(w.cal.in_meeting("nova")) if held else self.assertIsNotNone(w.cal.in_meeting("nova"))
+
+    def test_now(self):
+        now = make()[0].local_now()
+        self.assertEqual(parse_when("now", now), (now, None))
+
+
+class NaturalTests(unittest.TestCase):
+    """No commands: meetings come out of what people say."""
+
+    def ask(self, w, reply, ch="engineering", text="nova, let's sit down"):
+        old, w.llm.reply = w.llm.reply, lambda m, s, u: reply if "LENGTH for this message" in u and "in a meeting, talking" not in u else old(m, s, u)
+        go(w, w.on_boss_message(ch, text))
+        w.llm.reply = old
+
+    def live(self, w):
+        return [e for e in w.cal.entries() if e.get("live") and e["status"] == "pending"]
+
+    def test_you_ask_for_a_meeting(self):
+        w, said, llm = world()
+        self.ask(w, "Sure, at 3. [[MEETING: 15:00 | engine budget | @Nova @Vera | with boss]] [[EVENT: 15:00 | engine budget with @Vera]]")
+        self.assertIn("MEETING: only if the boss", llm.calls[0][2])
+        self.assertEqual([x for _, _, x in said], ["Sure, at 3."])
+        (e,) = w.cal.entries()
+        self.assertEqual((e["agent"], e["with"], e["title"], e["live"]["boss"]), ("nova", ["vera"], "engine budget", True))
+
+    def test_right_now_and_only_the_others(self):
+        w, said, _ = world()
+        self.ask(w, "On it. [[MEETING: now | the leak | @Teo @Vera | without boss]]")  # nova arranges it but isn't in it
+        self.assertEqual({a for c, a, _ in said if "~" in c and a}, {"teo", "vera"})
+        self.assertIn("Notes", said[-1][2])
+
+    def test_one_to_one_in_private_stays_private(self):
+        w, said, _ = world()
+        self.ask(w, "Sure. [[MEETING: now | my pay | @Nova | with boss]]", ch="dm-nova")
+        self.assertEqual(w.start_thread.await_args.args[0], "dm-nova")
+
+    def test_unclear_time_is_said(self):
+        w, said, _ = world()
+        self.ask(w, "Sure. [[MEETING: whenever | x y z | @Nova | with boss]]")
+        self.assertEqual(self.live(w), [])
+        self.assertIn("not planned", said[-1][2])
+
+    def test_change_it_by_talking(self):
+        w, _, llm = world()
+        self.ask(w, "Ok. [[MEETING: 15:00 | engine budget | @Nova @Vera | with boss]]")
+        n = self.live(w)[0]["id"][-4:]
+        self.ask(w, f"No problem. [[MEETING: without boss | {n}]]", text="nova, I can't make it")
+        self.assertIn(f"number {n}: engine budget, today 15:00", llm.calls[-1][2])
+        self.assertFalse(self.live(w)[0]["live"]["boss"])
+        self.ask(w, f"Ok. [[MEETING: move | {n} | 16:00]]")
+        self.assertIn("16:00", w.cal.when_text(self.live(w)[0]))
+        self.ask(w, f"Ok. [[MEETING: cancel | {n}]]")
+        self.assertEqual(self.live(w), [])
+
+    def test_they_call_one_themselves(self):
+        idea = "Can we sit down about the valve? [[MEETING: in 20 minutes | the valve | @Nova @Vera | without boss]]"
+        for text, booked in ((idea, 1), ("PASS", 0), ("Let's meet at some point!", 0), (idea.replace("in 20 minutes", "soon"), 0)):
+            w, said, _ = world(text, meeting_chance=1.0, meeting_invite_chance=0.0, max_own_meetings=1)
+            go(w, w.meetings.step())
+            self.assertEqual((len(self.live(w)), len(said)), (booked, booked), text)
+            w.clock[0] += 3 * 3600
+            self.assertFalse(run(w.meetings.step()) and booked)  # the daily maximum
+
+    def test_a_marker_in_ordinary_chatter_does_nothing_and_never_shows(self):
+        w, said, _ = world("Hey. [[MEETING: now | x y z | @Nova @Vera | with boss]]")
+        go(w, w.speak(w.s.agent("nova"), w.s.channel("engineering"), "chatter"))
+        self.assertEqual((said[0][2], w.cal.entries()), ("Hey.", []))
+
+    def test_hr_arranges_interviews_when_you_dont_decide(self):
+        w, said, llm = with_shortlist()
+        self.assertFalse(run(w.meetings.step()))  # first you get the time to answer
+        w.clock[0] += 2 * 3600 + 60
+        self.assertTrue(go(w, w.meetings.step()))
+        (e,) = self.live(w)
+        self.assertEqual((e["live"]["kind"], e["live"]["boss"], said[-1][:2]), ("interview", True, ("dm-dana", "dana")))
+        self.assertIn("Ask if they want to be there", llm.calls[-1][2])
+        go(w, w.meetings.step())
+        self.assertEqual(len(self.live(w)), 1)  # one after the other
+        w.cal.finish(e["id"])
+        go(w, w.meetings.step())
+        w.cal.finish(self.live(w)[0]["id"])
+        go(w, w.meetings.step())
+        self.assertEqual(self.live(w), [])  # two is enough
+
+    def test_interviews_are_not_mentioned_to_others(self):
+        w, _, _ = with_shortlist()
+        w.meetings.book_interview("Robin", "tomorrow 10:00")
+        self.assertIn("Robin", w.meetings.rule(w.s.agent("dana")))
+        self.assertNotIn("Robin", w.meetings.rule(w.s.agent("juno")))
+
+
+class InterviewTests(unittest.TestCase):
+    def interview(self, w, *a, **kw):
+        out = w.meetings.book_interview(*a, **kw)
+        hold(w)
+        return out
+
+    def test_without_you_private_and_with_a_verdict(self):
+        w, said, llm = with_shortlist()
+        c = w.meetings.candidates()[0]
+        self.assertIn("booked", self.interview(w, c["name"], "in 10 minutes", join=False))
+        self.assertEqual({ch for ch, _, _ in said}, {"dm-dana~555"})
+        self.assertEqual({a for _, a, _ in said if a}, {"dana", "marcus", c["id"]})  # HR, the future manager and the applicant
+        self.assertIn("Advice: **hire**", said[-1][2])
+        self.assertIn(f"Proposal #{c['proposal']}", said[-1][2])
+        self.assertIn("Solid but was let go", w.transcript(w.s.channel("dm-dana")))
+        self.assertEqual(w.state.proposal(c["proposal"])["status"], "pending")  # only you decide
+
+    def test_the_applicant_knows_nothing_from_inside_and_staff_not_the_secret(self):
+        w, _, llm = with_shortlist(memory_enabled=True)
+        w.state.add_memory("*", "INSIDEFACT", 3)
+        c = w.meetings.candidates()[0]
+        self.interview(w, str(c["proposal"]), "in 10 minutes", join=False)
+        guest = [x for x in llm.calls if x[1].startswith(f"You are {c['name']}")]
+        staff = [x for x in llm.calls if x[1].startswith(("You are Dana", "You are Marcus"))]
+        self.assertEqual(len(guest), 5)
+        for _, system, user in guest:
+            self.assertIn("SECRETDOUBT", system)
+            for inside in ("INSIDEFACT", "COMPANY STATE", "5,000,000", "Quinn"):
+                self.assertNotIn(inside, system + user)
+        self.assertTrue(staff)
+        self.assertFalse(any("SECRETDOUBT" in s + u for _, s, u in staff))
+
+    def test_you_ask_the_applicant_answers_and_agreed_pay_counts(self):
+        w, said, _ = with_shortlist(notes={**VERDICT, "pay": 85000}, memory_enabled=True)
+        c = w.meetings.candidates()[0]
+
+        async def f():
+            w.meetings.book_interview(c["name"].split()[0], "now")  # starts at once, without waiting for the scheduler
+            while not any(a for _, a, _ in said):
+                await asyncio.sleep(0)
+            n = len(said)
+            await w.on_boss_message("dm-dana~555", "why did you leave your last job?")
+            self.assertEqual(said[n][1], c["id"])
+            await w.drain()
+        run(f())
+        self.assertIn("Agreed pay: 85,000", said[-1][2])
+        row = w.state.proposal(c["proposal"])
+        self.assertIn("85,000/year", row["summary"])
+        dec(w, c["proposal"], True)
+        self.assertEqual(w.s.agent(c["id"]).salary, 85000)
+        self.assertIn("Solid but was let go", " ".join(w.memory_lines(c["id"])))
+
+    def test_pay_is_ignored_when_absurd_or_agreed_without_you(self):
+        w, said, _ = with_shortlist(notes={**VERDICT, "pay": 85000})
+        c = w.meetings.candidates()[0]
+        self.interview(w, c["name"], "in 10 minutes", join=False)
+        self.assertNotIn("Agreed pay", said[-1][2])
+        self.assertEqual(json.loads(w.state.proposal(c["proposal"])["payload"])["salary"], c["salary"])
+
+    def test_booking_checks(self):
+        w, _, _ = world()
+        self.assertIn("nobody on a shortlist", w.meetings.book_interview("Robin"))
+        w, _, _ = with_shortlist()
+        self.assertIn("Who do you mean", w.meetings.book_interview("ghost"))
+        self.assertIn("couldn't read", w.meetings.book_interview("Robin", "whenever"))
+        self.assertIn("booked", w.meetings.book_interview("Robin", "tomorrow 10:00"))
+        self.assertIn("already an interview", w.meetings.book_interview("Robin", "tomorrow 14:00"))
+        w.s.settings.meetings_enabled = False
+        self.assertIn("meetings_enabled", w.meetings.book_interview("Quinn", "tomorrow 15:00"))
+
+    def test_turned_down_before_it_started(self):
+        w, said, _ = with_shortlist()
+        c = w.meetings.candidates()[0]
+        w.meetings.book_interview(c["name"], "in 10 minutes")
+        dec(w, c["proposal"], False)
+        said.clear()
+        hold(w)
+        self.assertEqual(len(said), 1)
+        self.assertIn("didn't happen", said[0][2])
+
+    def test_team_applicant_meets_the_supervisor(self):
+        w, said, _ = world(notes=VERDICT, teams_enabled=True)
+        w.state.put("staff:nova", "[]")
+        go(w, w.hr.cmd_teamhire("nova", 1, "technician"))
+        shortlist(w)
+        said.clear()
+        c = w.meetings.candidates()[0]
+        self.interview(w, c["name"], "in 10 minutes", join=False)
+        self.assertEqual({a for _, a, _ in said if a}, {"dana", "nova", c["id"]})
+
+    def test_by_asking_hr(self):
+        w, _, _ = with_shortlist()
+        go(w, w.hr.run_actions(w.s.channel("dm-dana"), ["interview | Robin | tomorrow 10:00 | without me"]))
+        e = next(e for e in w.cal.entries() if e.get("live"))
+        self.assertEqual((e["title"], e["live"]["boss"]), ("interview with Robin Vale", False))
+
+
+class DiscordTests(unittest.TestCase):
+    def test_thread_and_missing_permission(self):
+        o = bot().offices[0]
+        dch = NS(create_thread=AsyncMock(return_value=NS(id=9)))
+        o.channels_by_id["boardroom"] = dch
+        self.assertEqual(run(o.world.start_thread("boardroom", "x" * 200)), 9)
+        self.assertEqual(len(dch.create_thread.await_args.kwargs["name"]), 100)
+        self.assertIs(dch.create_thread.await_args.kwargs["type"], discord.ChannelType.public_thread)
+        dch.create_thread.side_effect = forbidden()
+        self.assertIsNone(run(o.world.start_thread("boardroom", "x")))
+
+    def test_commands(self):
+        b = bot()
+        cal = b.offices[0].world.cal
+        i = interaction()
+        call(b, "meeting", i, person="nova", when="in 2 hours", title="budget", with_person="vera", and_person="marcus", agenda="a point; another")
+        self.assertIn("Scheduled", i.response.send_message.await_args.args[0])
+        e = cal.entries()[0]
+        self.assertEqual((e["with"], e["live"]), (["vera", "marcus"], {"kind": "meeting", "boss": True, "agenda": ["a point", "another"]}))
+        call(b, "meeting", interaction(), person="teo", when="in 2 hours", title="dentist", join=False)
+        self.assertNotIn("live", cal.entries()[1])  # alone and without you: just away
+
+    def test_reply_to_the_applicant(self):
+        o = bot().offices[0]
+        o.world.meetings._save([{"id": "m1", "status": "active", "event": "1", "thread": "dm-dana~1", "guest": {"id": "robin", "name": "Robin Vale"}}])
+        m = MagicMock(spec=discord.Message)
+        m.webhook_id, m.author = 1, NS(name="Robin Vale · Applicant")
+        self.assertEqual(o._speaker(m), "robin")
+
+
+if __name__ == "__main__":
+    unittest.main()
