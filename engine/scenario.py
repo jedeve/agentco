@@ -150,6 +150,15 @@ class Settings:
     news_feeds: list = field(default_factory=list)  # extra public RSS/Atom URLs for this company
     news_chance: float = 0.04  # per scheduler tick, during work hours
     news_gap_minutes: float = 120
+    # what channels keep up with (engine/feeds.py)
+    channel_news: bool = True  # a new channel gets news sources that fit its subject, and people get a taste in it
+    channel_news_chance: float = 0.15  # per scheduler tick, once the gap has passed: someone shares something new there
+    channel_news_gap_minutes: float = 180  # per channel
+    news_search: bool = True  # fall back on Google News search (personal, non-commercial use) when no site with a feed is found
+    # links and pictures
+    links_enabled: bool = True  # people can share links and pictures, and look at the ones you post
+    share_chance: float = 0.12  # chance an unprompted message may come with a link or picture (0 = only when you ask)
+    max_shares_per_day: int = 6  # unprompted ones; shared headlines are not counted
     # HR (only when an agent has `hr: true`)
     payroll_stat: str = ""  # stat that salaries are paid from, once a month ("" = salaries are not charged)
     morale_stat: str = "morale"  # stat that perks, firings and time off nudge, if it exists

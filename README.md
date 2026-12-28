@@ -80,7 +80,7 @@ them all, each in its own Discord category with its own people, memories, money 
   (invented on the spot by the model, never from a fixed list)
   in the background (changing stats like cash and morale silently, visible via `/status`). One character tells
   the channel about it in their own words, and a colleague may react.
-- Slash commands: `/status`, `/pause`, `/resume`, `/event`, `/storyline`, `/memory`, `/remember`, `/pin`, `/forget`, `/channel`, `/closechannel`, `/team`, `/vacancies`, the social commands (`/relationships`, `/gags`, `/gag`, `/ungag`, `/arcs`, `/arc`, `/poll`), `/calendar` and `/meeting`, plus the HR commands below.
+- Slash commands: `/status`, `/pause`, `/resume`, `/event`, `/storyline`, `/memory`, `/remember`, `/pin`, `/forget`, `/channel`, `/closechannel`, `/feeds`, `/team`, `/vacancies`, the social commands (`/relationships`, `/gags`, `/gag`, `/ungag`, `/arcs`, `/arc`, `/poll`), `/calendar` and `/meeting`, plus the HR commands below.
 - Colleagues only chime in when they have a reason: someone not named, whose area it isn't, or with nothing specific to add, passes (stays silent). If you ask the senior person something that is clearly a colleague's area, they hand it over with `@handle` instead of bluffing.
 - Company chatter in a channel stops after `max_agent_streak` agent messages until you speak there again, and
   there is a `daily_message_cap`, plus a `daily_call_cap` (default 4x that) for model calls that never become a message, such as
@@ -103,6 +103,36 @@ channel, somebody opens it, and it survives a restart. On an existing channel, `
 through HR); for channels you added it can change the topic too. A character can create a channel or add people, but never remove
 anyone or close one. `/closechannel` makes everyone leave a channel you added; the channel and its history stay in Discord until you
 delete it there. Channels in the scenario file keep the topic and type written there.
+
+### Channels that keep up with something
+
+Ask for a channel about anything ("@vera make a gaming channel", "one for houseplants", "one for launch regulations") and it comes with
+something to talk about:
+
+- **Sources.** Claude suggests websites that fit the subject; the code visits them and keeps up to 5 with a working, recent feed. If none
+  works it falls back on a Google News search for a few general words (their terms allow personal, non-commercial use; switch off with
+  `news_search: false`). A channel where news makes no sense gets none.
+- **Tastes.** Everyone gets their own favourites and opinions on the subject, and keeps them, so they have something to disagree about.
+- **Sharing.** About every `channel_news_gap_minutes` (default 180) per channel somebody shares a headline worth talking about, with the
+  link, and colleagues may react. Social channels also do this in the evening and at weekends. This goes on when you haven't spoken for a
+  while, unlike ordinary chatter, but counts toward the daily limits. Everyone in the channel knows the latest headlines, so you can ask
+  "anything good coming out soon?".
+
+`/feeds` in a channel shows what it follows; `add` a website, `remove` a number, or `find` sources on a subject. It works in the
+scenario's own channels too, and you can ask a character ("let #engineering follow some materials news"). `/channel` has a `follow` option
+(`none` for no news). Turn it all off with `channel_news: false`.
+
+### Links and pictures
+
+- **From them:** ask ("got a link?", "show me a picture of a test stand"), and now and then they add one themselves when talking about a hobby or their
+  field (`share_chance`, at most `max_shares_per_day`). Links are headlines from the channel or Wikipedia articles; pictures are openly
+  licensed photos from Openverse, with credit. Code looks each one up, and web addresses a character makes up are removed.
+- **From you:** post a link and they know the page's title and description; post a picture and Claude describes it once for everyone in the
+  channel (one extra call per message, up to 3 pictures of at most 3.5 MB).
+- Turn off with `links_enabled: false`.
+
+What leaves your server for this: search words go to Google News, Wikipedia or Openverse, and the pages you link to are opened. Search
+words come from the conversation; Claude is told to keep the company's and people's names out of news searches. Addresses inside your own network are refused.
 
 ## What makes it feel alive
 
@@ -134,7 +164,7 @@ delete it there. Channels in the scenario file keep the topic and type written t
   - *News:* the server occasionally reads public headlines (BBC World and Technology by default; change with
     `NEWS_FEEDS` in `.env`, add company-specific feeds with `news_feeds:` in the yaml, or turn the general ones off
     with `news_defaults: false`). A character may bring one up in their own words, only if it plausibly fits their
-    world. Tragic or contested news is skipped, headlines are treated as untrusted data and each is offered once.
+    world, with the link. Tragic or contested news is skipped, headlines are treated as untrusted data and each is offered once.
     The server only downloads the public feeds; nothing about you or your company is sent.
   - *Back-channel:* every company automatically gets a private `#backchannel` only you can see (needs `OWNER_ID`),
     where people whisper. Define your own `private: true` channel, or `backchannel: false`, to change that.

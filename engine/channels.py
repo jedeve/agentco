@@ -9,6 +9,7 @@ import json
 import logging
 import re
 
+from .feeds import NOTHING
 from .scenario import Agent, Channel, looks_social
 
 log = logging.getLogger("agentco.channels")
@@ -76,9 +77,9 @@ class Channels:
 
     # --- making, changing, closing ------------------------------------------------------------------------
     async def make(self, name: str, topic: str = "", people: str = "", social: bool | None = None, remove: str = "",
-                   by: Agent | None = None) -> str:
+                   by: Agent | None = None, follow: str | None = None) -> str:
         """Create a channel, or change one that exists. `by`: the character who was asked; they may add people to a channel
-        from the yaml, but not rewrite its topic. Returns the outcome in words."""
+        from the yaml, but not rewrite its topic. `follow`: what the channel keeps up with (see feeds.py). Returns the outcome in words."""
         cid, topic = channel_id(name), " ".join(topic.split())[:200]
         if not cid:
             return "That channel needs a name with letters or numbers."
@@ -90,7 +91,10 @@ class Channels:
         if cid.startswith("dm-") or (old and old.private):
             return f"#{cid} is a private channel, so that can't be changed."
         if old:
-            return await self._change(old, topic, add, out, social, by)
+            result = await self._change(old, topic, add, out, social, by)
+            if follow and follow.strip(" .").lower() not in NOTHING:
+                result += " " + (self.w.blocked() or await self.w.feeds.setup(old, follow) or "I found nothing to follow.")
+            return result
         if not topic:
             return "Say what the channel is for (the topic), so people know what to talk about there."
         if len(self.s.channels) >= MAX_CHANNELS:
@@ -111,9 +115,15 @@ class Channels:
         d = self._load()
         d[cid] = {"own": True, "topic": topic, "social": ch.social, "members": [a.id for a in members], "removed": []}
         self._save(d)
+        note = await self.w.feeds.setup(ch, follow, decide_type=social is None and not ch.social)
+        if self.s.channel(cid) is not ch:
+            return f"#{cid} was closed again."
+        d = self._load()
+        d[cid]["social"] = ch.social
+        self._save(d)
         self.w.schedule(self._opening(ch, by if by in members else None))
         who = "everyone" if len(members) == len(self.s.agents) else ", ".join(a.name for a in members)
-        return f"Created #{cid} ({'social' if ch.social else 'work'}) with {who}: {topic}"
+        return f"Created #{cid} ({'social' if ch.social else 'work'}) with {who}: {topic}" + (f"\n{note}" if note else "")
 
     async def _change(self, ch: Channel, topic: str, add: list[Agent], out: list[Agent], social: bool | None, by: Agent | None) -> str:
         d = self._load()
@@ -160,6 +170,7 @@ class Channels:
         self._forget(ch)
         del d[ch.id]
         self._save(d)
+        self.w.feeds.drop(ch.id)
         return f"Closed #{ch.id}: nobody uses it any more. Its history is still in Discord; delete the channel there if you like."
 
     def _join(self, ch: Channel, people: list[Agent]) -> None:
@@ -183,21 +194,24 @@ class Channels:
         async with w.locks[ch.id]:
             if await w.speak(a, ch, "opening") is not None and (others := [m for m in here if m is not a]):
                 await w.speak(w.rng.choice(others), ch, "react")
+        await w.feeds.share(ch)  # and somebody comes with the first bit of news, if the channel follows any
 
     # --- asked in chat ----------------------------------------------------------------------------------------
     def rule(self) -> str:
         return (
             "CHANNELS: only if the boss's LAST message clearly asks to create a channel, or to add people to one: write your normal short reply "
             "and end it with [[CHANNEL: short-name | what it is for, one sentence | social or work | all, or the people's ids separated by "
-            f"commas]]. 'social' means fun and off-topic. If the boss didn't say who, use all. Ids: {', '.join(a.id for a in self.s.agents)}. "
+            "commas | what news to keep up with there, a few words]]. 'social' means fun or an interest outside work. For news write none if it "
+            "makes no sense there, and for a channel that already exists write none unless the boss asks to follow something. "
+            f" If the boss didn't say who, use all. Ids: {', '.join(a.id for a in self.s.agents)}. "
             "Say you're setting it up, not that it is done. An idea or a question about channels is not a request. Never mention the marker."
         )
 
     async def run(self, a: Agent, ch: Channel, requests: list[str]) -> None:
         """Markers from a reply to the boss. The outcome line is written by code."""
         for raw in requests[:2]:
-            name, topic, kind, who = ([x.strip() for x in raw.split("|")] + [""] * 4)[:4]
+            name, topic, kind, who, follow = ([x.strip() for x in raw.split("|")] + [""] * 5)[:5]
             social = {"social": True, "work": False}.get(kind.lower())
-            result = await self.make(name, topic, who, social, by=a)
+            result = await self.make(name, topic, who, social, by=a, follow=follow or None)
             await self.w.say(ch.id, None, f"↳ {result}")
             self.state.add_message(ch.id, "system", "Channels", "system", result, False, ts=self.w.now())

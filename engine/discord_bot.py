@@ -17,6 +17,8 @@ from .state import State
 from .world import World
 
 log = logging.getLogger("agentco.discord")
+PICTURES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+MAX_PICTURE = 3_500_000  # bytes; what Claude accepts
 
 
 def split_message(text: str, limit: int = 1900) -> list[str]:
@@ -200,7 +202,24 @@ class Office:
                 ref = await self._fetch(message.channel, message.reference.message_id)
             if ref:
                 to, quote = self._speaker(ref) or to, f"replying to {self._quote(ref)}"
-        await self.world.on_boss_message(key, message.content, to=to, quote=quote)
+        extra = {"images": pics} if (pics := await self._pictures(message)) else {}
+        await self.world.on_boss_message(key, message.content, to=to, quote=quote, **extra)
+
+    @staticmethod
+    async def _pictures(message: discord.Message) -> list[tuple[str, bytes]]:
+        out = []
+        for f in getattr(message, "attachments", None) or []:
+            kind = (f.content_type or "").split(";")[0]
+            if kind not in PICTURES or len(out) == 3:
+                continue
+            if f.size > MAX_PICTURE:
+                log.info("The picture %s is too big to look at (%d bytes)", f.filename, f.size)
+                continue
+            try:
+                out.append((kind, await f.read()))
+            except discord.HTTPException:
+                log.warning("Could not download %s", f.filename)
+        return out
 
     @staticmethod
     async def _fetch(channel, message_id: int) -> discord.Message | None:
@@ -375,11 +394,23 @@ class CompanyBot(discord.Client):
         @self.tree.command(name="channel", description="Create a channel for the company, or change who is in one")
         @app_commands.describe(name="Channel name (an existing one is changed)", topic="What it is for (needed for a new one)",
                                people="Who joins: names separated by commas, or all (default for a new one)",
-                               social="Only for fun and off-topic talk?", remove="Who leaves: names separated by commas")
-        async def channel(interaction: discord.Interaction, name: str, topic: str = "", people: str = "", social: bool | None = None, remove: str = ""):
+                               social="Only for fun and off-topic talk?", remove="Who leaves: names separated by commas",
+                               follow="News to keep up with, e.g. 'new and upcoming games' (empty: whatever fits the topic; or none)")
+        async def channel(interaction: discord.Interaction, name: str, topic: str = "", people: str = "", social: bool | None = None, remove: str = "",
+                          follow: str | None = None):
             if (o := await guard(interaction)):
                 await interaction.response.defer(ephemeral=True)  # creating it can take Discord a few seconds
-                await interaction.followup.send((await o.world.chans.make(name, topic, people, social, remove))[:1990], ephemeral=True)
+                await interaction.followup.send((await o.world.chans.make(name, topic, people, social, remove, follow=follow))[:1990], ephemeral=True)
+
+        @self.tree.command(name="feeds", description="See or change the news this channel keeps up with")
+        @app_commands.describe(add="A website or feed address to follow", find="Look for sources about this, e.g. 'indie games'",
+                               remove="Number of the source to stop following")
+        async def feeds(interaction: discord.Interaction, add: str = "", find: str = "", remove: int = 0):
+            if (o := await guard(interaction)):
+                parent = getattr(getattr(interaction, "channel", None), "parent_id", None)
+                cid = o.chan_key_by_discord_id.get(interaction.channel_id) or o.chan_key_by_discord_id.get(parent, "")
+                await interaction.response.defer(ephemeral=True)  # looking around on the web takes a while
+                await interaction.followup.send((await o.world.feeds.change(cid, add, remove, find))[:1990], ephemeral=True, suppress_embeds=True)
 
         @self.tree.command(name="closechannel", description="Stop using a channel you added (its history stays in Discord)")
         async def closechannel(interaction: discord.Interaction, name: str):

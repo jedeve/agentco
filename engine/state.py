@@ -81,12 +81,13 @@ class State:
         self.db.commit()
 
     # --- messages -----------------------------------------------------
-    def add_message(self, channel, author_id, author_name, author_role, text, is_agent, ts=None):
-        self.db.execute(
+    def add_message(self, channel, author_id, author_name, author_role, text, is_agent, ts=None) -> int:
+        cur = self.db.execute(
             "INSERT INTO messages(ts,channel,author_id,author_name,author_role,text,is_agent) VALUES(?,?,?,?,?,?,?)",
             (ts if ts is not None else time.time(), channel, author_id, author_name, author_role, text, int(is_agent)),
         )
         self.db.commit()
+        return cur.lastrowid
 
     def recent(self, channel: str, n: int) -> list[sqlite3.Row]:
         rows = self.db.execute("SELECT * FROM messages WHERE channel=? ORDER BY id DESC LIMIT ?", (channel, n)).fetchall()
@@ -216,6 +217,10 @@ class State:
 
     def find_memory(self, agent_id: str, text: str) -> sqlite3.Row | None:
         return next((r for r in self.memories(agent_id, 1000) if r["text"].lower() == text.strip().lower()), None)
+
+    def set_message_text(self, mid: int, text: str) -> None:
+        self.db.execute("UPDATE messages SET text=? WHERE id=?", (text, mid))
+        self.db.commit()
 
     def pin_memory(self, mid: int, on: bool) -> None:
         self.db.execute("UPDATE memories SET pinned=? WHERE id=?", (int(on), mid))
