@@ -76,12 +76,16 @@ class Feeds:
             "4. \"tastes\": for every person, one sentence on where they stand on this subject, fitting their personality: concrete real "
             "favourites (titles, names, kinds) and a clear opinion. Make them differ, so there is something to disagree about; someone may "
             "know little about it or not care. Leave empty if it makes no sense here.\n"
-            'Output: {"social": true, "sites": ["https://..."], "search": "...", "tastes": {"<person id>": "..."}}'
+            "5. \"ritual\": one simple thing this channel could do regularly that people would enjoy or find useful: a question for everyone "
+            "(what are you playing this weekend?) or a vote (book of the month). \"when\" is exactly like 'weekly friday 16:00' or 'monthly monday "
+            "12:00', on a weekday if it is for work. null if it would feel forced.\n"
+            'Output: {"social": true, "sites": ["https://..."], "search": "...", "tastes": {"<person id>": "..."}, '
+            '"ritual": {"title": "...", "when": "weekly friday 16:00", "what": "one sentence", "kind": "talk or vote"}}'
         )
 
-    async def setup(self, ch: Channel, follow: str | None = None, decide_type: bool = False) -> str:
+    async def setup(self, ch: Channel, follow: str | None = None, decide_type: bool = False, ritual: bool = False) -> str:
         """Find sources for a channel and give people a taste. `follow`: what to keep up with (None: whatever fits the topic; "none":
-        no sources). Returns what it follows, in words ("" = nothing to say). Never raises: a channel works without this."""
+        no sources). `ritual`: also start the regular thing the model thought of. Returns what it follows, in words ("" = nothing to say). Never raises: a channel works without this."""
         st = self.s.settings
         if not st.channel_news or self.w.blocked():
             return ""
@@ -107,9 +111,10 @@ class Feeds:
         if self.s.channel(ch.id) is None:
             return ""  # closed while we were looking
         found = self._add(ch.id, entry, found)
+        regular = self.w.rituals.suggested(ch.id, d.get("ritual")) if ritual else ""
         if found:
-            return "Keeps up with: " + ", ".join(f["name"] for f in found) + "."
-        return "" if nothing or not d.get("sites") else "I found no working news source for it; add one with /feeds."
+            return "Keeps up with: " + ", ".join(f["name"] for f in found) + "." + (f"\n{regular}" if regular else "")
+        return regular if regular else "" if nothing or not d.get("sites") else "I found no working news source for it; add one with /feeds."
 
     async def _visit(self, urls: list[str]) -> list[dict]:
         """Only what really answers with recent items counts."""

@@ -52,7 +52,9 @@ class Office:
     def __init__(self, bot: "CompanyBot", scenario: Scenario, state: State, llm):
         self.bot = bot
         self.scenario = scenario
-        self.world = World(scenario, state, llm, self._say, send_file=self._send_file, roster_changed=self._on_roster_change)
+        self.world = World(scenario, state, llm, self._say, send_file=self._send_file, roster_changed=self._on_roster_change,
+                           put_reaction=self._react)
+        self._react_warned = False
         self.channels_by_id: dict[str, discord.TextChannel] = {}
         self.chan_key_by_discord_id: dict[int, str] = {}
         self.webhooks: dict[str, discord.Webhook] = {}
@@ -154,12 +156,12 @@ class Office:
     def _avatar(self, a: Agent) -> str:
         return a.avatar or f"https://api.dicebear.com/9.x/{self.scenario.settings.avatar_style}/png?seed={quote(a.id)}"
 
-    async def _say(self, channel_id: str, agent: Agent | None, text: str, waited: float = 0.0):
+    async def _say(self, channel_id: str, agent: Agent | None, text: str, waited: float = 0.0) -> int | None:
         text = text[:1990]
         dch, where = self._place(channel_id)
         if agent is None:
             await dch.send(text)
-            return
+            return None
         allowed = discord.AllowedMentions(everyone=False, roles=False, users=[discord.Object(id=self.bot.owner_id)] if self.bot.owner_id else False)
         if self.bot.owner_id:  # "@Boss" written by an agent becomes a real ping that notifies you
             text = re.sub(rf"@{re.escape(self.scenario.player_name)}\b", f"<@{self.bot.owner_id}>", text, flags=re.I)
@@ -172,10 +174,23 @@ class Office:
             except discord.HTTPException:
                 log.debug("Could not show typing in %s", channel_id)
             await asyncio.sleep(typing)
-        await self.webhooks[base_id(channel_id)].send(
+        sent = await self.webhooks[base_id(channel_id)].send(
             content=text, username=f"{agent.name} · {agent.role}"[:80], avatar_url=self._avatar(agent),
-            allowed_mentions=allowed, **where,
+            allowed_mentions=allowed, wait=True, **where,
         )
+        return getattr(sent, "id", None)
+
+    async def _react(self, channel_id: str, ref: int, emoji: str) -> bool:
+        try:
+            await self._place(channel_id)[0].get_partial_message(ref).add_reaction(emoji)
+            return True
+        except discord.Forbidden:
+            if not self._react_warned:
+                self._react_warned = True
+                log.warning("The bot may not react with emoji: give it the 'Add Reactions' permission (or set reactions_enabled: false).")
+        except discord.HTTPException as e:  # not an emoji Discord knows, or the message is gone
+            log.info("Could not react with %s: %s", emoji, e)
+        return False
 
     async def _send_file(self, channel_id: str, agent: Agent, filename: str, data: bytes):
         _, where = self._place(channel_id)
@@ -203,7 +218,7 @@ class Office:
             if ref:
                 to, quote = self._speaker(ref) or to, f"replying to {self._quote(ref)}"
         extra = {"images": pics} if (pics := await self._pictures(message)) else {}
-        await self.world.on_boss_message(key, message.content, to=to, quote=quote, **extra)
+        await self.world.on_boss_message(key, message.content, to=to, quote=quote, ref=message.id, **extra)
 
     @staticmethod
     async def _pictures(message: discord.Message) -> list[tuple[str, bytes]]:
@@ -247,6 +262,11 @@ class Office:
                 await interaction.followup.send(note, ephemeral=True)
         except Exception:
             log.exception("Poll failed")
+
+    async def _ritual_now(self, interaction: discord.Interaction, number: int):
+        note = await self.world.rituals.run_now(number)
+        if note != "Done.":
+            await interaction.followup.send(note, ephemeral=True)
 
     async def _guarded(self, coro):
         try:
@@ -324,6 +344,12 @@ class CompanyBot(discord.Client):
         if self.owner_id and message.author.id != self.owner_id:
             return
         asyncio.create_task(office._guarded(office._from_boss(message, office.chan_key_by_discord_id[cid], thread)))
+
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
+        if payload.user_id == getattr(self.user, "id", None) or (self.owner_id and payload.user_id != self.owner_id):
+            return
+        emoji = str(payload.emoji) if payload.emoji.is_unicode_emoji() else f":{payload.emoji.name}:"
+        any(o.world.reactions.from_boss(payload.message_id, emoji) for o in self.offices)
 
     # --- slash commands -----------------------------------------------
     def _is_owner(self, interaction: discord.Interaction) -> bool:
@@ -411,6 +437,22 @@ class CompanyBot(discord.Client):
                 cid = o.chan_key_by_discord_id.get(interaction.channel_id) or o.chan_key_by_discord_id.get(parent, "")
                 await interaction.response.defer(ephemeral=True)  # looking around on the web takes a while
                 await interaction.followup.send((await o.world.feeds.change(cid, add, remove, find))[:1990], ephemeral=True, suppress_embeds=True)
+
+        @self.tree.command(name="rituals", description="What happens regularly in the channels: see, add, stop or try one")
+        @app_commands.describe(what="Something new for this channel, e.g. 'ask what everyone is playing this weekend'",
+                               when="Like 'weekly friday 16:00' or 'monthly monday 12:00' (the first Monday)", title="A short name for it",
+                               vote="Let people choose between a few options?", remove="Number of the one to stop", now="Number of the one to do right now")
+        async def rituals(interaction: discord.Interaction, what: str = "", when: str = "", title: str = "", vote: bool = False, remove: int = 0, now: int = 0):
+            if (o := await guard(interaction)) is None:
+                return
+            rit = o.world.rituals
+            if now:
+                await interaction.response.send_message("Here we go...", ephemeral=True)
+                asyncio.create_task(o._guarded(o._ritual_now(interaction, now)))
+                return
+            parent = getattr(getattr(interaction, "channel", None), "parent_id", None)
+            cid = o.chan_key_by_discord_id.get(interaction.channel_id) or o.chan_key_by_discord_id.get(parent, "")
+            await send_long(interaction, rit.remove(remove) if remove else rit.add(cid, when, title, what, vote) if what or when else rit.text())
 
         @self.tree.command(name="closechannel", description="Stop using a channel you added (its history stays in Discord)")
         async def closechannel(interaction: discord.Interaction, name: str):

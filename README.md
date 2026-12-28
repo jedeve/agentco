@@ -23,8 +23,8 @@ mix. Switching back to an old scenario resumes where it left off.
    - Reset/copy the **token** → `DISCORD_TOKEN`
    - Enable **Message Content Intent** (privileged intents section)
 2. **Invite it** (replace `APP_ID` with the Application ID from General Information):
-   `https://discord.com/oauth2/authorize?client_id=APP_ID&scope=bot%20applications.commands&permissions=536939536`
-   (permissions: Manage Channels, Manage Webhooks, View Channels, Send Messages, Read Message History)
+   `https://discord.com/oauth2/authorize?client_id=APP_ID&scope=bot%20applications.commands&permissions=536939600`
+   (permissions: Manage Channels, Manage Webhooks, View Channels, Send Messages, Read Message History, Add Reactions)
 3. **IDs.** Discord → Settings → Advanced → Developer Mode on. Right-click your server → Copy Server ID →
    `DISCORD_GUILD_ID`. Right-click yourself → Copy User ID → `OWNER_ID`. Don't skip this one: without it anyone in the
    server can command the company, and the private channels are visible to everyone. If you set it later, the bot closes
@@ -80,7 +80,7 @@ them all, each in its own Discord category with its own people, memories, money 
   (invented on the spot by the model, never from a fixed list)
   in the background (changing stats like cash and morale silently, visible via `/status`). One character tells
   the channel about it in their own words, and a colleague may react.
-- Slash commands: `/status`, `/pause`, `/resume`, `/event`, `/storyline`, `/memory`, `/remember`, `/pin`, `/forget`, `/channel`, `/closechannel`, `/feeds`, `/team`, `/vacancies`, the social commands (`/relationships`, `/gags`, `/gag`, `/ungag`, `/arcs`, `/arc`, `/poll`), `/calendar` and `/meeting`, plus the HR commands below.
+- Slash commands: `/status`, `/pause`, `/resume`, `/event`, `/storyline`, `/memory`, `/remember`, `/pin`, `/forget`, `/channel`, `/closechannel`, `/feeds`, `/rituals`, `/team`, `/vacancies`, the social commands (`/relationships`, `/gags`, `/gag`, `/ungag`, `/arcs`, `/arc`, `/poll`), `/calendar` and `/meeting`, plus the HR commands below.
 - Colleagues only chime in when they have a reason: someone not named, whose area it isn't, or with nothing specific to add, passes (stays silent). If you ask the senior person something that is clearly a colleague's area, they hand it over with `@handle` instead of bluffing.
 - Company chatter in a channel stops after `max_agent_streak` agent messages until you speak there again, and
   there is a `daily_message_cap`, plus a `daily_call_cap` (default 4x that) for model calls that never become a message, such as
@@ -121,6 +121,23 @@ something to talk about:
 `/feeds` in a channel shows what it follows; `add` a website, `remove` a number, or `find` sources on a subject. It works in the
 scenario's own channels too, and you can ask a character ("let #engineering follow some materials news"). `/channel` has a `follow` option
 (`none` for no news). Turn it all off with `channel_news: false`.
+
+### Rituals: things a channel does regularly
+
+"What are you playing this weekend?" every Friday, or a book of the month chosen by vote. A new channel gets one that suits it, if there is one.
+
+- Ask in chat ("@vera let the book channel vote on a book every month", "let #finance share the cash position every Monday"), or use `/rituals` with `what` and `when`
+  in the channel. `when` is `weekly friday 16:00` or `monthly monday 12:00` (the first Monday).
+- Somebody kicks it off in their own words and a few colleagues join in. With a vote, Claude suggests real options, everyone votes in character, the code
+  counts (a tie is settled by drawing lots), and the channel remembers what won and doesn't offer it again.
+- `/rituals` lists them, `remove` stops one, `now` does one right away. At most 3 per channel, only while people are around; work channels skip weekends
+  and holidays. If the bot is off all that day, that turn is skipped. Turn off with `rituals_enabled: false`.
+
+### Emoji reactions
+
+Characters put an emoji on a message when that says enough; a "thanks!" from you may get just a ❤️. React to their messages yourself and they notice it
+the next time they read the chat. Discord only lets the bot itself react, so a reaction shows the bot's name and a count of 1, but the characters
+do know who it was from. This needs the *Add Reactions* permission. Messages from before a restart can't be reacted to. Turn off with `reactions_enabled: false`.
 
 ### Links and pictures
 

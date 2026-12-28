@@ -446,7 +446,7 @@ class Teams:
                 line = asyncio.ensure_future(w.say(ch.id, a, text, waited=max(0.0, w.now() - started) if i == 0 else 0.0))
                 w._interruptible[ch.id] = line
                 try:
-                    await line
+                    ref = await line
                 except asyncio.CancelledError:
                     if asyncio.current_task().cancelling():  # we are being stopped ourselves
                         line.cancel()
@@ -454,7 +454,7 @@ class Teams:
                     break  # the boss spoke while this was being typed: it is never posted
                 finally:
                     w._interruptible.pop(ch.id, None)
-                w.state.add_message(ch.id, a.id, a.name, a.role, text, True, ts=w.now())
+                w.reactions.posted(ch, ref, w.state.add_message(ch.id, a.id, a.name, a.role, text, True, ts=w.now()), a.id)
         return True
 
     # --- talking to the boss, and to their manager ----------------------------------------------
@@ -488,8 +488,8 @@ class Teams:
         text = w.trim(re.sub(rf"@{re.escape(self.s.player_name)}\b[,:]?\s*", "", text, flags=re.I).strip())
         if not text or is_pass(text):
             return None
-        await w.say(ch.id, p, text, waited=max(0.0, w.now() - started))
-        w.state.add_message(ch.id, p.id, p.name, p.role, text, True, ts=w.now())
+        ref = await w.say(ch.id, p, text, waited=max(0.0, w.now() - started))
+        w.reactions.posted(ch, ref, w.state.add_message(ch.id, p.id, p.name, p.role, text, True, ts=w.now()), p.id)
         return text
 
     async def answer_boss(self, p: Agent, ch: Channel, boss_text: str) -> bool:

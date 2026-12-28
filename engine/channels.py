@@ -77,9 +77,9 @@ class Channels:
 
     # --- making, changing, closing ------------------------------------------------------------------------
     async def make(self, name: str, topic: str = "", people: str = "", social: bool | None = None, remove: str = "",
-                   by: Agent | None = None, follow: str | None = None) -> str:
+                   by: Agent | None = None, follow: str | None = None, ritual: bool = True) -> str:
         """Create a channel, or change one that exists. `by`: the character who was asked; they may add people to a channel
-        from the yaml, but not rewrite its topic. `follow`: what the channel keeps up with (see feeds.py). Returns the outcome in words."""
+        from the yaml, but not rewrite its topic. `follow`: what the channel keeps up with (see feeds.py); `ritual`: may start something regular. Returns the outcome in words."""
         cid, topic = channel_id(name), " ".join(topic.split())[:200]
         if not cid:
             return "That channel needs a name with letters or numbers."
@@ -115,7 +115,7 @@ class Channels:
         d = self._load()
         d[cid] = {"own": True, "topic": topic, "social": ch.social, "members": [a.id for a in members], "removed": []}
         self._save(d)
-        note = await self.w.feeds.setup(ch, follow, decide_type=social is None and not ch.social)
+        note = await self.w.feeds.setup(ch, follow, decide_type=social is None and not ch.social, ritual=ritual)
         if self.s.channel(cid) is not ch:
             return f"#{cid} was closed again."
         d = self._load()
@@ -171,6 +171,7 @@ class Channels:
         del d[ch.id]
         self._save(d)
         self.w.feeds.drop(ch.id)
+        self.w.rituals.drop(ch.id)
         return f"Closed #{ch.id}: nobody uses it any more. Its history is still in Discord; delete the channel there if you like."
 
     def _join(self, ch: Channel, people: list[Agent]) -> None:
@@ -207,11 +208,11 @@ class Channels:
             "Say you're setting it up, not that it is done. An idea or a question about channels is not a request. Never mention the marker."
         )
 
-    async def run(self, a: Agent, ch: Channel, requests: list[str]) -> None:
+    async def run(self, a: Agent, ch: Channel, requests: list[str], ritual: bool = True) -> None:
         """Markers from a reply to the boss. The outcome line is written by code."""
         for raw in requests[:2]:
             name, topic, kind, who, follow = ([x.strip() for x in raw.split("|")] + [""] * 5)[:5]
             social = {"social": True, "work": False}.get(kind.lower())
-            result = await self.make(name, topic, who, social, by=a, follow=follow or None)
+            result = await self.make(name, topic, who, social, by=a, follow=follow or None, ritual=ritual)
             await self.w.say(ch.id, None, f"↳ {result}")
             self.state.add_message(ch.id, "system", "Channels", "system", result, False, ts=self.w.now())

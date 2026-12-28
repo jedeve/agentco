@@ -218,6 +218,10 @@ class State:
     def find_memory(self, agent_id: str, text: str) -> sqlite3.Row | None:
         return next((r for r in self.memories(agent_id, 1000) if r["text"].lower() == text.strip().lower()), None)
 
+    def message_text(self, mid: int) -> str | None:
+        row = self.db.execute("SELECT text FROM messages WHERE id=?", (mid,)).fetchone()
+        return row[0] if row else None
+
     def set_message_text(self, mid: int, text: str) -> None:
         self.db.execute("UPDATE messages SET text=? WHERE id=?", (text, mid))
         self.db.commit()

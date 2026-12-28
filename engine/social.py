@@ -394,7 +394,7 @@ class Social:
     def voters(self, ch: Channel) -> list[Agent]:
         return self.w.present(self.s.members(ch.id))[:8]
 
-    def poll_prompt(self, question: str, options: list[str], voters: list[Agent]) -> str:
+    def poll_prompt(self, question: str, options: list[str], voters: list[Agent], ch: Channel | None = None, caller: str = "") -> str:
         opts = "\n".join(f"{i}. {o}" for i, o in enumerate(options, 1))
         who = []
         for a in voters:
@@ -403,20 +403,23 @@ class Social:
                 line += f" Writing voice: {a.voice}"
             if (f := self.feelings(a)):
                 line += f" Feelings about colleagues: {'; '.join(f)}."
+            if ch and (taste := self.w.feeds.taste(a, ch)):
+                line += f" On this subject: {taste}"
             if (m := self.w.memory_lines(a.id)[-3:]):
                 line += f" Remembers: {' / '.join(m)}."
             who.append(line)
         return (
             f"Company: {self.s.company}. {self.s.setting}\nCompany state now: {self.w.stats_line()}\n\n"
-            f"The boss ({self.s.player_name}) calls a quick poll in the office.\nQuestion: {question}\nOptions:\n{opts}\n\n"
+            f"{caller or f'The boss ({self.s.player_name})'} calls a quick poll in the office.\nQuestion: {question}\nOptions:\n{opts}\n\n"
             "Voters:\n" + "\n".join(who) + "\n\n"
             "Each voter picks ONE option as their own personality, goals and situation would. They do not all agree: let personal goals, "
             "friendships and rivalries show. Each gives a reason of at most 12 words, in their own voice, texting style. "
             'Output {"votes": [{"who": "<id>", "choice": <option number>, "why": "..."}]} with every voter exactly once.'
         )
 
-    async def poll(self, channel_id: str, question: str, options: list[str]) -> str:
-        """Run a poll in a channel: everyone present votes in character, code counts. Returns a note for the boss."""
+    async def poll(self, channel_id: str, question: str, options: list[str], caller: str = "", out: dict | None = None) -> str:
+        """Run a poll in a channel: everyone present votes in character, code counts. Returns a note for the boss.
+        `caller`: the character who called it (empty: the boss); `out` receives the "winners"."""
         w = self.w
         ch = self.s.channel(channel_id)
         st = self.s.settings
@@ -433,7 +436,7 @@ class Social:
         if len(voters) < 2:
             return "Not enough people are around in that channel for a poll."
         try:
-            d = _json(await w.complete(st.main_model, POLL_SYSTEM, self.poll_prompt(question, options, voters), 900))
+            d = _json(await w.complete(st.main_model, POLL_SYSTEM, self.poll_prompt(question, options, voters, ch, caller), 900))
             raw_votes = d["votes"]
         except Exception:
             log.warning("Poll failed", exc_info=True)
@@ -452,7 +455,7 @@ class Social:
         header = f"📊 **Poll:** {question}\n" + "\n".join(f"**{LETTERS[i]}** {o}" for i, o in enumerate(options))
         async with w.locks[ch.id]:
             await w.say(ch.id, None, header)
-            w.state.add_message(ch.id, "system", "Poll", "system", f"The boss called a poll: {question} Options: {'; '.join(options)}", False, ts=w.now())
+            w.state.add_message(ch.id, "system", "Poll", "system", f"{caller or 'The boss'} called a poll: {question} Options: {'; '.join(options)}", False, ts=w.now())
             for a in voters:
                 if a.id not in votes:
                     continue
@@ -464,6 +467,8 @@ class Social:
             tally = [sum(1 for c, _ in votes.values() if c == i) for i in range(1, len(options) + 1)]
             top = max(tally)
             winners = [options[i] for i, n in enumerate(tally) if n == top]
+            if out is not None:
+                out["winners"] = winners
             result = (
                 "🏆 " + (f"**{winners[0]}** wins" if len(winners) == 1 else "It's a tie between " + " and ".join(f"**{x}**" for x in winners))
                 + "  (" + ", ".join(f"{LETTERS[i]} {n}" for i, n in enumerate(tally)) + f"; {len(votes)} of {len(voters)} voted)"

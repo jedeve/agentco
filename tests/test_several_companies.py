@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import discord
 
@@ -46,11 +46,11 @@ class RoutingTests(unittest.TestCase):
 
         async def f():
             for cid in (8, 999):
-                await b.on_message(NS(author=NS(bot=False, id=OWNER), webhook_id=None, channel=NS(id=cid), content="ahoy", type=discord.MessageType.default))
+                await b.on_message(NS(author=NS(bot=False, id=OWNER), webhook_id=None, channel=NS(id=cid), content="ahoy", id=1, type=discord.MessageType.default))
             await asyncio.sleep(0.01)
         run(f())
         space.world.on_boss_message.assert_not_awaited()
-        pirates.world.on_boss_message.assert_awaited_once_with("bridge", "ahoy", to=None, quote="")
+        pirates.world.on_boss_message.assert_awaited_once_with("bridge", "ahoy", to=None, quote="", ref=ANY)
 
     def test_commands_follow_the_channel_thread_or_category(self):
         b, _, _ = two()

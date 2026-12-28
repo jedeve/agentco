@@ -155,6 +155,8 @@ class Settings:
     channel_news_chance: float = 0.15  # per scheduler tick, once the gap has passed: someone shares something new there
     channel_news_gap_minutes: float = 180  # per channel
     news_search: bool = True  # fall back on Google News search (personal, non-commercial use) when no site with a feed is found
+    rituals_enabled: bool = True  # things a channel does every week or month (engine/rituals.py)
+    reactions_enabled: bool = True  # emoji on messages (engine/reactions.py)
     # links and pictures
     links_enabled: bool = True  # people can share links and pictures, and look at the ones you post
     share_chance: float = 0.12  # chance an unprompted message may come with a link or picture (0 = only when you ask)

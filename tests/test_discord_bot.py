@@ -3,7 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import discord
 
@@ -84,7 +84,7 @@ class CommandTests(unittest.TestCase):
         b.offices[0].world.on_boss_message = AsyncMock()
 
         def msg(uid):
-            return NS(author=NS(bot=False, id=uid), webhook_id=None, channel=NS(id=7), content="hi", type=discord.MessageType.default)
+            return NS(author=NS(bot=False, id=uid), webhook_id=None, channel=NS(id=7), content="hi", id=1, type=discord.MessageType.default)
 
         async def f():
             import asyncio
@@ -92,7 +92,7 @@ class CommandTests(unittest.TestCase):
             await b.on_message(msg(OWNER))
             await asyncio.sleep(0.01)
         run(f())
-        b.offices[0].world.on_boss_message.assert_called_once_with("boardroom", "hi", to=None, quote="")
+        b.offices[0].world.on_boss_message.assert_called_once_with("boardroom", "hi", to=None, quote="", ref=ANY)
 
 
 class PrivacyTests(unittest.TestCase):

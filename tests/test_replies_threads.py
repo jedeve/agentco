@@ -5,7 +5,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import discord
 
@@ -79,7 +79,7 @@ class DiscordSideTests(unittest.TestCase):
         return m
 
     def send(self, **kw):
-        msg = NS(**{**dict(author=NS(bot=False, id=OWNER), webhook_id=None, channel=NS(id=7), content="why?", type=discord.MessageType.default, reference=None), **kw})
+        msg = NS(**{**dict(author=NS(bot=False, id=OWNER), webhook_id=None, channel=NS(id=7), content="why?", id=1, type=discord.MessageType.default, reference=None), **kw})
 
         async def f():
             await self.b.on_message(msg)
@@ -92,7 +92,7 @@ class DiscordSideTests(unittest.TestCase):
             ref = self.hook_msg("Marcus Hale · Old Title", "We are broke")
             ch = NS(id=7, fetch_message=AsyncMock(return_value=ref))
             called = self.send(channel=ch, type=discord.MessageType.reply, reference=NS(message_id=3, resolved=ref if resolved else None))
-            called.assert_awaited_with("boardroom", "why?", to="marcus", quote='replying to Marcus Hale: "We are broke"')
+            called.assert_awaited_with("boardroom", "why?", to="marcus", quote='replying to Marcus Hale: "We are broke"', ref=ANY)
 
     def test_system_messages_are_not_the_boss_talking(self):
         self.send(type=discord.MessageType.thread_created).assert_not_awaited()
@@ -101,7 +101,7 @@ class DiscordSideTests(unittest.TestCase):
         th = MagicMock(spec=discord.Thread)
         th.id, th.parent_id, th.name = 555, 7, "Money"
         self.b.offices[0].channels_by_id["boardroom"] = NS(fetch_message=AsyncMock(return_value=self.hook_msg("Marcus Hale · CFO", "We are broke")))
-        self.send(channel=th).assert_awaited_with(T, "why?", to="marcus", quote="")
+        self.send(channel=th).assert_awaited_with(T, "why?", to="marcus", quote="", ref=ANY)
         self.assertIn("We are broke", self.b.offices[0].world.state.recent(T, 1)[0]["text"])
 
     def test_answers_go_into_the_thread_through_the_channels_webhook(self):
