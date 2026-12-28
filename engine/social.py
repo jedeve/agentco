@@ -9,7 +9,7 @@ import json
 import logging
 import re
 
-from .scenario import PLAYER, Agent, Channel
+from .scenario import PLAYER, Agent, Channel, base_id
 
 log = logging.getLogger("agentco.social")
 
@@ -167,7 +167,7 @@ class Social:
             return False
         cursor = int(self.state.get("social_cursor", "0"))
         private = {c.id for c in self.s.channels if c.private}
-        rows = [r for r in self.state.messages_after(cursor, 60) if r["channel"] not in private and r["author_id"] != "system"]
+        rows = [r for r in self.state.messages_after(cursor, 60) if base_id(r["channel"]) not in private and r["author_id"] != "system"]
         if len(rows) < st.social_min_messages:
             return False
         self.state.put("social_ts", str(w.now()))  # whatever happens next, don't retry for a while
@@ -187,7 +187,7 @@ class Social:
             'Output {"relations": [{"a": "<id>", "b": "<id>", "delta": <-2..2>, "note": "..."}], "gag": null or "<at most 15 words>"}.'
         )
         try:
-            d = _json(await w.llm.complete(st.chatter_model, SOCIAL_SYSTEM, user, 500))
+            d = _json(await w.complete(st.chatter_model, SOCIAL_SYSTEM, user, 500))
             if not isinstance(d, dict):
                 raise ValueError("no JSON object")
         except Exception:
@@ -279,7 +279,7 @@ class Social:
 
     async def generate_arc(self, a: Agent) -> dict | None:
         try:
-            d = _json(await self.w.llm.complete(self.s.settings.main_model, ARC_SYSTEM, self.arc_prompt(a), 900))
+            d = _json(await self.w.complete(self.s.settings.main_model, ARC_SYSTEM, self.arc_prompt(a), 900))
             arc = self.sanitize_arc(d, a) if isinstance(d, dict) else None
         except Exception:
             log.warning("Arc generation failed", exc_info=True)
@@ -305,6 +305,8 @@ class Social:
 
     async def start_arc(self, a: Agent | None = None) -> dict | None:
         w = self.w
+        if w.blocked():
+            return None
         busy = {d["agent"] for d in self.arcs() if d["status"] == "active"}
         if a is None:
             recent = [d["agent"] for d in self.arcs()][-3:]
@@ -321,6 +323,7 @@ class Social:
 
     def _arc_channel(self, a: Agent) -> Channel | None:
         options = [c for c in (self.s.channel(i) for i in a.channels) if c and not c.private and len(self.s.members(c.id)) >= 2]
+        options = [c for c in options if c.social] or options  # someone's own life belongs in the social channel
         return self.w.rng.choices(options, weights=[max(c.weight, 0.1) for c in options])[0] if options else None
 
     async def run_beat(self, arc: dict) -> bool:
@@ -424,13 +427,13 @@ class Social:
             return f"Give me 2 to {len(LETTERS)} options, separated by semicolons (or commas)."
         if not question:
             return "What is the question?"
-        if w.paused:
-            return "The company is paused."
+        if (why := w.blocked()):
+            return why
         voters = self.voters(ch)
         if len(voters) < 2:
             return "Not enough people are around in that channel for a poll."
         try:
-            d = _json(await w.llm.complete(st.main_model, POLL_SYSTEM, self.poll_prompt(question, options, voters), 900))
+            d = _json(await w.complete(st.main_model, POLL_SYSTEM, self.poll_prompt(question, options, voters), 900))
             raw_votes = d["votes"]
         except Exception:
             log.warning("Poll failed", exc_info=True)

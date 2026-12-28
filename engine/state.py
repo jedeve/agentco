@@ -76,6 +76,8 @@ class State:
             );
             """
         )
+        if "pinned" not in {r["name"] for r in self.db.execute("PRAGMA table_info(memories)")}:  # databases from before pinning
+            self.db.execute("ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
         self.db.commit()
 
     # --- messages -----------------------------------------------------
@@ -193,10 +195,10 @@ class State:
             "INSERT INTO memories(agent_id,ts,text,importance) VALUES(?,?,?,?)",
             (agent_id, ts if ts is not None else time.time(), text, max(1, min(3, int(importance)))),
         )
-        excess = self.db.execute("SELECT COUNT(*) FROM memories WHERE agent_id=?", (agent_id,)).fetchone()[0] - keep
+        excess = self.db.execute("SELECT COUNT(*) FROM memories WHERE agent_id=? AND pinned=0", (agent_id,)).fetchone()[0] - keep
         if excess > 0:  # forget the oldest of the least important
             self.db.execute(
-                "DELETE FROM memories WHERE id IN (SELECT id FROM memories WHERE agent_id=? ORDER BY importance ASC, id ASC LIMIT ?)",
+                "DELETE FROM memories WHERE id IN (SELECT id FROM memories WHERE agent_id=? AND pinned=0 ORDER BY importance ASC, id ASC LIMIT ?)",
                 (agent_id, excess),
             )
         self.db.commit()
@@ -205,6 +207,23 @@ class State:
     def memories(self, agent_id: str, limit: int = 40) -> list[sqlite3.Row]:
         """Newest first."""
         return self.db.execute("SELECT * FROM memories WHERE agent_id=? ORDER BY id DESC LIMIT ?", (agent_id, limit)).fetchall()
+
+    def pinned(self, agent_id: str) -> list[sqlite3.Row]:
+        return self.db.execute("SELECT * FROM memories WHERE agent_id=? AND pinned=1 ORDER BY id", (agent_id,)).fetchall()
+
+    def memory(self, mid: int) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM memories WHERE id=?", (mid,)).fetchone()
+
+    def find_memory(self, agent_id: str, text: str) -> sqlite3.Row | None:
+        return next((r for r in self.memories(agent_id, 1000) if r["text"].lower() == text.strip().lower()), None)
+
+    def pin_memory(self, mid: int, on: bool) -> None:
+        self.db.execute("UPDATE memories SET pinned=? WHERE id=?", (int(on), mid))
+        self.db.commit()
+
+    def forget_memory(self, mid: int) -> None:
+        self.db.execute("DELETE FROM memories WHERE id=?", (mid,))
+        self.db.commit()
 
     # --- ledger: every change to a stat, so spreadsheets can show real history -------
     def add_ledger(self, ts: float, stat: str, delta: float, new_value: float, reason: str) -> None:
@@ -232,6 +251,9 @@ class State:
     def get(self, key: str, default: str | None = None) -> str | None:
         row = self.db.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
         return row[0] if row else default
+
+    def has_prefix(self, prefix: str) -> bool:
+        return self.db.execute("SELECT 1 FROM kv WHERE substr(key,1,?)=? LIMIT 1", (len(prefix), prefix)).fetchone() is not None
 
     def put(self, key: str, value: str) -> None:
         self.db.execute("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))

@@ -1,8 +1,9 @@
-discord.py>=2.4
-anthropic>=0.40
-pyyaml>=6.0
-python-dotenv>=1.0
-tzdata
-openpyxl>=3.1
-python-docx>=1.1
-holidays>=0.50
+# Exact versions the tests were run with. To upgrade: change a version, run the tests, rebuild.
+discord.py==2.7.1
+anthropic==2.25.0
+pyyaml==6.0.5
+python-dotenv==1.2.5
+tzdata==2026.6
+openpyxl==3.1.5
+python-docx==1.2.0
+holidays==0.111

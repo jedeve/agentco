@@ -8,8 +8,11 @@ setting: |
   the day-to-day of running a rocket startup: budgets, test stands, launch windows, regulators,
   contracts, burnout, coffee.
 
+# language: Dutch  # optional: what everyone writes in, in chat and documents (default: English)
+
 player:
-  name: Boss
+  name: Jasper  # what everyone calls you in chat: your first name
+  last_name: de Vries  # optional: documents then use your first and last name
   title: Founder & CEO
 
 stats:
@@ -36,6 +39,7 @@ channels:
     weight: 0.7
   - id: watercooler
     topic: Off-topic chatter, gossip and office life
+    social: true   # no work talk here
     weight: 1.5
 
 agents:

@@ -3,7 +3,7 @@ ENV PYTHONUNBUFFERED=1
 # Python for the bot, Node for the `claude` CLI (subscription backend).
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
  && rm -rf /var/lib/apt/lists/* \
- && npm install -g @anthropic-ai/claude-code \
+ && npm install -g @anthropic-ai/claude-code@2.1.352 \
  && python3 -m venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH
 WORKDIR /app

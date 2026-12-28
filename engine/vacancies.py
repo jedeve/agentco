@@ -49,7 +49,7 @@ class Vacancies:
         return [v for v in self.all() if v["status"] in ("open", "review")]
 
     def _manager(self, vac: dict) -> Agent | None:
-        return self.s.agent(vac["manager"]) if vac.get("manager") else None
+        return self.w.teams.lead(vac.get("manager"))  # if they left, whoever took over the team
 
     # --- opening -----------------------------------------------------------------------------
     def open(self, kind: str, role: str, manager: Agent | None = None, count: int = 1) -> tuple[dict | None, str]:
@@ -61,7 +61,7 @@ class Vacancies:
             if len(self.s.agents) + pending + count > st.max_staff:
                 return None, f"The company is at its limit of {st.max_staff} people (`max_staff`), counting open vacancies."
         else:
-            queued = sum(v["count"] - v["filled"] for v in self.open_ones() if v["manager"] == manager.id)
+            queued = sum(v["count"] - v["filled"] for v in self.open_ones() if v["manager"] and self._manager(v) is manager)
             if self.w.teams.size(manager) + queued + count > st.max_team_size:
                 return None, f"{manager.name}'s team would pass its limit of {st.max_team_size} people (`max_team_size`)."
         now = self.w.now()
@@ -102,7 +102,7 @@ class Vacancies:
                 if vac["kind"] == "agent":
                     note = "; ".join(f"{a['name']} ({a['role']})" for a in have)
                     prompt = hr.hire_prompt(vac["role"]) + (f"\nOther applicants for this job so far (this one must be clearly different): {note}" if note else "")
-                    d = parse_json(await self.w.llm.complete(st.main_model, hr_system(), prompt, 700))
+                    d = parse_json(await self.w.complete(st.main_model, hr_system(), prompt, 700))
                     spec = hr.sanitize_candidate(d, vac["role"])
                     if spec and any(spec["id"] == a["id"] or spec["name"].lower() == a["name"].lower() for a in have):
                         spec = None
@@ -114,7 +114,7 @@ class Vacancies:
                         return None
                     t = self.w.teams
                     avoid = {first_name(a["name"]).lower() for a in have}
-                    d = parse_json(await self.w.llm.complete(st.chatter_model, TEAM_SYSTEM, t.applicant_prompt(m, vac["role"], [f"{a['name']} ({a['role']})" for a in have]), 600))
+                    d = parse_json(await self.w.complete(st.chatter_model, TEAM_SYSTEM, t.applicant_prompt(m, vac["role"], [f"{a['name']} ({a['role']})" for a in have]), 600))
                     people = t.sanitize_people(d, m, 1, avoid)
                     spec = people[0] if people else None
                     if spec:
@@ -132,9 +132,16 @@ class Vacancies:
         did = False
         for vac in [v for v in self.all() if v["status"] == "open"]:
             now = w.now()
+            if await self._orphaned(vac):
+                did = True
+                continue
+            closed = False
             while vac["seen"] < len(vac["arrivals"]) and vac["arrivals"][vac["seen"]] <= now:
                 vac["seen"] += 1
                 spec = await self._applicant(vac)
+                if (self.get(vac["id"]) or {}).get("status") != "open":  # the boss closed it while we were busy
+                    closed = True
+                    break
                 if spec:
                     vac["applicants"].append(spec)
                     self._update(vac)
@@ -146,6 +153,11 @@ class Vacancies:
                     self._update(vac)
                 if len(vac["applicants"]) >= max(1, st.vacancy_applicants):
                     break
+            if closed:
+                continue
+            if await self._orphaned(vac):  # the supervisor left just now
+                did = True
+                continue
             if len(vac["applicants"]) >= max(1, st.vacancy_applicants) or (now >= vac["deadline"] and vac["seen"] >= len(vac["arrivals"])):
                 if w.absence(self.hr.agent.id) and now < vac["deadline"] + DAY:
                     continue  # HR is out: the shortlist waits for them (up to a day past the deadline)
@@ -159,6 +171,15 @@ class Vacancies:
                         await w.say(home.id, None, f"Vacancy {self.describe(vac)} closed: nobody applied. You can open it again with a different description.")
                 did = True
         return did
+
+    async def _orphaned(self, vac: dict) -> bool:
+        """A team vacancy whose team no longer exists is closed instead of being presented."""
+        if vac["kind"] != "team" or self._manager(vac):
+            return False
+        self.close(vac["id"])
+        if (home := self.hr.dm()):
+            await self.w.say(home.id, None, f"Vacancy {self.describe(vac)} closed: that team no longer exists.")
+        return True
 
     # --- the shortlist -----------------------------------------------------------------------------
     def _proposal_for(self, vac: dict, spec: dict) -> tuple[str, str, dict, str]:

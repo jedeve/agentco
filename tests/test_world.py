@@ -46,6 +46,7 @@ class HalfRng(random.Random):
 
 def make(scenario="space_company", reply="Sure thing.", **settings):
     sc = load_scenario(ROOT / "scenarios" / scenario)
+    sc.player_name, sc.player_last_name, sc.language = "Boss", "", ""  # whatever you filled in for yourself must not break the tests
     for k, v in {**OFF, **settings}.items():
         setattr(sc.settings, k, v)
     said = []
@@ -707,6 +708,7 @@ class SilenceTests(unittest.TestCase):
         self.assertEqual(llm.calls, [])
         w.state.add_message("boardroom", "player", "Boss", "boss", "morning all", False, ts=w.now() - 5 * 60)
         self.assertEqual(w.warmth(w.s.channel("boardroom")), 1.0)
+        w.state.add_message("boardroom", "vera", "Vera Okonkwo", "COO", "Morning.", True, ts=w.now())  # you have been answered
         self.assertTrue(run(w.chatter_tick()))  # the conversation is live: they continue it
         self.assertEqual(said[0][0], "boardroom")
         w.clock[0] += 5 * 3600  # five quiet hours later

@@ -8,10 +8,13 @@ from __future__ import annotations
 import io
 import math
 import re
+import unicodedata
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+
+from .language import Translate, english
 
 MAX_TABLES, MAX_ROWS, MAX_COLS, MAX_ITEMS = 2, 30, 8, 15
 HEAD = Font(bold=True, color="FFFFFF")
@@ -22,7 +25,8 @@ NUM = "#,##0"
 
 
 def slug(text: str, default: str = "report") -> str:
-    return re.sub(r"[^a-z0-9]+", "-", str(text).lower()).strip("-")[:40] or default
+    text = unicodedata.normalize("NFKD", str(text)).encode("ascii", "ignore").decode()  # é -> e
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or default
 
 
 def _cell(v):
@@ -85,18 +89,21 @@ def _sheet_name(name: str, used: set[str]) -> str:
     return out
 
 
-def build_workbook(data: dict, *, company: str, author: str, role: str, when: str, stats: dict[str, float],
-                   ongoing: list[str], ledger: list[tuple]) -> bytes:
+def build_workbook(data: dict, *, company: str, author: str, role: str, when: str, stats: dict[str, float], recipient: str = "",
+                   ongoing: list[str], ledger: list[tuple], t: Translate = english) -> bytes:
     """ledger rows: (date_text, stat, delta, new_value, reason), newest first."""
     wb = Workbook()
     used: set[str] = set()
     ws = wb.active
-    ws.title = _sheet_name("Summary", used)
+    ws.title = _sheet_name(t("Summary"), used)
     ws["A1"], ws["A1"].font = f"{company}: {data['title']}", Font(bold=True, size=14)
-    ws["A2"] = f"Prepared by {author}, {role}. {when}"
-    ws["A3"], ws["A3"].font = "Sections marked REAL come from the live company state. Anything marked ESTIMATE is illustrative.", NOTE
-    ws["A5"], ws["A5"].font = "Company stats (REAL, right now)", BOLD
-    _header(ws, 6, ["Stat", "Value"])
+    ws["A2"] = (
+        t("Prepared by {author} for {recipient}. {when}", author=f"{author}, {role}", recipient=recipient, when=when) if recipient
+        else t("Prepared by {author}. {when}", author=f"{author}, {role}", when=when)
+    )
+    ws["A3"], ws["A3"].font = t("Sections marked REAL come from the live company state. Anything marked ESTIMATE is illustrative."), NOTE
+    ws["A5"], ws["A5"].font = t("Company stats (REAL, right now)"), BOLD
+    _header(ws, 6, [t("Stat"), t("Value")])
     r = 7
     for k, v in stats.items():
         ws.cell(row=r, column=1, value=k)
@@ -105,7 +112,7 @@ def build_workbook(data: dict, *, company: str, author: str, role: str, when: st
         r += 1
     if ongoing:
         r += 1
-        ws.cell(row=r, column=1, value="Ongoing situations (REAL)").font = BOLD
+        ws.cell(row=r, column=1, value=t("Ongoing situations (REAL)")).font = BOLD
         for line in ongoing:
             r += 1
             ws.cell(row=r, column=1, value=line)
@@ -114,12 +121,12 @@ def build_workbook(data: dict, *, company: str, author: str, role: str, when: st
     a = data.get("allocation")
     if a:
         base = float(stats[a["base_stat"]])
-        sh = wb.create_sheet(_sheet_name("Allocation", used))
-        sh["A1"], sh["A1"].font = a["label"] or f"How the current {a['base_stat']} is planned to be used", BOLD
-        sh["A2"], sh["B2"] = f"Base: {a['base_stat']} (REAL)", round(base)
+        sh = wb.create_sheet(_sheet_name(t("Allocation"), used))
+        sh["A1"], sh["A1"].font = a["label"] or t("How the current {stat} is planned to be used", stat=a["base_stat"]), BOLD
+        sh["A2"], sh["B2"] = t("Base: {stat} (REAL)", stat=a["base_stat"]), round(base)
         sh["B2"].number_format = NUM
-        sh["A3"], sh["A3"].font = "The split is an ESTIMATE; amounts are the shares applied to the real figure, so they add up exactly.", NOTE
-        _header(sh, 5, ["Item", "Share %", "Amount", "Note"])
+        sh["A3"], sh["A3"].font = t("The split is an ESTIMATE; amounts are the shares applied to the real figure, so they add up exactly."), NOTE
+        _header(sh, 5, [t("Item"), t("Share %"), t("Amount"), t("Note")])
         amounts = [round(base * i["percent"] / 100) for i in a["items"]]
         amounts[-1] = round(base) - sum(amounts[:-1])
         for n, (i, amt) in enumerate(zip(a["items"], amounts), 6):
@@ -127,9 +134,9 @@ def build_workbook(data: dict, *, company: str, author: str, role: str, when: st
             sh.cell(row=n, column=2, value=i["percent"])
             sh.cell(row=n, column=3, value=amt).number_format = NUM
             sh.cell(row=n, column=4, value=i["note"])
-        t = 6 + len(amounts)
-        for col, val in ((1, "Total"), (2, round(sum(i["percent"] for i in a["items"]), 1)), (3, sum(amounts))):
-            c = sh.cell(row=t, column=col, value=val)
+        last = 6 + len(amounts)
+        for col, val in ((1, t("Total")), (2, round(sum(i["percent"] for i in a["items"]), 1)), (3, sum(amounts))):
+            c = sh.cell(row=last, column=col, value=val)
             c.font = BOLD
             if col == 3:
                 c.number_format = NUM
@@ -137,7 +144,7 @@ def build_workbook(data: dict, *, company: str, author: str, role: str, when: st
 
     for tb in data["tables"]:
         sh = wb.create_sheet(_sheet_name(tb["name"], used))
-        sh["A1"], sh["A1"].font = f"{tb['name']} (ESTIMATE, illustrative)", BOLD
+        sh["A1"], sh["A1"].font = t("{name} (ESTIMATE, illustrative)", name=tb["name"]), BOLD
         _header(sh, 3, tb["columns"])
         for n, row in enumerate(tb["rows"], 4):
             for c, v in enumerate(row, 1):
@@ -146,7 +153,7 @@ def build_workbook(data: dict, *, company: str, author: str, role: str, when: st
                     cell.number_format = NUM
         if tb["totals"]:
             n = 4 + len(tb["rows"])
-            sh.cell(row=n, column=1, value="Total").font = BOLD
+            sh.cell(row=n, column=1, value=t("Total")).font = BOLD
             for c in range(2, len(tb["columns"]) + 1):
                 vals = [row[c - 1] for row in tb["rows"] if isinstance(row[c - 1], (int, float))]
                 if vals:
@@ -157,9 +164,9 @@ def build_workbook(data: dict, *, company: str, author: str, role: str, when: st
         sh.freeze_panes = "A4"
 
     if ledger:
-        sh = wb.create_sheet(_sheet_name("Changes", used))
-        sh["A1"], sh["A1"].font = "Recent changes to the company stats (REAL)", BOLD
-        _header(sh, 3, ["When", "Stat", "Change", "New value", "Why"])
+        sh = wb.create_sheet(_sheet_name(t("Changes"), used))
+        sh["A1"], sh["A1"].font = t("Recent changes to the company stats (REAL)"), BOLD
+        _header(sh, 3, [t("When"), t("Stat"), t("Change"), t("New value"), t("Why")])
         for n, (when_text, stat, delta, new, why) in enumerate(ledger, 4):
             sh.cell(row=n, column=1, value=when_text)
             sh.cell(row=n, column=2, value=stat)
@@ -170,6 +177,11 @@ def build_workbook(data: dict, *, company: str, author: str, role: str, when: st
         _widths(sh, {"A": 18, "B": 14, "C": 14, "D": 16, "E": 70})
         sh.freeze_panes = "A4"
 
+    for sheet in wb.worksheets:  # we never write formulas: text that starts with "=" (from the model) must stay text
+        for row in sheet.iter_rows():
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()

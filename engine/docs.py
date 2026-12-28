@@ -9,6 +9,7 @@ import io
 from docx import Document
 from docx.shared import Pt, RGBColor
 
+from .language import Translate, english
 from .sheets import slug
 
 MAX_SECTIONS, MAX_PARAS, MAX_BULLETS = 8, 6, 8
@@ -35,12 +36,12 @@ def sanitize_doc(d) -> dict | None:
         return None
 
 
-def build_docx(data: dict, company: str, author: str, role: str, when: str, stats: dict[str, float]) -> bytes:
+def build_docx(data: dict, company: str, author: str, role: str, when: str, stats: dict[str, float], recipient: str = "", t: Translate = english) -> bytes:
     doc = Document()
     doc.styles["Normal"].font.name = "Calibri"
     doc.styles["Normal"].font.size = Pt(11)
     doc.add_heading(data["title"], 0)
-    meta = doc.add_paragraph(f"{company} · {author}, {role} · {when}")
+    meta = doc.add_paragraph(f"{company} · {author}, {role} · {when}" + ("\n" + t("Prepared for {recipient}", recipient=recipient) if recipient else ""))
     meta.runs[0].italic = True
     meta.runs[0].font.color.rgb = RGBColor(0x7F, 0x7F, 0x7F)
     for s in data["sections"]:
@@ -51,14 +52,14 @@ def build_docx(data: dict, company: str, author: str, role: str, when: str, stat
         for b in s["bullets"]:
             doc.add_paragraph(b, style="List Bullet")
     if stats:
-        doc.add_heading("Company figures when this was written", 2)
+        doc.add_heading(t("Company figures when this was written"), 2)
         table = doc.add_table(rows=0, cols=2)
         table.style = "Light List Accent 1"
         for k, v in stats.items():
             row = table.add_row().cells
             row[0].text = str(k)
             row[1].text = f"{v:,.0f}" if abs(v) >= 1000 or float(v).is_integer() else f"{v:,.2f}"
-        note = doc.add_paragraph("These are the company's recorded figures. Any other number in this document is the author's estimate.")
+        note = doc.add_paragraph(t("These are the company's recorded figures. Any other number in this document is the author's estimate."))
         note.runs[0].italic = True
         note.runs[0].font.size = Pt(9)
     buf = io.BytesIO()
@@ -121,7 +122,7 @@ def invoice_totals(data: dict) -> tuple[list[float], float, float, float]:
     return amounts, sub, tax, round(sub + tax, 2)
 
 
-def build_external_docx(data: dict, company: str, boss: str, boss_title: str, date: str) -> bytes:
+def build_external_docx(data: dict, company: str, boss: str, boss_title: str, date: str, t: Translate = english) -> bytes:
     from docx.enum.text import WD_ALIGN_PARAGRAPH
 
     doc = Document()
@@ -132,13 +133,13 @@ def build_external_docx(data: dict, company: str, boss: str, boss_title: str, da
     for line in data["address"]:
         p.add_run("\n" + line)
     doc.add_paragraph(date)
-    doc.add_paragraph(f"To: {boss}, {boss_title}\n{company}")
+    doc.add_paragraph(t("To: {boss}", boss=f"{boss}, {boss_title}") + f"\n{company}")
     if data["kind"] == "invoice":
-        doc.add_heading("INVOICE", 1)
+        doc.add_heading(t("INVOICE"), 1)
     if data["subject"]:
         doc.add_paragraph().add_run(data["subject"]).bold = True
     if data["reference"]:
-        doc.add_paragraph(f"Reference: {data['reference']}")
+        doc.add_paragraph(t("Reference: {reference}", reference=data["reference"]))
     if data["salutation"]:
         doc.add_paragraph(data["salutation"])
     for para in data["body"]:
@@ -149,29 +150,29 @@ def build_external_docx(data: dict, company: str, boss: str, boss_title: str, da
         table = doc.add_table(rows=1, cols=4)
         table.style = "Light List Accent 1"
         for cell, h in zip(table.rows[0].cells, ("Description", "Qty", "Unit price", "Amount")):
-            cell.text = h
+            cell.text = t(h)
         for it, amt in zip(data["items"], amounts):
             qty = f"{it['quantity']:g}"
             row = table.add_row().cells
             for cell, val in zip(row, (it["description"], qty, _money(it["unit_price"], cur), _money(amt, cur))):
                 cell.text = val
-        extra = [("Subtotal", sub)] + ([(f"Tax ({data['tax_percent']:g}%)", tax)] if tax else []) + [("TOTAL", total)]
+        extra = [(t("Subtotal"), sub)] + ([(t("Tax ({percent}%)", percent=f"{data['tax_percent']:g}"), tax)] if tax else []) + [(t("TOTAL"), total)]
         for label, val in extra:
             row = table.add_row().cells
             row[2].text, row[3].text = label, _money(val, cur)
-            if label == "TOTAL":
+            if label == t("TOTAL"):
                 for c in (row[2], row[3]):
                     c.paragraphs[0].runs[0].bold = True
         for row in table.rows:
             for c in row.cells[1:]:
                 c.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.RIGHT
         if data["due_days"]:
-            doc.add_paragraph(f"Payment due within {data['due_days']} days.")
+            doc.add_paragraph(t("Payment due within {days} days.", days=data["due_days"]))
     if data["closing"]:
         doc.add_paragraph(data["closing"])
     if data["signatory"]:
         doc.add_paragraph(data["signatory"])
-    note = doc.add_paragraph(EXTERNAL_NOTE.format(company=company))
+    note = doc.add_paragraph(t(EXTERNAL_NOTE, company=company))
     note.runs[0].italic = True
     note.runs[0].font.size = Pt(8)
     note.runs[0].font.color.rgb = RGBColor(0x7F, 0x7F, 0x7F)

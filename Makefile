@@ -1,4 +1,9 @@
-.PHONY: start stop restart logs check reset build
+.PHONY: setup start stop restart logs check reset build
+
+setup:    ## make a new company by answering a few questions
+	@[ -f .env ] || cp .env.example .env
+	docker compose build
+	docker compose run --rm --no-deps --user "$$(id -u):$$(id -g)" -e HOME=/tmp -v "$(CURDIR):/work" agentco python main.py --setup --dir /work
 
 start:    ## build if needed and run the company in the background
 	@mkdir -p data
@@ -8,7 +13,7 @@ stop:     ## stop it (chat history and stats are kept in ./data)
 	docker compose down
 
 restart:  ## apply an edited scenario.yaml or .env
-	docker compose restart
+	docker compose up -d --force-recreate   # a plain "restart" would keep the old .env
 
 logs:     ## follow the log
 	docker compose logs -f --tail=100

@@ -22,6 +22,7 @@ log = logging.getLogger("agentco.agenda")
 
 CAL_RE = re.compile(r"\[\[\s*(EVENT|PROMISE)\s*:\s*(.*?)\]\]", re.I | re.S)
 CAL_MODES = {"reply", "callback", "react", "group", "chatter"}  # moments where someone may commit to a time
+LEAD_RE = re.compile(r"^(?:at|by|before|around|on) ")  # "tomorrow at 15:00", "by friday"
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 MAX_ENTRIES = 80
 CAL_RULE = (
@@ -45,6 +46,8 @@ MISS_LENGTHS = [(55, "SHORT: exactly one short sentence."), (45, "MEDIUM: two sh
 
 # --- time parsing (code, never the model) -----------------------------------------------------------------
 def _clock(tok: str) -> tuple[int, int] | None:
+    if tok.strip().lower() in ("noon", "midday"):
+        return 12, 0
     m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", tok.strip().lower())
     if not m:
         return None
@@ -65,7 +68,7 @@ def _minutes(n: str, unit: str) -> float:
 def parse_when(text: str, now: datetime, work_hours: tuple[float, float] = (9.0, 18.0), day_only_ok: bool = False):
     """Returns (start, end_or_None) as aware datetimes in now's timezone, or None. Understands '15:00-16:00',
     '3pm', 'tomorrow 09:30-10:30', 'friday 14:00', 'in 20 minutes', 'in 2 hours for 30 minutes', 'eod'."""
-    t = re.sub(r"\s+", " ", text.lower().strip().rstrip("."))
+    t = LEAD_RE.sub("", re.sub(r"\s+", " ", text.lower().strip().rstrip(".")))
     if not t:
         return None
     rel = re.fullmatch(r"in (\d+(?:\.\d+)?) ?(minutes?|mins?|m|hours?|hrs?|h)(?: for (\d+(?:\.\d+)?) ?(minutes?|mins?|m|hours?|hrs?|h))?", t)
@@ -89,6 +92,7 @@ def parse_when(text: str, now: datetime, work_hours: tuple[float, float] = (9.0,
             weekday = WEEKDAYS.index(m.group(2))
     else:
         rest = t
+    rest = LEAD_RE.sub("", rest)
     if not rest:
         if not day_only_ok:
             return None
@@ -267,9 +271,10 @@ class Agenda:
 
     def _channel_for(self, a: Agent, preferred: str | None) -> Channel | None:
         ch = self.s.channel(preferred) if preferred else None
-        if ch and a.id in {m.id for m in self.s.members(ch.id)}:
+        if ch and not ch.social and a.id in {m.id for m in self.s.members(ch.id)}:
             return ch
         options = [c for c in (self.s.channel(i) for i in a.channels) if c and not c.private and len(self.s.members(c.id)) >= 2]
+        options = self.w.work_first(options)
         return self.w.rng.choices(options, weights=[max(c.weight, 0.1) for c in options])[0] if options else None
 
     async def _promise_step(self, e: dict) -> bool:

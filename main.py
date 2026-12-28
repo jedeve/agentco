@@ -1,5 +1,6 @@
 """Run a company:  python main.py --scenario space_company
 Switch company:   python main.py --scenario pirate_radio
+Make a company:   python main.py --setup
 Wipe a company's saved history and start over: add --reset"""
 from __future__ import annotations
 
@@ -20,7 +21,13 @@ def main() -> int:
     p.add_argument("--scenario", default=os.getenv("SCENARIO", "space_company"), help="folder name under scenarios/")
     p.add_argument("--reset", action="store_true", help="delete this scenario's saved chat and stats first")
     p.add_argument("--check", action="store_true", help="validate the scenario and exit")
+    p.add_argument("--setup", action="store_true", help="answer a few questions and get a new company")
+    p.add_argument("--dir", type=Path, default=HERE, help="with --setup: the project folder to write to")
     args = p.parse_args()
+    if args.setup:
+        from engine.company_setup import run
+
+        return run(args.dir)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     from engine.scenario import ScenarioError, load_scenario
@@ -55,6 +62,8 @@ def main() -> int:
         scenario.settings.chatter_interval_seconds = float(os.environ["CHATTER_INTERVAL_SECONDS"])
     if os.getenv("DAILY_MESSAGE_CAP"):
         scenario.settings.daily_message_cap = int(os.environ["DAILY_MESSAGE_CAP"])
+    if os.getenv("DAILY_CALL_CAP"):
+        scenario.settings.daily_call_cap = int(os.environ["DAILY_CALL_CAP"])
     if os.getenv("COUNTRY"):  # one setting for every company: whose public holidays to follow
         scenario.settings.country = os.environ["COUNTRY"].strip().upper()
     if os.getenv("MAX_AGENT_STREAK"):

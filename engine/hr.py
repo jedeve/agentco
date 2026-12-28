@@ -6,6 +6,7 @@ is a *proposal* that waits for you: `/approve <id>` or `/decline <id>`. Nothing 
 Discord-free, so it is testable."""
 from __future__ import annotations
 
+import calendar
 import json
 import logging
 import re
@@ -283,7 +284,8 @@ class HRDesk:
 
     # --- money ----------------------------------------------------------
     async def payroll_step(self) -> None:
-        """Once a month the salaries leave the payroll stat. Silent; the Changes ledger shows it."""
+        """Once a month the salaries leave the payroll stat. Silent; the Changes ledger shows it. The very first month
+        only the days that are left are paid, so a company that starts on the 28th does not pay two months in a week."""
         stat = self.s.settings.payroll_stat
         if not stat:
             return
@@ -291,10 +293,13 @@ class HRDesk:
         key = f"payroll:{t:%Y-%m}"
         if self.state.get(key) is not None:
             return
+        first = not self.state.has_prefix("payroll:")
         self.state.put(key, "1")
-        total = round(self.monthly_payroll())
+        days = calendar.monthrange(t.year, t.month)[1]
+        share = (days - t.day + 1) / days if first else 1.0
+        total = round(self.monthly_payroll() * share)
         if total > 0:
-            self.w.apply_effects({stat: -total}, f"Payroll for {t:%B %Y}")
+            self.w.apply_effects({stat: -total}, f"Payroll for {t:%B %Y}" + (" (from today)" if share < 1 else ""))
 
     def _pay_stat(self) -> str | None:
         stat = self.s.settings.payroll_stat
@@ -375,6 +380,7 @@ class HRDesk:
         self.s.agents.append(a)
         if self.s.settings.dm_channels:
             add_dm_channel(self.s.channels, a)
+        self.w.chans.joined(a)
         try:
             compute_ranks(self.s.agents)
         except ScenarioError as e:  # cannot happen for a new leaf, but never leave the roster broken
@@ -401,7 +407,13 @@ class HRDesk:
         reason = str(p.get("reason") or "no reason given")
         dm = self.s.channel(f"dm-{a.id}")
         stat = self._pay_stat()
-        severance = round(a.salary / 12 * self.s.settings.severance_months) if stat else 0
+        severance = self._fire_severance(a)
+        teams = self.w.teams
+        if self._team_size(a):
+            if (to := teams.successor_for(a)):
+                teams.hand_over(a, to)
+            else:
+                teams.disband(a)
         for r in self.s.reports_of(a.id):  # their team moves up to their manager
             r.reports_to = a.reports_to
             self.state.update_person(r.id, reports_to=a.reports_to)
@@ -420,6 +432,26 @@ class HRDesk:
         if self.s.settings.memory_enabled:
             self.state.add_memory("*", f"{a.name} ({a.role}) was let go. Reason: {reason}", 3, self.w.now())
         return self._after_fire(a, reason, dm)
+
+    def _team_size(self, a: Agent) -> int:
+        return self.w.teams.size(a) if self.s.settings.teams_enabled else 0
+
+    def _fire_severance(self, a: Agent) -> int:
+        """Their own severance, plus their team's when nobody can take the team over."""
+        if not self._pay_stat():
+            return 0
+        t, yearly = self.w.teams, a.salary
+        if (n := self._team_size(a)) and not t.successor_for(a):
+            yearly += n * t.pay(a)
+        return round(yearly / 12 * self.s.settings.severance_months)
+
+    def _team_fate(self, a: Agent) -> str:
+        """What letting this person go means for the people on their team ("" if they have none)."""
+        n = self._team_size(a)
+        if not n:
+            return ""
+        to = self.w.teams.successor_for(a)
+        return f"their team of {n} moves to {to.name}" if to else f"their team of {n} goes too, because nobody can take it over"
 
     async def _after_fire(self, a: Agent, reason: str, dm: Channel | None) -> None:
         if dm and not self.w.paused:
@@ -638,7 +670,7 @@ class HRDesk:
             self.state.add_message(home.id, "system", "HR", "system", f"Vacancy {self.vac.describe(vac)} was opened.", False, ts=self.w.now())
 
     def _do_teamhire(self, p: dict):
-        m = self.s.agent(p["manager_id"])
+        m = self.w.teams.lead(p["manager_id"])  # they, or whoever took over their team
         if m is None:
             raise HRError("that supervisor no longer works here")
         t = self.w.teams
@@ -698,7 +730,7 @@ class HRDesk:
         return f"Proposal #{pid} is with HR: {summary}. Say yes to go ahead (or `/approve {pid}`)."
 
     def _do_teamcut(self, p: dict):
-        m = self.s.agent(p["manager_id"])
+        m = self.w.teams.lead(p["manager_id"])  # they, or whoever took over their team
         if m is None:
             raise HRError("that supervisor no longer works here")
         t = self.w.teams
@@ -752,11 +784,12 @@ class HRDesk:
         if (old := self.pending_for("fire", a.id)):
             return f"Already waiting: #{old['id']}."
         reason = " ".join((reason or "no reason given").split())[:200]
-        sev = round(a.salary / 12 * self.s.settings.severance_months) if self._pay_stat() else 0
-        summary = f"Let {a.name} ({a.role}) go" + (f", severance {money(sev)}" if sev else "")
+        sev, fate = self._fire_severance(a), self._team_fate(a)
+        summary = f"Let {a.name} ({a.role}) go" + (f", severance {money(sev)}" if sev else "") + (f"; {fate}" if fate else "")
         facts = (
             f"The boss wants to let {a.name} ({a.role}) go. Reason: {reason}. {self.person_line(a)}."
             + (f" Severance would be {money(sev)}." if sev else "")
+            + (f" If they go, {fate}." if fate else "")
             + " Add your honest HR view in one sentence (fairness, risk, the team)."
         )
         pid = await self.propose("fire", a.id, {"agent_id": a.id, "reason": reason}, summary, facts)
@@ -840,12 +873,16 @@ class HRDesk:
             return err
         if a.hr:
             return "HR does not review themselves. Review someone else."
+        if (why := self.w.blocked()):
+            return why
         self.w.schedule(self.run_review(a))
         return f"HR is reviewing {a.name}. The result will appear in #{self.dm().id}."
 
     async def run_review(self, a: Agent, auto: bool = False) -> bool:
+        if self.w.blocked():
+            return False
         try:
-            raw = await self.w.llm.complete(self.s.settings.main_model, REVIEW_SYSTEM, self.review_prompt(a), 500)
+            raw = await self.w.complete(self.s.settings.main_model, REVIEW_SYSTEM, self.review_prompt(a), 500)
         except Exception:
             log.exception("Review failed for %s", a.id)
             return False
@@ -876,7 +913,8 @@ class HRDesk:
             payload = {"agent_id": a.id, "new_role": rv["new_role"], "raise_pct": PAY_BANDS[rv["rating"]] if a.salary > 0 else 0}
             await self.propose("promote", a.id, payload, summary, f"Following the review, you recommend promoting {a.name} to {rv['new_role']}. {rv['reason']}", auto=auto)
         elif rec == "fire" and not self.pending_for("fire", a.id) and not a.hr:
-            summary = f"Let {a.name} ({a.role}) go after two poor reviews"
+            fate = self._team_fate(a)
+            summary = f"Let {a.name} ({a.role}) go after two poor reviews" + (f"; {fate}" if fate else "")
             await self.propose("fire", a.id, {"agent_id": a.id, "reason": f"Two poor reviews in a row. {rv['reason']}".strip()}, summary, f"After a second poor review you recommend letting {a.name} go. {rv['reason']}", auto=auto)
         return True
 
@@ -967,7 +1005,7 @@ class HRDesk:
             return False
         self.state.put(key, str(now))
         try:
-            raw = await self.w.llm.complete(self.s.settings.main_model, WELLBEING_SYSTEM, self.wellbeing_prompt(), 500)
+            raw = await self.w.complete(self.s.settings.main_model, WELLBEING_SYSTEM, self.wellbeing_prompt(), 500)
         except Exception:
             log.exception("Wellbeing check failed")
             return False
@@ -1051,24 +1089,27 @@ class HRDesk:
         return "\n".join(lines)[:1990]
 
     # --- acting on what the boss says in normal chat -------------------------------------------
-    async def run_actions(self, ch: Channel, actions: list[str]) -> None:
+    async def run_actions(self, ch: Channel, actions: list[str], waiting: set[int] | None = None) -> None:
         """Markers HR wrote at the end of a reply to the boss. Everything goes through the same checked code as the slash
-        commands, and the outcome is stated by code (not by the model) in HR's private channel."""
+        commands, and the outcome is stated by code (not by the model) in HR's private channel. `waiting`: the proposals that
+        were open when HR wrote the reply. Only those can be decided, so nothing is prepared and approved in one breath."""
         hr, home = self.agent, self.dm()
         if not (hr and home):
             return
+        if waiting is None:
+            waiting = {p["id"] for p in self.state.pending_proposals()}
         seen: set[str] = set()
         for raw in actions[:2]:
             key = " ".join(raw.split()).lower()
             if key in seen:
                 continue
             seen.add(key)
-            result = await self._one_action(ch, [x.strip() for x in raw.split("|")])
+            result = await self._one_action(ch, [x.strip() for x in raw.split("|")], waiting)
             if result:
                 await self.w.say(home.id, None, f"↳ {result}")
                 self.state.add_message(home.id, "system", "HR", "system", result, False, ts=self.w.now())
 
-    async def _one_action(self, ch: Channel, parts: list[str]) -> str:
+    async def _one_action(self, ch: Channel, parts: list[str], waiting: set[int]) -> str:
         verb, args = parts[0].lower(), parts[1:] + [""] * 4
         if verb == "hire":
             return await self.cmd_hire(args[0])
@@ -1094,5 +1135,8 @@ class HRDesk:
             pid, err = self.resolve_pending(int(m.group()) if m else None)
             if pid is None:
                 return err
+            row = self.state.proposal(pid)
+            if row and row["status"] == "pending" and pid not in waiting:
+                return f"Proposal #{pid} has only just been prepared. Have a look and then say yes or no."
             return ("✅ " if verb == "approve" else "❌ ") + self.decide(pid, verb == "approve")
         return ""

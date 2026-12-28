@@ -152,6 +152,7 @@ class PayrollAndCutTests(unittest.TestCase):
         extra = (14 * 85000 + 6 * 62000 + 3 * 58000 + 3 * 55000) / 12
         self.assertAlmostEqual(w.hr.monthly_payroll(), base + extra)
         cash = w.state.stats()["cash"]
+        w.state.put("payroll:2026-11", "1")  # not the first month, so it is charged in full
         go(w, w.hr.payroll_step())
         self.assertAlmostEqual(cash - w.state.stats()["cash"], round(base + extra))
         w2, _, _ = make(reply=llm(), teams_enabled=False)

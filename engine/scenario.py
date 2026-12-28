@@ -4,7 +4,7 @@ Nothing else in the engine knows anything about space (or pirates)."""
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import yaml
@@ -64,7 +64,30 @@ class Channel:
     topic: str = ""
     weight: float = 1.0  # how often background chatter happens here
     private: bool = False  # back-channel: only you see it; agents whisper to you there
+    social: bool = False  # for off-topic talk: work stays out of here (set in the yaml, or recognised by id/topic)
+    added: bool = False  # made while the company runs (engine/channels.py), not in the yaml
     agent: str | None = None  # set for a one-to-one DM channel with that agent
+    thread: str = ""  # set for a Discord thread the boss opened: its title
+
+    @property
+    def label(self) -> str:
+        """How prompts name this place."""
+        return f"{base_id(self.id)} (in the thread \"{self.thread}\")" if self.thread else self.id
+
+
+THREAD_SEP = "~"  # a thread is a channel with id "<channel>~<discord thread id>"; it has its own history and its parent's members
+
+
+def base_id(cid: str) -> str:
+    return cid.split(THREAD_SEP, 1)[0]
+
+
+SOCIAL_IDS = {"off-topic", "offtopic", "random", "social", "lounge", "banter", "canteen", "fun"}
+SOCIAL_TOPIC_RE = re.compile(r"off-?topic|chit-?chat|small talk|banter|office life", re.I)
+
+
+def looks_social(cid: str, topic: str) -> bool:
+    return cid in SOCIAL_IDS or bool(SOCIAL_TOPIC_RE.search(topic))
 
 
 @dataclass
@@ -73,6 +96,7 @@ class Settings:
     max_history: int = 15
     max_agent_streak: int = 6  # agent msgs in a channel with no boss message before it goes quiet
     daily_message_cap: int = 300
+    daily_call_cap: int = 0  # model calls per day, including ones that never become a message; 0 = 4 x daily_message_cap
     event_chance: float = 0.08
     reply_delay: tuple[float, float] = (0.5, 2.0)  # "reading" pause before the typing indicator starts
     typing_cps: float = 8.0  # simulated typing speed, characters per second
@@ -185,15 +209,26 @@ class Scenario:
     agents: list[Agent]
     stats: dict[str, float]
     stat_limits: dict[str, tuple[float, float]]
+    threads: dict[str, str] = field(default_factory=dict)  # thread id -> title, for threads seen since the start
+    language: str = ""  # what everyone writes in; empty = English
+    player_last_name: str = ""  # optional; only used where a full name belongs, such as documents
+
+    @property
+    def player_full_name(self) -> str:
+        return f"{self.player_name} {self.player_last_name}".strip()
 
     def channel(self, cid: str) -> Channel | None:
-        return next((c for c in self.channels if c.id == cid), None)
+        """Threads are not in `channels` (so nobody starts background talk there), but can be looked up like any channel."""
+        ch = next((c for c in self.channels if c.id == base_id(cid)), None)
+        if ch is None or THREAD_SEP not in cid:
+            return ch
+        return replace(ch, id=cid, thread=self.threads.get(cid, "a side conversation"))
 
     def agent(self, aid: str) -> Agent | None:
         return next((a for a in self.agents if a.id == aid), None)
 
     def members(self, cid: str) -> list[Agent]:
-        return [a for a in self.agents if cid in a.channels]
+        return [a for a in self.agents if base_id(cid) in a.channels]
 
     def reports_of(self, aid: str) -> list[Agent]:
         return [a for a in self.agents if a.reports_to == aid]
@@ -259,7 +294,9 @@ def load_scenario(path: str | Path) -> Scenario:
         cid = str(_req(c, "id", "channel"))
         if not ID_RE.match(cid):
             raise ScenarioError(f"channel id '{cid}' must be lowercase letters/digits/-/_")
-        channels.append(Channel(cid, c.get("topic", ""), float(c.get("weight", 1.0)), bool(c.get("private", False))))
+        topic, private = str(c.get("topic") or ""), bool(c.get("private", False))
+        social = bool(c["social"]) if c.get("social") is not None else not private and looks_social(cid, topic)
+        channels.append(Channel(cid, topic, float(c.get("weight", 1.0)), private, social))
     if not channels:
         raise ScenarioError("scenario needs at least one channel")
     if len({c.id for c in channels}) != len(channels):
@@ -323,6 +360,8 @@ def load_scenario(path: str | Path) -> Scenario:
         setting=str(_req(raw, "setting", "scenario")).strip(),
         player_name=str(player.get("name", "Boss")),
         player_title=str(player.get("title", "Founder & CEO")),
+        language=" ".join(str(raw.get("language") or "").split())[:40],
+        player_last_name=str(player.get("last_name") or "").strip(),
         settings=settings,
         channels=channels,
         agents=agents,

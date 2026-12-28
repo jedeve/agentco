@@ -18,6 +18,7 @@ They are never given stats, salaries or authority: they can talk, they cannot ch
 Honesty rules as everywhere: the model proposes words, code decides who speaks, how much, and how often."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -40,6 +41,14 @@ SCENES = [
     "the manager gives the team an instruction or a priority for today",
     "a team member respectfully disagrees with the manager about how to do something",
     "a team member asks the manager to pass something on to the boss",
+]
+
+# In a social channel only these: no work.
+SOCIAL_SCENES = [
+    "light banter between team members, with the manager joining in",
+    "someone tells about something from their weekend, a hobby or home, and the others react",
+    "a silly disagreement about something that doesn't matter (food, music, the office kettle)",
+    "someone asks the others for a tip that has nothing to do with work",
 ]
 
 STAFF_RULES = """\
@@ -80,6 +89,10 @@ class Teams:
     def enabled(self) -> bool:
         return self.s.settings.teams_enabled and bool(self.managers())
 
+    def forget_cache(self) -> None:
+        """Someone's channels changed: their team follows them."""
+        self._cache.clear()
+
     def size(self, m: Agent) -> int:
         """Current headcount: hires and cuts live in the database, the yaml is the starting size."""
         raw = self.state.get(f"teamsize:{m.id}")
@@ -90,6 +103,9 @@ class Teams:
 
     def pay(self, m: Agent) -> float:
         """Yearly cost of one person on this team."""
+        raw = self.state.get(f"teampay:{m.id}")  # set when this person took over someone else's team
+        if raw is not None:
+            return float(raw)
         return m.team_salary or (round(m.salary * 0.55, -2) if m.salary else 0.0)
 
     def payroll_yearly(self) -> float:
@@ -180,7 +196,7 @@ class Teams:
         if n <= 0:
             return False
         try:
-            d = _json(await self.w.llm.complete(self.s.settings.chatter_model, TEAM_SYSTEM, self.generate_prompt(m, n), 900))
+            d = _json(await self.w.complete(self.s.settings.chatter_model, TEAM_SYSTEM, self.generate_prompt(m, n), 900))
         except Exception:
             log.exception("Could not invent the team of %s", m.id)
             return False
@@ -224,6 +240,40 @@ class Teams:
         self.set_size(m, self.size(m) - count)
         return gone_agents
 
+    # --- when a supervisor is let go -----------------------------------------------------------
+    def successor_for(self, m: Agent) -> Agent | None:
+        """Who takes over the team: their own manager, otherwise their best-paid direct report. None if there is nobody."""
+        up = self.s.agent(m.reports_to)
+        return up or max((r for r in self.s.reports_of(m.id) if not r.hr), key=lambda r: r.salary, default=None)
+
+    def hand_over(self, m: Agent, to: Agent) -> None:
+        """Everyone on the team keeps their job and pay under the new manager (merging with a team they already have)."""
+        mine, theirs = self.size(m), self.size(to)
+        pay = (mine * self.pay(m) + theirs * self.pay(to)) / (mine + theirs)
+        if self.state.get(f"staff:{m.id}") is not None:  # if nobody was named yet, they are invented later as usual
+            self._save_named(to, self._named_specs(to) + self._named_specs(m))
+        self.set_size(to, mine + theirs)
+        self.state.put(f"teampay:{to.id}", str(pay))
+        self.state.put(f"team_to:{m.id}", to.id)
+        self._drop(m)
+
+    def disband(self, m: Agent) -> None:
+        self._drop(m)
+
+    def _drop(self, m: Agent) -> None:
+        self._save_named(m, [])
+        self.set_size(m, 0)
+
+    def lead(self, manager_id: str | None) -> Agent | None:
+        """The supervisor with this id, or whoever took over their team since."""
+        seen: set[str] = set()
+        while manager_id and manager_id not in seen:
+            if (a := self.s.agent(manager_id)):
+                return a
+            seen.add(manager_id)
+            manager_id = self.state.get(f"team_to:{manager_id}")
+        return None
+
     def find_named(self, m: Agent, text: str) -> Agent | None:
         low = (text or "").lower()
         hits = [p for p in self.staff_of(m.id) if re.search(_word(first_name(p.name)), low) or p.name.lower() in low]
@@ -259,7 +309,7 @@ class Teams:
             "hand them work, vouch for them or complain about them. Never invent other named team members."
         )
 
-    def staff_system(self, p: Agent) -> str:
+    def staff_system(self, p: Agent, social: bool = False) -> str:
         m = self.manager_of(p)
         mates = [first_name(x.name) for x in self.staff_of(p.reports_to) if x.id != p.id]
         parts = [
@@ -273,7 +323,7 @@ class Teams:
             f"WORK\nYour manager is {m.name} (@{m.handle}). Teammates you know: {', '.join(mates) or 'a few others'}. "
             f"The company founder is {self.s.player_name} ({self.s.player_title}); you rarely talk to them directly."
         )
-        if (ongoing := self.w.ongoing()):
+        if not social and (ongoing := self.w.ongoing()):
             parts.append("WHAT IS GOING ON AT THE COMPANY (what everyone has heard)\n" + "\n".join(f"- {x}" for x in ongoing))
         parts.append(f"Local time is {self.w.local_now():%A %H:%M}.")
         parts.append(STAFF_RULES)
@@ -286,13 +336,17 @@ class Teams:
     def huddle_prompt(self, m: Agent, team: list[Agent], ch: Channel, scene: str) -> str:
         st = self.s.settings
         topic = f" - {ch.topic}" if ch.topic else ""
-        mem = self.w.memory_lines(m.id)
+        mem = [] if ch.social else self.w.memory_lines(m.id)
+        situation = "" if ch.social else f"Company state: {self.w.stats_line()}\nOngoing situations: {'; '.join(self.w.ongoing()) or 'none'}\n"
+        about = (
+            f"- {self.w.topic_rule(ch)}\n" if ch.social
+            else "- Make it about their actual work and the situations above. Stay within what fits the channel topic.\n"
+        )
         people = "\n".join([self._person_line(m, "the manager")] + [self._person_line(p, "team member") for p in team])
         return (
             f"Company: {self.s.company}. {self.s.tagline}\n{self.s.setting}\n"
-            f"Company state: {self.w.stats_line()}\nOngoing situations: {'; '.join(self.w.ongoing()) or 'none'}\n"
-            f"Local time: {self.w.local_now():%A %H:%M}.\n\n"
-            f"Channel: #{ch.id}{topic}\nRecent messages there:\n{self.w.transcript(ch)}\n\n"
+            f"{situation}Local time: {self.w.local_now():%A %H:%M}.\n\n"
+            f"Channel: #{ch.label}{topic}\nRecent messages there:\n{self.w.transcript(ch)}\n\n"
             + (f"The manager remembers: {'; '.join(mem)}\n\n" if mem else "")
             + f"PEOPLE IN THIS EXCHANGE (use their ids in \"who\")\n{people}\n\n"
             f"Write a short, realistic exchange in the channel between the manager and the team members above.\n"
@@ -300,9 +354,8 @@ class Teams:
             f"- 2 to {st.team_max_lines} lines in total, each one short (a few words to two sentences), like real chat.\n"
             "- They talk to each other, not to the boss (the boss is not in this conversation; do not address or mention the boss "
             "unless a line is the manager saying they will pass something on).\n"
-            "- Make it about their actual work and the situations above, or ordinary office life if the channel is social. "
-            "Stay within what fits the channel topic.\n"
-            "- Team members know their own work, not the company's finances. No new figures, no decisions that would change the "
+            + about
+            + "- Team members know their own work, not the company's finances. No new figures, no decisions that would change the "
             "company (money, hiring, firing); at most someone says they will raise it.\n"
             "- Everyone keeps their own voice. Do not force jokes or catchphrases. Do not start by repeating the recent messages.\n"
             'Return {"lines":[{"who":"<id>","text":"<message>"}]}. If nothing natural fits right now, return {"lines":[]}.'
@@ -338,7 +391,7 @@ class Teams:
                 continue
             for cid in m.channels:
                 ch = self.s.channel(cid)
-                if ch and not ch.private and self.state.agent_streak(ch.id) < cap and self.w._quiet.get(ch.id, 0) <= self.w.now():
+                if ch and not ch.private and self.state.agent_streak(ch.id) < cap and self.w._quiet.get(ch.id, 0) <= self.w.now() and not self.w.boss_waiting(ch):
                     out.append((m, ch))
         return out
 
@@ -369,12 +422,14 @@ class Teams:
         if not staff or w.cap_reached():
             return False
         team = w.rng.sample(staff, min(len(staff), w.rng.choice([1, 2, 2, 3])))
-        scene = scene or w.rng.choice(SCENES)
-        w.state.put("team_ts", str(w.now()))
+        scene = scene or w.rng.choice(SOCIAL_SCENES if ch.social else SCENES)
         async with w.locks[ch.id]:
+            if w.boss_waiting(ch):  # the boss spoke while we waited for the channel: they get their answer first
+                return False
+            w.state.put("team_ts", str(w.now()))
             started = w.now()
             try:
-                d = _json(await w.llm.complete(st.chatter_model, TEAM_SYSTEM, self.huddle_prompt(m, team, ch, scene), 700))
+                d = _json(await w.complete(st.chatter_model, TEAM_SYSTEM, self.huddle_prompt(m, team, ch, scene), 700))
             except Exception:
                 log.exception("Huddle of %s failed", m.id)
                 return False
@@ -388,7 +443,17 @@ class Teams:
                 last_boss = w.state.last_message_by(ch.id, PLAYER)
                 if last_boss is not None and last_boss > started:  # the boss walked in: the huddle breaks up
                     break
-                await w.say(ch.id, a, text, waited=max(0.0, w.now() - started) if i == 0 else 0.0)
+                line = asyncio.ensure_future(w.say(ch.id, a, text, waited=max(0.0, w.now() - started) if i == 0 else 0.0))
+                w._interruptible[ch.id] = line
+                try:
+                    await line
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling():  # we are being stopped ourselves
+                        line.cancel()
+                        raise
+                    break  # the boss spoke while this was being typed: it is never posted
+                finally:
+                    w._interruptible.pop(ch.id, None)
                 w.state.add_message(ch.id, a.id, a.name, a.role, text, True, ts=w.now())
         return True
 
@@ -398,23 +463,30 @@ class Teams:
         low = text.lower()
         return [p for p in self.in_channel(ch) if re.search(_word(first_name(p.name)), low) or p.name.lower() in low]
 
+    def by_id(self, ch: Channel, pid: str | None) -> Agent | None:
+        return next((p for p in self.in_channel(ch) if p.id == pid), None)
+
     async def staff_say(self, p: Agent, ch: Channel, task: str, must: bool, hint: str = "SHORT: one short sentence.") -> str | None:
         w, st = self.w, self.s.settings
-        if w.cap_reached():
+        if w.blocked():
             return None
         started = w.now()
+        if ch.social:
+            task += f"\n{w.topic_rule(ch, 'reply' if must else '')}"
         user = (
-            f"Channel: #{ch.id}\n\nRecent messages:\n{w.transcript(ch)}\n\n{task}\nLENGTH: {hint}"
+            f"Channel: #{ch.label}\n\nRecent messages:\n{w.transcript(ch)}\n\n{task}\nLENGTH: {hint}"
             + (" You must answer; do not reply PASS." if must else " If you have nothing real to add, reply exactly PASS.")
         )
         try:
-            raw = await w.llm.complete(st.main_model if must else st.chatter_model, self.staff_system(p), user, st.max_tokens)
+            raw = await w.complete(st.main_model if must else st.chatter_model, self.staff_system(p, ch.social), user, st.max_tokens)
         except Exception:
             log.exception("LLM call failed for %s", p.id)
             return None
+        from .world import is_pass
+
         text = w.clean(raw, p)
         text = w.trim(re.sub(rf"@{re.escape(self.s.player_name)}\b[,:]?\s*", "", text, flags=re.I).strip())
-        if not text or text.upper().startswith("PASS"):
+        if not text or is_pass(text):
             return None
         await w.say(ch.id, p, text, waited=max(0.0, w.now() - started))
         w.state.add_message(ch.id, p.id, p.name, p.role, text, True, ts=w.now())

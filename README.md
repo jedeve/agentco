@@ -26,7 +26,10 @@ mix. Switching back to an old scenario resumes where it left off.
    `https://discord.com/oauth2/authorize?client_id=APP_ID&scope=bot%20applications.commands&permissions=536939536`
    (permissions: Manage Channels, Manage Webhooks, View Channels, Send Messages, Read Message History)
 3. **IDs.** Discord → Settings → Advanced → Developer Mode on. Right-click your server → Copy Server ID →
-   `DISCORD_GUILD_ID`. Right-click yourself → Copy User ID → `OWNER_ID` (so only you can command the company).
+   `DISCORD_GUILD_ID`. Right-click yourself → Copy User ID → `OWNER_ID`. Don't skip this one: without it anyone in the
+   server can command the company, and the private channels are visible to everyone. If you set it later, the bot closes
+   those channels at the next start, but that needs the extra *Manage Roles* permission (or delete them in Discord and
+   restart: they are created again, private).
 4. **Claude access** - pick one (`LLM_BACKEND` in `.env`):
    - `claude-cli` (default): uses your **Claude subscription**. On a machine where you're logged in to
      Claude Code run `claude setup-token`, and put the long-lived token in `CLAUDE_CODE_OAUTH_TOKEN`.
@@ -45,6 +48,7 @@ mix. Switching back to an old scenario resumes where it left off.
 After steps 1-4 above, `cp .env.example .env`, fill it in, then:
 
 ```
+make setup      # make a new company by answering a few questions
 make start      # build + run in the background (restarts itself after a reboot)
 make stop       # stop it; chat history and stats are kept in ./data
 make logs       # follow the log
@@ -53,7 +57,8 @@ make check S=pirate_radio   # validate a scenario without starting anything
 make reset      # wipe the current company's saved chat/stats and start over
 ```
 
-Without make: `docker compose up -d --build` / `docker compose down`.
+Without make: `docker compose up -d --build` / `docker compose down`, and `docker compose up -d --force-recreate` after
+editing `.env` (`docker compose restart` keeps the old values).
 To switch company, change `SCENARIO=` in `.env` and `make restart`.
 
 ## Playing
@@ -64,10 +69,29 @@ To switch company, change `SCENARIO=` in `.env` and `make restart`.
   (invented on the spot by the model, never from a fixed list)
   in the background (changing stats like cash and morale silently, visible via `/status`). One character tells
   the channel about it in their own words, and a colleague may react.
-- Slash commands: `/status`, `/pause`, `/resume`, `/event`, `/storyline`, `/memory`, `/team`, `/vacancies`, the social commands (`/relationships`, `/gags`, `/gag`, `/ungag`, `/arcs`, `/arc`, `/poll`), `/calendar` and `/meeting`, plus the HR commands below.
+- Slash commands: `/status`, `/pause`, `/resume`, `/event`, `/storyline`, `/memory`, `/remember`, `/pin`, `/forget`, `/channel`, `/closechannel`, `/team`, `/vacancies`, the social commands (`/relationships`, `/gags`, `/gag`, `/ungag`, `/arcs`, `/arc`, `/poll`), `/calendar` and `/meeting`, plus the HR commands below.
 - Colleagues only chime in when they have a reason: someone not named, whose area it isn't, or with nothing specific to add, passes (stays silent). If you ask the senior person something that is clearly a colleague's area, they hand it over with `@handle` instead of bluffing.
 - Company chatter in a channel stops after `max_agent_streak` agent messages until you speak there again, and
-  there is a `daily_message_cap`. These keep API cost bounded. `/pause` stops all spending.
+  there is a `daily_message_cap`, plus a `daily_call_cap` (default 4x that) for model calls that never become a message, such as
+  someone deciding to stay silent. When either is reached the channel tells you once and everyone is quiet until midnight.
+  `/pause` stops all spending.
+
+### Replies and threads
+
+- **Reply** (Discord's own Reply button) on someone's message talks to that person, no `@name` needed, and they see what you are
+  replying to. This works for team members too.
+- **Threads:** open a thread on a message and write in it: the person whose message it was answers there, and keeps answering you.
+  Name others to bring them in. A thread has its own history, everyone in the channel can take part, and nobody starts
+  background talk there. Characters can't open threads or use the Reply button themselves: Discord doesn't offer replies to webhooks,
+  which is what gives everyone their own name and face, so among themselves they keep using `@name`.
+
+### New channels
+
+Ask anyone ("@vera make a channel for book tips, with Juno and Teo") or use `/channel name topic [people] [social]`. The bot creates the
+channel, somebody opens it, and it survives a restart. On an existing channel, `/channel` adds or removes people (also people hired
+through HR); for channels you added it can change the topic too. A character can create a channel or add people, but never remove
+anyone or close one. `/closechannel` makes everyone leave a channel you added; the channel and its history stay in Discord until you
+delete it there. Channels in the scenario file keep the topic and type written there.
 
 ## What makes it feel alive
 
@@ -122,7 +146,10 @@ To switch company, change `SCENARIO=` in `.env` and `make restart`.
   (at most 2 replies in a row).
 - **Not always available.** Sometimes someone says "give me a few minutes" and comes back later with the answer.
 - **Memory.** After you speak, a cheap model files notes worth remembering (decisions, promises, opinions of
-  people). Characters use them later. `/memory <person>` shows what someone remembers. Stored per company.
+  people). Characters use them later. `/memory <person>` shows what someone has in mind, with numbers
+  (`everything: true` for all that is stored). Each memory has an importance of 1-3, chosen automatically. `/remember <text> [person]`
+  keeps something for good (pinned: always in mind, never dropped, at most 20 per person), `/pin <number>` pins or unpins and
+  `/forget <number>` removes one. In social channels, where work stays out, pinned memories are only used to answer you. Stored per company.
 - **Storylines.** Nothing is pre-written: the model invents each one as the company goes, based on the setting, the
   current stats, who works there and what has happened recently (and it is told not to repeat earlier themes).
   A storyline has 3-4 steps over hours or a day or two. Each step is announced by one character, can succeed or
@@ -222,7 +249,7 @@ Approving only works in her private channel. The slash commands below do the sam
 | `/teamhire supervisor count role` | a vacancy for people on a supervisor's team |
 | `/teamcut supervisor who reason` | proposes letting people go from a team: a number (anonymous headcount first) or a team member's name |
 | `/vacancies`, `/closevacancy n` | open vacancies and how many applied; close one and turn its applicants down |
-| `/fire person reason` | proposes letting someone go (severance is paid; their team moves up to their manager) |
+| `/fire person reason` | proposes letting someone go (severance is paid; the people reporting to them move up to their manager) |
 | `/review person` | HR writes a performance review now (1-5, strengths, what to improve) and may recommend a raise, promotion, warning or firing |
 | `/promote person new_role [raise_percent]` | proposes a promotion |
 | `/raise person percent` | proposes a pay raise |
@@ -239,7 +266,7 @@ open proposals):
   propose a cheap perk (a team lunch, a no-meeting day: costs at most 2% of the budget, morale at most +5) or send one
   overloaded person home for 1-3 days. Anyone on leave stays quiet like someone sick, but is described as resting.
 - **Payroll:** with `payroll_stat: cash` in `settings:`, salaries (`salary:` per agent, per year) leave that stat once a
-  month. It shows in the *Changes* sheet. Without it, salaries are only tracked.
+  month (the first month only for the days that are left). It shows in the *Changes* sheet. Without it, salaries are only tracked.
 
 Hires, firings, promotions and raises are saved in the database, so a restart keeps them (the yaml is only the starting
 roster; `--reset` starts over). A new hire gets their own `#dm-<id>` channel immediately. HR knows the exact roster,
@@ -264,10 +291,21 @@ Teams (see *What makes it feel alive*) are part of the payroll: each person on a
 (set on the supervisor; default 55% of the supervisor's own salary). `payroll_stat` is charged for *everyone*, the named
 characters and the headcount, and `/hr` shows the total. Every character knows the total monthly payroll, and a supervisor
 knows what their own team costs. Hiring raises it and cutting lowers it; a cut pays severance (`severance_months`) and costs a
-little morale (more for bigger cuts). Firing and hiring always go through HR as proposals you approve, in HR's private channel or
+little morale (more for bigger cuts). If you let a supervisor go, their team moves to that supervisor's own manager, or else to
+their best-paid direct report, and keeps its pay; with nobody to take over, the team goes too and gets severance. The proposal
+says which. Firing and hiring always go through HR as proposals you approve, in HR's private channel or
 with `/approve`. Tune with `max_team_size` (headcount per team).
 
 ## Writing your own company
+
+**The easy way:** `make setup` (without Docker: `python main.py --setup`). It asks for anything still missing in `.env`, then for the
+company's name, what it does, the language, the mood, your name and how many people you want. Claude invents the people and channels, you
+can ask for changes until you like it, and it is saved as a new folder under `scenarios/`. It never overwrites a company.
+
+**Language:** `language: Dutch` (any language) in `scenario.yaml` makes everyone write in that language, documents and spreadsheets
+included. The slash commands and the bot's own notices (proposals, `/status`...) stay English. News feeds can be in any language.
+
+**By hand:**
 
 Copy `scenarios/pirate_radio/` and edit. A scenario can be tiny (a company, a setting, a few people and a channel):
 holidays, news, sick days, the back-channel, memory, storylines, events and spreadsheets all come from the engine.
@@ -276,11 +314,17 @@ Fields:
 | field | meaning |
 |---|---|
 | `company`, `tagline`, `setting` | injected into every agent's prompt |
-| `player` | your name/title |
+| `language` | what everyone writes in; default English |
+| `player` | `name` (what people call you in chat, and your `@name`), optional `last_name` (added in documents and spreadsheets), `title` |
 | `stats` / `stat_limits` | any numbers you want to track, with optional `[min, max]` |
-| `channels` | `id` (becomes the Discord channel), `topic`, `weight` (chatter frequency), `private: true` for a back-channel only you can see |
+| `channels` | `id` (becomes the Discord channel), `topic`, `weight` (chatter frequency), `social: true` for an off-topic channel (see below; recognised by itself if the topic says something like "off-topic"), `private: true` for a back-channel only you can see |
 | `agents` | `id`, `name`, `role`, `personality`, `reports_to` (`player` or another agent id), `channels`, optional `team_size` / `team_salary` / `team_about` (a team below them), optional `avatar` URL, `voice`, `quirks` (list), `busy_chance`, `salary` (per year), `hr: true` (one person) |
 | `settings`, `models` | chatter interval, caps, reply delay, which Claude models to use |
+
+In a `social` channel nobody brings up work: unprompted messages there are written without any company facts, team scenes are
+only banter, and pings, storylines and meeting recaps go to the work channels. Personal stories go to the social channel. If you
+join a conversation there, the person you reacted to answers. Hires, promotions and departures are still announced in the public
+channel with the most people, which may be the social one.
 
 The loader checks for bad references and reporting cycles. Write conflicting goals into personalities
 (the CFO vs the CTO) — agents with aligned goals just agree with each other forever.
@@ -297,4 +341,4 @@ The loader checks for bad references and reporting cycles. Write conflicting goa
   personal subscription is acceptable for you; the `api` backend is the officially metered route.
 - The CLI is run with no tools, no session saving and from an empty directory, so agents can only produce text.
 - Tests (no Discord or API needed): `python -m unittest discover -s tests`
-- Not built yet: decision buttons (use `/approve` and `/decline` for now), hiring that starts from a chat message instead of `/hire`.
+- Not built yet: decision buttons (use `/approve` and `/decline` for now).

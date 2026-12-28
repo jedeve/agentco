@@ -45,7 +45,7 @@ class ClaudeCLI:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self._cwd,
-                env={**os.environ, "CLAUDE_CODE_DISABLE_AUTOUPDATE": "1"},
+                env={**os.environ, "DISABLE_AUTOUPDATER": "1"},
             )
             try:
                 out, err = await asyncio.wait_for(proc.communicate(user.encode()), self.timeout)
@@ -58,6 +58,19 @@ class ClaudeCLI:
         return out.decode(errors="replace")
 
 
+THINKING_ROOM = 4096  # extra output tokens for models whose thinking we don't switch off
+
+
+def thinking_options(model: str, max_tokens: int) -> dict:
+    """Current models think by default and that counts toward max_tokens, so a 250-token chat line could come back empty.
+    Short chat needs no thinking: switch it off where the model allows that, otherwise leave room for it."""
+    if model.startswith("claude-sonnet-5-5"):
+        return {"max_tokens": max_tokens, "thinking": {"type": "between_tools"}}  # this model's "off"; it rejects "disabled"
+    if model.startswith(("claude-haiku-5-5", "claude-sonnet-5")):
+        return {"max_tokens": max_tokens, "thinking": {"type": "disabled"}}
+    return {"max_tokens": max_tokens + THINKING_ROOM}
+
+
 class ClaudeLLM:
     def __init__(self, api_key: str | None = None):
         import anthropic  # imported lazily so tests don't need the package
@@ -67,11 +80,14 @@ class ClaudeLLM:
     async def complete(self, model: str, system: str, user: str, max_tokens: int) -> str:
         resp = await self.client.messages.create(
             model=model,
-            max_tokens=max_tokens,
+            **thinking_options(model, max_tokens),
             system=system,
             messages=[{"role": "user", "content": user}],
         )
-        return "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
+        text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
+        if not text:
+            log.warning("%s returned no text (stop reason: %s)", model, resp.stop_reason)
+        return text
 
 
 def make_llm(backend: str, api_key: str | None = None):

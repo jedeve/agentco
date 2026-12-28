@@ -227,11 +227,12 @@ class PromotionAndPayTests(unittest.TestCase):
         cash = w.state.stats()["cash"]
         go(w, w.hr.step())
         go(w, w.hr.step())
-        self.assertAlmostEqual(cash - w.state.stats()["cash"], round(w.hr.monthly_payroll()))
+        first = round(w.hr.monthly_payroll() * 3 / 31)  # started on the 29th: only three days of December are left
+        self.assertAlmostEqual(cash - w.state.stats()["cash"], first)
         self.assertIn("Payroll for December 2026", [r["reason"] for r in w.state.ledger()][0])
         w.clock[0] += 31 * 86400
         go(w, w.hr.step())
-        self.assertAlmostEqual(cash - w.state.stats()["cash"], 2 * round(w.hr.monthly_payroll()))
+        self.assertAlmostEqual(cash - w.state.stats()["cash"], first + round(w.hr.monthly_payroll()))
 
     def test_hr_knows_exact_pay_and_others_know_their_own(self):
         w, _, _ = hr_world()
