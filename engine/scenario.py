@@ -32,6 +32,7 @@ class Agent:
     busy_chance: float | None = None  # chance they stall before answering the boss; None = global setting
     salary: float = 0.0  # per year, in the unit of the payroll stat; 0 = unpaid/unknown
     hr: bool = False  # this person runs HR: hiring, reviews, raises, wellbeing (see engine/hr.py)
+    days_off: bool = False  # this person looks after everybody's days off; nobody marked: HR, else see engine/leave.py
     team_size: int = 0  # people on this person's team below them (see engine/teams.py); 0 = no team
     team_salary: float = 0.0  # yearly pay of one team member (everyone on the team costs this); 0 = 55% of this person's salary
     team_about: str = ""  # optional: what the team does, to help the model invent fitting people
@@ -132,6 +133,7 @@ class Settings:
     group_chime_chance: float = 0.15  # chance a colleague chimes in on an ordinary, unaddressed message
     followup_chance: float = 0.7  # an @mentioned colleague answers
     max_chain: int = 2  # max colleague-to-colleague replies in a row
+    worn_topic_messages: int = 12  # talked about in this many messages in a day: people no longer bring it up by themselves (0 = off)
     chatter_cooling: bool = True  # unprompted chatter mostly continues live conversations
     cold_chatter_chance: float = 0.1  # relative chance to start talking in a channel that has been silent for hours
     quiet_gap_minutes: tuple[float, float] = (15.0, 120.0)  # work hours: the longest silence, picked at random in between; also when you are away. (0, 0) = off
@@ -171,7 +173,11 @@ class Settings:
     dm_channels: bool = True  # the people in the yaml have a private one-to-one channel (#dm-<id>) with you; with others you open one yourself
     backchannel: bool = True  # without DMs: one private channel where people whisper to you (with DMs they do that in their own)
     sick_chance: float = 0.03  # per person per work day
-    max_absent: int = 1
+    max_absent: int = 1  # sick at the same time
+    # days off (engine/leave.py)
+    pto_enabled: bool = True  # people take vacation days: their supervisor and whoever looks after days off decide, you for the people who report to you
+    pto_days: int = 25  # work days per person per calendar year
+    pto_chance: float = 0.02  # per person per work day: they feel like some days off (one or two cheap model calls per request)
     news_defaults: bool = True  # also use the general feeds from NEWS_FEEDS in .env (or the built-in ones)
     news_feeds: list = field(default_factory=list)  # extra public RSS/Atom URLs for this company
     news_chance: float = 0.04  # per scheduler tick, during work hours
@@ -389,6 +395,7 @@ def load_scenario(path: str | Path) -> Scenario:
                 busy_chance=float(a["busy_chance"]) if a.get("busy_chance") is not None else None,
                 salary=float(a.get("salary", 0) or 0),
                 hr=bool(a.get("hr", False)),
+                days_off=bool(a.get("days_off", False)),
                 team_size=max(0, int(a.get("team_size", 0) or 0)),
                 team_salary=max(0.0, float(a.get("team_salary", 0) or 0)),
                 team_about=str(a.get("team_about", "") or "").strip(),

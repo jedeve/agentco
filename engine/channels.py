@@ -58,6 +58,22 @@ class Channels:
                 d[cid]["members"].append(a.id)
         self._save(d)
 
+    def moved(self, a: Agent, old: Agent | None, new: Agent) -> None:
+        """Someone on a team got another supervisor: they go to the work channels of the new one and leave those of the old one."""
+        def of(m: Agent | None) -> list[Channel]:
+            return [ch for c in (m.channels if m else []) if (ch := self.s.channel(c)) and self.w.teams.allowed_in(ch)]
+        after = [ch.id for ch in of(new)]
+        gone = {ch.id for ch in of(old) if not ch.social} - set(after) if after else set()
+        a.channels = [c for c in a.channels if c not in gone] + [c for c in after if c not in a.channels]
+        d = self._load()
+        for cid, e in d.items():
+            if cid in gone:
+                e["members"] = [i for i in e["members"] if i != a.id]
+            elif cid in after:
+                e["removed"] = [i for i in e["removed"] if i != a.id]
+                e["members"] = [i for i in e["members"] if i != a.id] + [a.id]
+        self._save(d)
+
     # --- who --------------------------------------------------------------------------------------------
     def people(self, text: str) -> tuple[list[Agent], list[str]]:
         """Names, ids or roles separated by commas (or "all") -> (people, the parts nobody matches)."""

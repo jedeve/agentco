@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from . import language
 from .hr import ACTION_RE, ACTION_RULE
 from .projects import PROJECT_RE
+from .leave import PTO_RE
 from .tasks import TASK_RE
 from .scenario import PLAYER, Agent
 
@@ -143,9 +144,9 @@ class Mail:
             to_ids=json.dumps(to), cc_ids=json.dumps(cc), **extra,
         )
 
-    def proposals(self, pids: list[int], subject: str, text: str) -> int | None:
-        """HR wants a decision. `text`: what HR said about it in the chat."""
-        hr = self.w.hr.agent
+    def proposals(self, pids: list[int], subject: str, text: str, who: Agent | None = None) -> int | None:
+        """HR (or `who`) wants a decision. `text`: what they said about it in the chat."""
+        hr = who or self.w.hr.agent
         known = self.state.mailed_proposals()
         pids = [p for p in pids if p not in known]
         if not hr or not pids:
@@ -224,9 +225,9 @@ class Mail:
             out += members[: self.s.settings.group_max_answers]
             if not out:  # everyone on it is out: one of them answers when they are back
                 out = [a.id for a in self.members(groups)][:1]
-        hr = self.w.hr.agent
-        if hr and old is not None and self._about(old["thread"]) and any(a.id == hr.id for a in reached):
-            out.insert(0, hr.id)  # a decision must not go unread
+        asked = {m["person"] for m in self.state.mail_thread(old["thread"]) if json.loads(m["proposals"] or "[]")} if old is not None else set()
+        if (asker := next((a.id for a in reached if a.id in asked), None)):
+            out.insert(0, asker)  # a decision must not go unread
         return list(dict.fromkeys(out))[:MAX_ANSWERS]
 
     def _about(self, thread: int) -> list[int]:
@@ -274,7 +275,7 @@ class Mail:
         waiting = {p["id"] for p in self.state.pending_proposals() if p["ts"] <= row["ts"]}  # only what you could have read about
         to, cc = recipients(row)
         acts = hr and (bool(self._about(row["thread"])) or a.id in to + cc)
-        actions, decisions, work, attached = [], [], [], {}
+        actions, decisions, work, days_off, attached = [], [], [], [], {}
         try:
             text = await self._write_answer(a, row, may_pass=answered, acts=acts)
             if answered and PASS_RE.match(text):
@@ -285,6 +286,7 @@ class Mail:
                 actions = ACTION_RE.findall(text) if acts else []
                 decisions = PROJECT_RE.findall(text) if self.w.projects.enabled else []
                 work = TASK_RE.findall(text) if self.w.tasks.on else []
+                days_off = PTO_RE.findall(text)
                 text, attached = await self._attach(a, row, text)
         except Exception:
             log.warning("Could not answer mail %d", row["id"], exc_info=True)
@@ -294,6 +296,10 @@ class Mail:
         problems = await self.w.hr.run_actions(self.w.hr.dm(), actions, waiting, by_mail=True) if actions else []
         subject = row["subject"] if re.match(r"re:", row["subject"], re.I) else f"Re: {row['subject']}"
         body = MARKER_RE.sub("", text).strip() or ("Here it is." if attached else "On it.")
+        if days_off:
+            problems += self.w.leave.run_requests(a, None, days_off)
+        elif a:
+            await self.w.leave.catch(a, None, f"{row['subject']}\n{row['body']}", body, -row["id"])  # below zero: not a message in the chat
         if problems:
             body += "\n\n" + "\n".join(problems).replace("**", "")
         sender = a.id if a else row["person"]
@@ -349,7 +355,7 @@ class Mail:
                 task += " Nothing is decided in this conversation; for a decision the boss should answer your mail about it."
             if w.send_file and (st.docs_enabled or st.sheets_enabled):
                 task += f"\n{FILE_RULE}"
-            for rule in (w.tasks.rule(a), w.projects.rule(a)):
+            for rule in (w.tasks.rule(a), w.projects.rule(a), w.leave.rule(a)):
                 task += f"\n{rule}" if rule else ""
         else:
             system = (
@@ -471,7 +477,7 @@ class Mail:
                 "subject": m["subject"], "body": m["body"], "seen": bool(m["seen"]), "file": m["file_name"], "asks": asks,
                 "to": [{"id": i, "name": self.label(i) if i else m["name"]} for i in to], "cc": [{"id": i, "name": self.label(i)} for i in cc],
                 "waiting": m["due"] is not None, "answerable": m["person"] != SYSTEM_SENDER and (a is not None or not m["person"] or m["direction"] == "out"),
-                "back": datetime.fromtimestamp(away["until"], self.w.tz).strftime("%A") if away else "",
+                "back": self.w.back_day(away["until"]) if away else "",
                 "away": next((self.label(i) for i in pending if i and self.w.absence(i)), ""),
             })
         return out

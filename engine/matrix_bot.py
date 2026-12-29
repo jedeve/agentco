@@ -68,6 +68,7 @@ class Office:
         self.world = World(scenario, state, llm, self._say, send_file=self._send_file, roster_changed=self._on_roster_change,
                            put_reaction=self._react, start_thread=self._start_thread)
         self.world.meeting_rooms = True
+        self.world.show_typing = self._show_typing
         self.world.max_channels = 500  # no limit of its own
         self.world.own_reactions = True  # everyone reacts under their own name
         self.rooms: dict[str, str] = {}  # channel id -> room id
@@ -472,6 +473,11 @@ class Office:
                                   {"typing": True, "timeout": 30000} if on else {"typing": False}, as_user=uid)
         except MatrixError as e:
             log.debug("Could not show typing: %s", e)
+
+    async def _show_typing(self, channel_id: str, agent: Agent, on: bool) -> None:
+        room, uid = self._place(channel_id)[0], self.uid(agent.id)
+        if uid in (self.members.get(room) or ()):  # somebody who still has to walk in isn't typing yet
+            await self._typing(room, uid, on)
 
     async def _say(self, channel_id: str, agent: Agent | None, text: str, waited: float = 0.0) -> str | None:
         if agent is None:

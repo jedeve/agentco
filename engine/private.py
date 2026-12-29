@@ -160,7 +160,7 @@ class Private:
             if b is None:
                 e["told"] = "The colleague you wanted to ask no longer works here, so there is no answer."
             elif (out := w.absence(b.id)):
-                e["told"] = f"You could not ask {b.name}, who is out until {datetime.fromtimestamp(out['until'], w.tz):%A}, so there is no answer."
+                e["told"] = f"You could not ask {b.name}, who is out until {w.back_day(out['until'])}, so there is no answer."
             elif (meet := w.cal.in_meeting(b.id)):
                 e["due"] = meet["end"] + 60
                 if not e["waiting"]:

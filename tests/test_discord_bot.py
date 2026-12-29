@@ -48,6 +48,11 @@ class SplitTests(unittest.TestCase):
         self.assertEqual("\n".join(parts), text)
         self.assertEqual("".join(split_message("y" * 5000)), "y" * 5000)
 
+    def test_move_somebody_to_another_supervisor(self):
+        b, i = bot(), interaction()
+        call(b, "move", i, person="teo", supervisor="me")
+        self.assertIn("reports to you instead of Dr. Nova Reyes", i.response.send_message.await_args.args[0])
+
     def test_long_memory_is_sent_in_parts(self):
         b, i = bot(), interaction()
         for n in range(20):

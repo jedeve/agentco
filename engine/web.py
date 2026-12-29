@@ -93,7 +93,7 @@ class OfficePC:
         app.router.add_get("/api/mail/{id:[0-9]{1,15}}/file", self._file)
         app.router.add_get("/api/files/{place:chat|mail}/{id:[0-9]{1,15}}", self._any_file)
         app.router.add_post("/api/calendar", self._plan)
-        app.router.add_post("/api/calendar/{id:c[0-9]{1,20}}/delete", self._unplan)
+        app.router.add_post("/api/calendar/{id:(?:c|leave)[0-9]{1,15}}/delete", self._unplan)
         app.router.add_get("/api/debug", self._calls)
         app.router.add_get("/api/debug/{id:[0-9]{1,15}}", self._call)
         app.router.add_post("/api/dm", self._open_dm)
@@ -182,8 +182,8 @@ class OfficePC:
             "chat": self.chat, "key": w.s.key, "company": w.s.company, "boss": w.s.player_full_name, "tz": getattr(w.tz, "key", "UTC"), "now": w.now(),
             "paused": w.paused, "notice": self._notice(w), "plans": w.cal.enabled, "holiday": w.holiday_name(w.local_now().date()) or "",
             "stats": [{"name": k, "value": v, "max": limits[k][1] if k in limits and limits[k][0] == 0 and limits[k][1] <= 1000 else None} for k, v in w.state.stats().items()],
-            "ongoing": w.story_lines(), "projects": w.projects.view(), "holidays": self._holidays(w),
-            "out": [{"name": w.s.agent(i).name, "back": f"{datetime.fromtimestamp(w.absence(i)['until'], w.tz):%A}"} for i in sorted(w.absent_ids())],
+            "ongoing": w.story_lines(), "projects": w.projects.view(), "holidays": self._holidays(w), "leave": w.leave.view(),
+            "out": [{"name": w.s.agent(i).name, "back": w.back_day(w.absence(i)['until'])} for i in sorted(w.absent_ids())],
             "people": [{"id": a.id, "name": a.name, "role": a.role} for a in w.s.agents],
             "calendar": self._calendar(w), "mails": w.mail.view(), "employees": self._employees(w), "tree": self._tree(w),
             "files": [{"place": f["place"], "id": f["id"], "ts": f["ts"], "from": f["author"], "title": f["title"], "name": f["name"], "size": f["size"],
@@ -214,10 +214,11 @@ class OfficePC:
             out.append({
                 "id": a.id, "name": a.name, "role": a.role, "manager": boss.name if boss else "You",
                 "status": text or {"online": "At work", "away": "Away", "offline": "Not in"}[presence],
-                "back": f"{datetime.fromtimestamp(away['until'], w.tz):%A}" if away else "",
+                "back": w.back_day(away["until"]) if away else "",
                 "salary": a.salary or None, "hired": r["hired_ts"] if r else None, "raised": r["last_raise_ts"] if r else None,
                 "hours": [clock(h) for h in hours] if hours else None, "channels": channels(a.channels),
                 "reports": [x.name for x in w.s.reports_of(a.id)],
+                "pto": w.leave.file(a),
                 "team": w.teams.size(a) if teams else 0, "unnamed": w.teams.unnamed(a) if teams else 0, "team_about": a.team_about,
                 "reviews": [{"ts": v["ts"], "rating": v["rating"], "strengths": v["strengths"], "improve": v["improve"]} for v in w.state.reviews(a.id, 3)],
                 "proposals": [p["summary"] for p in w.state.pending_proposals() if p["agent_id"] == a.id],
@@ -262,7 +263,7 @@ class OfficePC:
         rows = [{"id": None, "coming": coming(None)}]
         for a in w.s.agents + (w.teams.all_staff() if teams else []):
             away = w.absence(a.id)
-            rows.append({"id": a.id, "name": a.name, "role": a.role, "up": a.reports_to if w.s.agent(a.reports_to) else None, "out": f"{datetime.fromtimestamp(away['until'], w.tz):%A}" if away else "",
+            rows.append({"id": a.id, "name": a.name, "role": a.role, "up": a.reports_to if w.s.agent(a.reports_to) else None, "out": w.back_day(away["until"]) if away else "",
                          "work": work(a), "coming": coming(a.id), "unnamed": w.teams.unnamed(a) if teams and w.s.agent(a.id) else 0})
         return rows
 
@@ -352,7 +353,8 @@ class OfficePC:
         return web.json_response({"id": e["id"], "busy": (["You"] if PLAYER in busy else []) + [a.name for a in w.s.agents if a.id in busy]})
 
     async def _unplan(self, request: web.Request) -> web.Response:
-        if not self._world(request).cal.remove(request.match_info["id"]):
+        w, eid = self._world(request), request.match_info["id"]
+        if not (w.leave.remove(int(eid[5:])) if eid.startswith("leave") else w.cal.remove(eid)):
             return self._no("That can't be removed any more.")
         return web.json_response({"ok": True})
 

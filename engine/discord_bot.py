@@ -55,6 +55,7 @@ class Office:
         self.scenario = scenario
         self.world = World(scenario, state, llm, self._say, send_file=self._send_file, roster_changed=self._on_roster_change,
                            put_reaction=self._react, start_thread=self._start_thread)
+        self.world.show_typing = self._show_typing
         self._react_warned = False
         self.channels_by_id: dict[str, discord.TextChannel] = {}
         self.chan_key_by_discord_id: dict[int, str] = {}
@@ -158,6 +159,10 @@ class Office:
 
     def _avatar(self, a: Agent) -> str:
         return a.avatar or f"https://api.dicebear.com/9.x/{self.scenario.settings.avatar_style}/png?seed={quote(a.id)}"
+
+    async def _show_typing(self, channel_id: str, agent: Agent, on: bool) -> None:
+        if on:  # Discord stops showing it when the message arrives, or after 10 s
+            await self._place(channel_id)[0].typing()
 
     async def _say(self, channel_id: str, agent: Agent | None, text: str, waited: float = 0.0) -> int | None:
         text = text[:1990]
@@ -692,6 +697,13 @@ class CompanyBot(discord.Client):
         async def raise_pay(interaction: discord.Interaction, person: str, percent: int):
             if (o := await guard(interaction)):
                 await interaction.response.send_message(await o.world.hr.cmd_raise(person, percent), ephemeral=True)
+
+        @self.tree.command(name="move", description="Propose another supervisor for someone")
+        @app_commands.describe(person="Who", supervisor="Who they will report to ('me' for yourself)")
+        @app_commands.autocomplete(person=person_choices, supervisor=person_choices)
+        async def move(interaction: discord.Interaction, person: str, supervisor: str):
+            if (o := await guard(interaction)):
+                await interaction.response.send_message(await o.world.hr.cmd_move(person, supervisor), ephemeral=True)
 
         async def decide(interaction: discord.Interaction, proposal: int | None, approve: bool):
             if (o := await guard(interaction)) is None:

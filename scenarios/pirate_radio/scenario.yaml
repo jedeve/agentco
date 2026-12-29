@@ -47,6 +47,7 @@ agents:
   - id: pip
     name: Pip Alvarez
     role: Producer
+    days_off: true  # no HR on a ship: the one who keeps the schedule looks after days off
     reports_to: dj-vex
     channels: [studio, engine-room]
     voice: Frazzled, speaks in a rush, lots of 'ok ok ok'.

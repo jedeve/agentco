@@ -6,6 +6,7 @@ paperwork. You decide about the rest: the people who aren't on a team, superviso
 - About once a work day a supervisor LOOKS at their team (one call to the main model) and does what is needed; mostly that is nothing.
 - When you ask a supervisor for something about their team, a TEAM marker in their answer carries it out at once.
 - Applicants for a team are judged by its supervisor (engine/vacancies.py hands them over).
+- They can suggest that somebody on their team goes to another supervisor. That touches two teams, so HR puts it to you.
 - Whoever is let go is replaced: the vacancy opens in the same breath, and stays open until somebody is found.
 
 The model decides, code checks (only their own people, sane numbers) and does it. Supervisors know what they did, so you can discuss it with them."""
@@ -92,7 +93,8 @@ class Lead:
         return (
             "YOUR TEAM: if the boss's LAST message asks for more people, a raise or letting someone go on YOUR team and you go along with it, say so and end with a marker for each: "
             "[[TEAM: hire | how many | what kind of person]]  [[TEAM: raise | name | percent]]  [[TEAM: fire | name | reason]] (their replacement is then looked for by itself). "
-            "It is carried out at once. You may also disagree, and then there is no marker. Never say you did it without the marker, and never mention the marker."
+            "It is carried out at once. If somebody on your team should work for another supervisor: [[TEAM: move | name | the other supervisor's name, or boss | why]]; HR then asks the boss for a "
+            "yes, so say that you will pass it on to HR. You may also disagree, and then there is no marker. Never say you did it without the marker, and never mention the marker."
         )
 
     # --- doing it ---------------------------------------------------------------------------------
@@ -154,17 +156,29 @@ class Lead:
             self.state.add_memory(who.id, f"{m.name} reviewed my work: {rating}/5. {note}", 2, self.w.now())
         self.note(m, f"reviewed {who.name}: {rating}/5. {note}")
 
+    async def move(self, m: "Agent", name: str, to: str, why: str) -> str:
+        """Not theirs to decide alone: it becomes a proposal."""
+        who = self._mine(m, name)
+        if who is None:
+            return f"'{_text(name, 40)}' is not somebody on {m.name}'s team."
+        waiting = len(self.state.pending_proposals())
+        result = await self.hr.cmd_move(who.id, to, asked_by=m, why=why)
+        if len(self.state.pending_proposals()) == waiting:
+            return result
+        self.note(m, f"suggested another supervisor for {who.name}: {_text(to, 40)}" + (f" ({_text(why, 120)})" if why else "") + "; the boss decides")
+        return ""
+
     def _mine(self, m: "Agent", name: str) -> "Agent | None":
         name = _text(name, 60).lstrip("@")
         return next((p for p in self.w.teams.agents_of(m) if p.id == name.lower()), None) or (
             p if (p := self.w.teams.find_named(m, name)) and p.staff else None)
 
-    def run_requests(self, m: "Agent", ch: "Channel", markers: list[str]) -> None:
+    async def run_requests(self, m: "Agent", ch: "Channel", markers: list[str]) -> None:
         """Markers from an answer to you. What could not be done is said by the supervisor."""
         failed = []
         for raw in list(dict.fromkeys(markers))[:MAX_ACTIONS]:
             verb, *args = [x.strip() for x in raw.split("|")]
-            args += ["", ""]
+            args += ["", "", ""]
             verb = verb.lower()
             if verb == "hire":
                 failed.append(self.hire(m, _int(args[0], 1), args[1]))
@@ -172,6 +186,8 @@ class Lead:
                 failed.append(self.fire(m, args[0], args[1], tell=False))
             elif verb == "raise":
                 failed.append(self.give_raise(m, args[0], _int(args[1], 0)))
+            elif verb == "move":
+                failed.append(await self.move(m, args[0], args[1], args[2]))
         if (failed := [x for x in failed if x]):
             self.w.tell(ch, m, "This did not go through: " + " ".join(failed))
 
@@ -181,6 +197,7 @@ class Lead:
         from .hr import money
 
         people = []
+        others = ", ".join(f"{x.id} = {x.name}, {x.role}" for x in w.teams.managers() if x is not m and not x.staff)
         own_work = w.tasks.on and sum(t["owner"] == m.id for t in w.tasks.orders()) < 2
         for p in w.teams.agents_of(m):
             said = [_text(r["text"], 140) for r in self.state.recent_by_author(p.id, 3)]
@@ -200,6 +217,7 @@ class Lead:
             +             'Output {"actions": [...]}, empty if nothing is needed. Each action is one of: {"do": "hire", "count": 1, "role": "<job title and what kind of person>"}, '
             '{"do": "fire", "who": "<id>", "reason": "<max 20 words>"}, {"do": "raise", "who": "<id>", "percent": 1-20}, '
             '{"do": "review", "who": "<id>", "rating": 1-5, "note": "<max 25 words>"}'
+            + (f', {{"do": "move", "who": "<id>", "to": "<id of another supervisor: {others}>", "why": "<max 20 words>"}} (only a suggestion to the boss; rarely, when somebody clearly belongs on that other team)' if others else "")
             + (', {"do": "task", "what": "<what has to be achieved, one or two sentences>", "days": <1-10>}.' if own_work else ".")
         )
 
@@ -242,6 +260,8 @@ class Lead:
                 err = self.fire(m, who, str(x.get("reason") or ""), tell=True)
             elif do == "raise":
                 err = self.give_raise(m, who, _int(x.get("percent"), 0))
+            elif do == "move":
+                err = await self.move(m, who, str(x.get("to") or ""), str(x.get("why") or ""))
             elif do == "review":
                 self.review(m, who, _int(x.get("rating"), 0), str(x.get("note") or ""))
             elif do == "task" and self.w.tasks.on and sum(t["owner"] == m.id for t in self.w.tasks.orders()) < 2:

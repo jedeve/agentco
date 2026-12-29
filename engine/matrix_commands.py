@@ -356,6 +356,12 @@ async def raise_pay(c: Ctx):
     await c.reply(await c.w.hr.cmd_raise(c.person(plain[0]).id, c.number(plain[1])))
 
 
+@command("move name | new supervisor", "Propose another supervisor for someone ('me' for yourself)")
+async def move(c: Ctx):
+    plain = c.parts()[0]
+    await c.reply(await c.w.hr.cmd_move(c.person(plain[0]).id, plain[1]))
+
+
 async def decide(c: Ctx, approve: bool):
     pid, err = c.w.hr.resolve_pending(c.number(c.args) if c.args else None)
     await c.reply(err if pid is None else c.w.hr.decide(pid, approve))

@@ -10,7 +10,8 @@ import os
 import random
 import re
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 from datetime import time as dtime
@@ -21,6 +22,7 @@ from . import news
 from .debug import gist, mode_name
 from .lead import TEAM_RE
 from .tasks import TASK_RE, Tasks
+from .leave import PTO_RE, Leave
 from .hr import ACTION_RE, ACTION_RULE, HR_LENGTHS, HR_MODES, HRDesk
 from .place import country_for_timezone
 from .scenario import PLAYER, STAFF_SHARE, Agent, Channel, Scenario
@@ -33,7 +35,7 @@ from .mail import MAIL_RULES, VIA_CHAT_RULE, VIA_RE, Mail, via
 from .policy import POLICY_RE, Policy, clock
 from .private import ASK_RE, FOUND_LENGTHS, Private
 from .projects import ASK_LENGTHS, PROJECT_RE, Projects
-from .meetings import MEETING_LENGTHS as LIVE_LENGTHS, MEETING_MODES, MEETING_RE, WRAP_RE, Meetings
+from .meetings import FOCUS_RE, MEETING_LENGTHS as LIVE_LENGTHS, MEETING_MODES, MEETING_RE, OUT_LOUD, WRAP_RE, Meetings
 from .reactions import NOTE_RE, REACT_MODES, REACT_RE, Reactions
 from .rituals import RITUAL_RE, Rituals
 from . import language
@@ -80,6 +82,8 @@ RULES
 - One message, one subject. When you answer or react, stay with what is being talked about right now and don't tack on other matters.
 - Your memories, promises and the ongoing situations are background. Mention one only if your message is about it, or would be wrong or
   incomplete without it. That something was mentioned before is no reason to bring it up again.
+- Waiting is not news. Don't say that something is on hold, blocked or waiting for somebody unless you are asked or it has only just come up, and don't make your
+  own work depend on others without need: decide it, do the part you can, or ask the person once. New conditions and extra checks on top of a plan only when it would go wrong without.
 - Short messages are natural: agreeing, a quick "ok", thanks, a joke, a small reaction. Respond to people when it is natural to.
 - But never break a long silence out of nowhere. Starting a conversation after a quiet stretch needs a real reason
   (something specific from your work, an ongoing situation, or something you remember). With no reason, reply with
@@ -90,6 +94,7 @@ BOSS_MODES = {"reply", "callback", "deliver"}  # answers to the boss: may become
 LAST_CALL: ContextVar[int | None] = ContextVar("last_call", default=None)  # the id of the last model call made in this chain of awaits
 DECIDE_MODES = {"reply", "callback", "meeting_boss"}  # answers in which the boss can decide something about a project
 CHATTER_MODEL_MODES = {"opening", "arc", "miss", "calendar", "chatter", "greeting", "signoff", "stall", "sicknote", "holiday", "share", "ritual", "ritual_answer", "nudge", "meeting_call", "meeting", "meeting_idea", "taskwork"}  # cheap model; everything else uses the main one
+UNPROMPTED_MODES = {"chatter", "nudge", "greeting", "signoff", "ping", "whisper", "meeting_idea"}  # they choose the subject themselves
 MUST = " You must write a message here; do not reply PASS."  # for moments where someone has to speak
 NO_FOLLOWUP_MODES = {"stall", "ping", "whisper", "sicknote", "project_ask", "found"} | HR_MODES | MEETING_MODES
 # how likely background chatter is, by time of day
@@ -163,6 +168,7 @@ class World:
         self.answering_later: defaultdict[str, int] = defaultdict(int)  # who still owes you an answer
         self.own_reactions = False  # the front-end can react in a character's own name: put_reaction also gets who
         self.start_thread = start_thread
+        self.show_typing: Callable[[str, Agent, bool], Awaitable[None]] | None = None  # set by the front-end: someone starts or stops typing
         self.max_channels = 50  # Discord's limit per category
         self.meeting_rooms = False  # the front-end gives a meeting a channel of its own instead of a thread
         self.news_fetch = news_fetch or self._default_news_fetch
@@ -217,6 +223,7 @@ class World:
         self.projects = Projects(self)
         self.private = Private(self)
         self.tasks = Tasks(self)
+        self.leave = Leave(self)
         self.hr.sync_roster()  # hires, firings, promotions and raises from earlier runs
         self.feeds = Feeds(self)
         self.rituals = Rituals(self)
@@ -317,7 +324,12 @@ class World:
     def recently_back(self, aid: str) -> dict | None:
         raw = self.state.get(f"absent:{aid}")
         d = json.loads(raw) if raw else None
-        return d if d and d["until"] <= self.now() < d["until"] + 30 * 3600 else None  # "reason" says sick or leave
+        return d if d and d["until"] <= self.now() < d["until"] + 30 * 3600 else None  # "reason" says sick, leave (HR sent them home) or vacation
+
+    def back_day(self, ts: float) -> str:
+        """The day somebody is back: "Monday", with the date when that is more than a week away."""
+        d = datetime.fromtimestamp(ts, self.tz)
+        return f"{d:%A}" if (d.date() - self.local_now().date()).days < 7 else f"{d:%A} {d.day} {d:%B}"
 
     def absent_ids(self) -> set[str]:
         return {a.id for a in self.s.agents if self.absence(a.id)}
@@ -343,7 +355,7 @@ class World:
     def status_of(self, aid: str) -> tuple[str, str, str]:
         """What the chat shows next to someone: ("online" | "away" | "offline", emoji, status text)."""
         if (away := self.absence(aid)):
-            return ("offline", "🤒", "Off sick") if away["reason"] == "sick" else ("offline", "🌴", "On leave")
+            return {"sick": ("offline", "🤒", "Off sick"), "vacation": ("offline", "🌴", "On vacation")}.get(away["reason"], ("offline", "🌴", "On leave"))
         if self.cal.in_meeting(aid):
             return "away", "🗓️", "In a meeting"
         if (here := self.at_work(aid)) is not None and self.local_now().weekday() < 5 and not self.holiday_name(self.local_now().date()):
@@ -495,7 +507,9 @@ class World:
             f"Conversation in #{ch.label}:\n{self.transcript(ch)}\n\n"
             + (f"Write up to 2 notes worth remembering weeks from now: decisions or promises by {self.s.player_name}, "
             "commitments, disagreements, an opinion a character formed about a person, important facts. "
-            "Skip small talk. Output ONLY a JSON array of objects like "
+            "Skip small talk, and skip what is already noted, also in other words. "
+            + (f"Already noted: {'; '.join(known)}. " if (known := [x for i in ("*", *(a.id for a in roster)) for x in self.memory_lines(i)][-30:]) else "")
+            + "Output ONLY a JSON array of objects like "
             '{"who": "<character id, or \\"all\\" if the whole company would know>", '
             '"note": "<at most 20 words, as that character would remember it>", "importance": <1-3>}. '
             if notes else "Output ONLY a JSON array. ")
@@ -522,9 +536,18 @@ class World:
                 who = "*" if it["who"] == "all" else it["who"]
                 if who != "*" and who not in valid:
                     continue
-                self.state.add_memory(who, str(it["note"])[:200], int(it.get("importance", 2)), self.now())
+                note = str(it["note"])[:200]
+                if self._noted(who, note):
+                    continue
+                self.state.add_memory(who, note, int(it.get("importance", 2)), self.now())
             except (KeyError, TypeError, ValueError):
                 continue
+
+    def _noted(self, who: str, note: str) -> bool:
+        """Do they remember this already, in nearly the same words? Another number makes it something new."""
+        new, digits = self._key_words(note), set(re.findall(r"\d+", note))
+        return len(new) >= 4 and any(
+            len(new & self._key_words(r["text"])) >= 0.75 * len(new) and digits <= set(re.findall(r"\d+", r["text"])) for r in self.state.memories(who, 40))
 
     # --- prompts ------------------------------------------------------
     def stats_line(self) -> str:
@@ -539,6 +562,29 @@ class World:
             for d in self._stories()
             if d["status"] == "active"
         ]
+
+    def _key_words(self, text: str) -> set[str]:
+        """The longer words of a text, by their first letters ("audits" is "audit"). Without names: those are in everything."""
+        names = {w.lower() for a in self.s.agents for w in re.findall(r"\w+", a.name)} | {self.s.player_name.lower()}
+        return {w[:6] for w in re.findall(r"[^\W\d_]{4,}", text.lower()) if w not in names}
+
+    def worn(self, lines: list[str]) -> set[str]:
+        """Which of these were the subject of a lot of messages in the last day. Works in any language: words that are in many messages say nothing."""
+        limit = self.s.settings.worn_topic_messages
+        if limit <= 0 or not lines:
+            return set()
+        said = [(r["ts"], self._key_words(r["text"])) for r in self.state.said_in_public(400)]
+        lately = [words for ts, words in said if ts > self.now() - 86400]
+        if len(lately) < limit:
+            return set()
+        count = Counter(w for _, words in said for w in words)
+        common = {w for w, n in count.items() if n > max(3 * limit, 0.12 * len(said))}
+        out = set()
+        for x in lines:
+            about = self._key_words(x) - common
+            if sum(len(about & words) >= 3 for words in lately) >= limit:
+                out.add(x)
+        return out
 
     def social_memories(self) -> list[str]:
         """What people told each other about their own lives: the part of the company history that fits a social channel."""
@@ -582,29 +628,37 @@ class World:
         elif (tomorrow := self.holiday_name(t.date() + timedelta(days=1))):
             time_lines.append(f"Tomorrow is {tomorrow}, a public holiday (people may mention plans).")
         if (mine := self.absence(a.id)):
-            back = datetime.fromtimestamp(mine["until"], self.tz)
-            if mine.get("reason") == "leave":
+            back = self.back_day(mine["until"])
+            if mine.get("reason") == "vacation":
                 time_lines.append(
-                    f"YOU ARE ON TIME OFF until {back:%A}: HR sent you home to rest. You are not working. Only answer if someone "
+                    f"YOU ARE ON VACATION until {back}" + (f" ({mine['why']})" if mine.get("why") else "") + ". You are not working and enjoy it. Only answer if someone "
+                    "addresses you directly: relaxed, brief, nothing that needs real effort."
+                )
+            elif mine.get("reason") == "leave":
+                time_lines.append(
+                    f"YOU ARE ON TIME OFF until {back}: HR sent you home to rest. You are not working. Only answer if someone "
                     "addresses you directly: relaxed, brief, nothing that needs real effort."
                 )
             else:
                 time_lines.append(
-                    f"YOU ARE HOME SICK until {back:%A}. You feel awful and are not working. Only answer if someone addresses you "
+                    f"YOU ARE HOME SICK until {back}. You feel awful and are not working. Only answer if someone addresses you "
                     "directly: groggy, a few words, nothing that needs real effort. Colleagues are covering for you."
                 )
-        elif (was := self.recently_back(a.id)) and was.get("reason") == "leave":
+        elif (was := self.recently_back(a.id)) and was.get("reason") == "vacation":
+            time_lines.append("You are just back at work from your vacation" + (f" ({was['why']})" if was.get("why") else "") + ": rested, people may ask how it was.")
+        elif was and was.get("reason") == "leave":
             time_lines.append("You just had time off to rest and are back at work: refreshed, people may ask how it was.")
         elif was:
             time_lines.append("You were out sick and are just back at work: still a bit tired, people may ask how you are.")
-        for reason, label in (("sick", "Out sick right now: "), ("leave", "On time off right now (HR sent them to rest): ")):
-            out = [m for m in self.s.agents if m.id != a.id and (ab := self.absence(m.id)) and (ab.get("reason") == "leave") == (reason == "leave")]
+        for reason, label in (("sick", "Out sick right now: "), ("leave", "On time off right now (HR sent them to rest): "), ("vacation", "On vacation right now: ")):
+            out = [m for m in self.s.agents if m.id != a.id and (ab := self.absence(m.id)) and ab.get("reason", "sick") == reason]
             if out:
-                time_lines.append(label + ", ".join(f"{m.name} (back {datetime.fromtimestamp(self.absence(m.id)['until'], self.tz):%A})" for m in out) + ".")
+                time_lines.append(label + ", ".join(f"{m.name} (back {self.back_day(self.absence(m.id)['until'])})" for m in out) + ".")
         back_now = [m for m in self.s.agents if m.id != a.id and self.recently_back(m.id) and not self.absence(m.id)]
-        for on_leave, label in ((False, "Just back from being sick: "), (True, "Just back from time off: ")):
-            if (names := [m.name for m in back_now if (self.recently_back(m.id).get("reason") == "leave") == on_leave]):
+        for reason, label in (("sick", "Just back from being sick: "), ("leave", "Just back from time off: "), ("vacation", "Just back from vacation: ")):
+            if (names := [m.name for m in back_now if self.recently_back(m.id).get("reason", "sick") == reason]):
                 time_lines.append(label + ", ".join(names) + ".")
+        time_lines += self.leave.time_lines(a)
         if mode not in MEETING_MODES:  # those are said in the meeting itself
             time_lines += self.cal.time_lines(a)
         if phase == "work" and self.at_work(a.id) is False:
@@ -625,9 +679,15 @@ class World:
                 parts.append(social)
             parts.append(RULES)
             return "\n\n".join(parts)
-        if (ongoing := self.ongoing()):
+        ongoing, own, shared = self.ongoing(), self.memory_lines(a.id), self.memory_lines("*")
+        worn = self.worn(ongoing + own + shared) if mode in UNPROMPTED_MODES else set()
+        if worn:  # what they don't see, they don't bring up again
+            titles = [x.split(" (step ")[0].split(", run by ")[0] for x in ongoing if x in worn]
+            ongoing, own, shared = ([x for x in xs if x not in worn] for xs in (ongoing, own, shared))
+            parts.append("TALKED ABOUT ENOUGH: some subjects have filled the chat lately" + (f" ({'; '.join(titles)})" if titles else "")
+                         + ". Everybody knows where they stand. Don't bring them up, also not from another side or because something waits for them; pick something else.")
+        if ongoing:
             parts.append("ONGOING SITUATIONS AT THE COMPANY\n" + "\n".join(f"- {x}" for x in ongoing))
-        own, shared = self.memory_lines(a.id), self.memory_lines("*")
         if own or shared:
             parts.append(
                 "WHAT YOU REMEMBER (mention only when relevant)\n"
@@ -639,6 +699,8 @@ class World:
             parts.append(team)
         if (work := self.tasks.section(a)):
             parts.append(work)
+        if (off := self.leave.section(a)):
+            parts.append(off)
         if self.s.settings.social_enabled and (social := self.social.prompt_section(a)):
             parts.append(social)
         if (sched := self.cal.prompt_section(a)):
@@ -707,6 +769,10 @@ class World:
             (15, "LONGER: up to four sentences, it's juicy or serious."),
         ],
     }
+    LENGTHS["off"] = [
+        (55, "TINY: 2-8 words, typed from your phone on a day off."),
+        (45, "SHORT: one short sentence, in no hurry: you are off."),
+    ]
     LENGTHS["sick"] = [
         (50, "TINY: a few groggy words (you're sick at home)."),
         (50, "SHORT: one short, tired sentence (you're sick at home)."),
@@ -821,7 +887,7 @@ class World:
 
     def length_hint(self, mode: str, agent: Agent | None = None) -> str:
         if agent and mode in ("reply", "react", "group", "callback") and self.absence(agent.id):
-            options = self.LENGTHS["sick"]
+            options = self.LENGTHS["sick" if self.absence(agent.id)["reason"] == "sick" else "off"]
         elif agent and mode in ("reply", "react", "group", "callback") and self.cal.in_meeting(agent.id):
             options = MEETING_LENGTHS  # typing from their phone in a meeting
         else:
@@ -991,7 +1057,9 @@ class World:
             + (f"\n{own_team}" if mode in DECIDE_MODES and not self.absence(a.id) and (own_team := self.hr.lead.rule(a)) else "")
             + (f"\n{work}" if mode in DECIDE_MODES and not self.absence(a.id) and (work := self.tasks.rule(a)) else "")
             + (f"\n{decide}" if mode in DECIDE_MODES and not self.absence(a.id) and (decide := self.projects.rule(a)) else "")
+            + (f"\n{days_off}" if mode in DECIDE_MODES and not self.absence(a.id) and (days_off := self.leave.rule(a)) else "")
             + (f"\n{self.meetings.rule(a)}" if mode in BOSS_MODES and not sick and self.meetings.available else "")
+            + (f"\n{inside}" if mode == "meeting_boss" and not self.absence(a.id) and (inside := self.meetings.rule_inside(a, ch)) else "")
             + (f"\n{self.GROUP_RULE}" if mode in ("reply", "callback") and not sick and not ch.private else "")
             + (f"\n{self.topic_rule(ch, mode)}" if (ch.social or mode not in BOSS_MODES and mode not in MEETING_MODES and ch.topic) and not ch.private else "")
             + (f"\n{who_reads}" if (ch.private or mode in BOSS_MODES) and (who_reads := self.private.rule(a, ch, can_ask=mode in BOSS_MODES and not sick)) else "")
@@ -1072,6 +1140,21 @@ class World:
         if self.s.settings.human_latency:
             await self.sleep(self.rng.uniform(45, 150))
 
+    @asynccontextmanager
+    async def typing(self, ch_id: str, a: Agent):
+        """They are seen typing while the model really writes their line, so it takes no extra time."""
+        async def show(on: bool) -> None:
+            try:
+                if self.show_typing:
+                    await self.show_typing(ch_id, a, on)
+            except Exception:  # only decoration
+                log.debug("Could not show typing", exc_info=True)
+        await show(True)
+        try:
+            yield
+        finally:
+            await show(False)
+
     def typing_seconds(self, text: str) -> float:
         """How long a person would take to type `text` (the Discord layer shows 'typing...' that long)."""
         st = self.s.settings
@@ -1121,7 +1204,7 @@ class World:
             log.exception("LLM call failed for %s", a.id)
             return None
         text = self.clean(raw, a)
-        hr_actions = ACTION_RE.findall(text) if mode in BOSS_MODES and a.hr else []  # markers only count from HR, answering the boss
+        hr_actions = ACTION_RE.findall(text) if mode in DECIDE_MODES | BOSS_MODES and a.hr else []  # markers only count from HR, answering the boss
         text = ACTION_RE.sub("", text)
         policies = POLICY_RE.findall(text)[:3] if mode in BOSS_MODES and self.policy.keeper(a) else []
         text = POLICY_RE.sub("", text)
@@ -1130,19 +1213,23 @@ class World:
         chan_requests = CHANNEL_RE.findall(text) if mode in CHANNEL_MODES else []
         text = CHANNEL_RE.sub("", text)
         ritual_requests = RITUAL_RE.findall(text) if mode in CHANNEL_MODES and self.s.settings.rituals_enabled else []
-        found = MEETING_RE.search(text) if self.meetings.available and (mode in BOSS_MODES or mode == "meeting_idea") else None
-        meeting = found.group(1) if found else None
+        meeting = MEETING_RE.findall(text)[: 1 if mode == "meeting_idea" else 3] if self.meetings.available and (mode in BOSS_MODES or mode in ("meeting_idea", "meeting_boss")) else []
         text = MEETING_RE.sub("", text)
-        if mode == "meeting_idea" and not (meeting and self.meetings.readable(meeting)):
+        if mode == "meeting_idea" and not (meeting and self.meetings.readable(meeting[0])):
             return None  # nothing needs a meeting, or it could never be held: don't announce it
         if out is not None and WRAP_RE.search(text):
             out["wrap"] = True  # the boss ended the meeting
         text = WRAP_RE.sub("", text)
+        if out is not None and mode == "meeting_boss" and (focus := FOCUS_RE.search(text)):
+            out["focus"] = focus.group(1)  # the boss said what the meeting should be about
+        text = FOCUS_RE.sub("", text)
         text = NOTE_RE.sub("", RITUAL_RE.sub("", text))
         team_acts = TEAM_RE.findall(text) if mode in DECIDE_MODES and self.hr.lead.leads(a) else []
         text = TEAM_RE.sub("", text)
         work = TASK_RE.findall(text) if mode in DECIDE_MODES and self.tasks.on else []
         text = TASK_RE.sub("", text)
+        days_off = PTO_RE.findall(text) if mode in DECIDE_MODES and not self.absence(a.id) else []
+        text = PTO_RE.sub("", text)
         asks = self.private.parse(a, ch, ASK_RE.findall(text)) if mode in BOSS_MODES and not self.absence(a.id) else []
         text = ASK_RE.sub("", text)
         emoji = REACT_RE.search(text)
@@ -1173,7 +1260,7 @@ class World:
                 ("Let me dig it out of the files." if doc_kind == "external" else "Give me a minute, I'll put it together.")
                 if mode in BOSS_MODES else ("This just came in, have a look." if doc_kind == "external" else "Here, thought you'd want to see this.")
             )
-        if (hr_actions or policies or decisions or chan_requests or ritual_requests or meeting or asks or team_acts or work or cal_markers and mode in BOSS_MODES) and not text.strip():
+        if (hr_actions or policies or decisions or chan_requests or ritual_requests or meeting or asks or team_acts or work or days_off or (out or {}).get("focus") or cal_markers and mode in BOSS_MODES) and not text.strip():
             text = "On it."
         if (share or link) and not text:
             text = "👀"
@@ -1201,7 +1288,7 @@ class World:
             credit = link.get("credit")
             shown += f"\n[{link['title']}]({link['url']})\n-# Photo: {credit}" if credit else f"\n{link['url']}"
             noted += f" ({'showed a photo' if credit else 'shared a link'}: \"{link['title']}\")"
-        ref = await self.say(ch.id, a, shown, waited=max(0.0, self.now() - started))
+        ref = await self.say(ch.id, a, shown, waited=OUT_LOUD if mode in MEETING_MODES else max(0.0, self.now() - started))
         self.reactions.posted(ch, ref, self.state.add_message(ch.id, a.id, a.name, a.role, noted, True, ts=self.now()), a.id)
         self.state.call_shown(raw)
         if share and not link and mode in BOSS_MODES:
@@ -1210,7 +1297,8 @@ class World:
             self.schedule(self._share_sheet(a, ch, sheet_request, where))
         if meeting:
             cal_markers = [(k, b) for k, b in cal_markers if k.upper() != "EVENT"]  # the same meeting, said twice
-            self.schedule(self.meetings.run_request(a, ch, meeting, own=mode == "meeting_idea"))
+            for marker in meeting:
+                self.schedule(self.meetings.run_request(a, ch, marker, own=mode == "meeting_idea"))
         if asks:  # asked right now, so not promised for later as well
             handles = [b for b, _ in asks]
             cal_markers = [(k, b) for k, b in cal_markers if k.upper() != "PROMISE" or not self.mentioned_at(handles, b.split("|")[-1])]
@@ -1229,9 +1317,13 @@ class World:
         if hr_actions:
             self.schedule(self.hr.run_actions(ch, hr_actions, waiting))
         if team_acts:
-            self.hr.lead.run_requests(a, ch, team_acts)
+            await self.hr.lead.run_requests(a, ch, team_acts)
         if work:
             self.tasks.run_requests(a, ch, work)
+        if days_off:
+            self.leave.run_requests(a, ch, days_off)
+        elif mode in DECIDE_MODES and (yours := next((r for r in reversed(self.state.recent(ch.id, 8)) if r["author_id"] == PLAYER), None)):
+            self.schedule(self.leave.catch(a, ch, yours["text"], text, yours["id"]))
         if policies:
             self.schedule(self.policy.run_requests(ch, policies))
         if decisions:
@@ -1464,12 +1556,14 @@ class World:
             return False
         st = self.s.settings
         phase = self.phase()
+        self.leave.turn()
         self.meetings.resume()
         self.mail.step()
         self.private.check()
         if phase == "work":
             await self.private.step()
             await self.tasks.step()
+            await self.leave.step()
         if await self.cal.step():
             return True
         if phase != "night" and await self.rituals.step(phase):
@@ -1655,8 +1749,9 @@ class World:
             return False
         self.state.put(key, "1")
         absent, started = self.absent_ids(), []
+        others = sum(self.absence(i)["reason"] != "vacation" for i in absent)  # who is on vacation doesn't keep others healthy
         for a in self.rng.sample(self.s.agents, len(self.s.agents)):
-            if len(absent) + len(started) >= st.max_absent:
+            if others + len(started) >= st.max_absent:
                 break
             if a.id not in absent and self.rng.random() < st.sick_chance:
                 days = self.rng.choices([1, 2, 3], [60, 25, 15])[0]
@@ -1664,6 +1759,7 @@ class World:
                 self.state.put(f"absent:{a.id}", json.dumps({"reason": "sick", "since": self.now(), "until": end.timestamp(), "days": days}))
                 self.happened("people", f"{a.name} is sick for {days} day{'s' if days != 1 else ''}", a.name)
                 started.append(a)
+        self.leave.note()
         for a in started:
             chans = [c for c in self._public_channels() if c.id in a.channels and len(self.s.members(c.id)) >= 2]
             if not chans:
@@ -1783,7 +1879,21 @@ class World:
     def _event_log(self) -> list[str]:
         return json.loads(self.state.get("event_log", "[]"))
 
+    # (weight, what kind of thing). Left to itself the model nearly always invents one more delay in what is already going on.
+    EVENT_KINDS = [
+        (25, "something nice or useful: a win, a compliment, a good idea that worked, something that arrived"),
+        (25, "something small about the office, the people or a visitor"),
+        (20, "something from outside: a customer, a supplier, a neighbour, the press, an authority"),
+        (15, "a small mistake or setback that is dealt with the same day and holds nobody up"),
+    ]
+    SOLVED = (30, "something from the company history below that was waiting, blocked or missing is now DONE and out of the way. Say that it is done; nothing new hangs on it. "
+                  "If nothing there is waiting, something nice instead")
+
     def event_prompt(self) -> str:
+        history = self.memory_lines("*")
+        kinds = self.EVENT_KINDS + ([self.SOLVED] if history else [])
+        kind = self.rng.choices([k for _, k in kinds], weights=[n for n, _ in kinds])[0]
+        solved = kind == self.SOLVED[1]
         stats = self.state.stats()
         people = "\n".join(f"- {a.id}: {a.name}, {a.role}" for a in self.s.agents)
         chans = self.channel_lines()
@@ -1791,10 +1901,12 @@ class World:
             f"Company: {self.s.company}. {self.s.tagline}\n{self.s.setting}\n\n"
             f"Stats you may change: {', '.join(f'{k} (now {fmt_num(v)})' for k, v in stats.items())}\n"
             f"People:\n{people}\nPublic channels:\n{chans}\n"
-            f"Ongoing situations: {self.ongoing() or 'none'}\n"
-            f"Recent happenings (do NOT repeat these): {self._event_log()[-10:] or 'none yet'}\n\n"
-            "Invent ONE small thing that just happened at the company (a delay, a win, a visitor, a breakdown, a rumour, "
-            "a customer email, a small mistake...). One sentence, ordinary and believable. Choose the channel where the "
+            f"Ongoing situations (they go on by themselves: don't add to them, delay or block them): {self.ongoing() or 'none'}\n"
+            + (f"Company history: {history}\n" if solved else "")
+            + f"Recent happenings (do NOT repeat these): {self._event_log()[-10:] or 'none yet'}\n\n"
+            f"Invent ONE small thing that just happened at the company. This time: {kind}. "
+            + ("" if solved else "It has nothing to do with the ongoing situations or the recent happenings. ")
+            + "One sentence, ordinary and believable. Choose the channel where the "
             "news would naturally be told and a person from the list who would be the one to tell it. Effects are small "
             "changes to the stats above (use ONLY those names; none or at most two).\n"
             'Output: {"channel": "<channel id>", "reporter": "<person id>", "text": "what happened", "effects": {"<stat>": <number>}}'

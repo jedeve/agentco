@@ -1,7 +1,7 @@
 """HR desk: hiring, firing, performance reviews, promotions, pay and work-life balance.
 
 The split is the same as everywhere else in the engine: the model invents people and writes the words, code owns
-the numbers, the rules and the state. Every consequential change (hire, fire, promotion, raise, perk, time off)
+the numbers, the rules and the state. Every consequential change (hire, fire, promotion, raise, another supervisor, perk, sending someone home to rest)
 is a *proposal* that waits for you: `/approve <id>` or `/decline <id>`. Nothing happens to anyone before that.
 Discord-free, so it is testable."""
 from __future__ import annotations
@@ -72,6 +72,7 @@ ACTION_RULE = (
     "[[HR: teamhire | supervisor id | how many | what kind of people]] (people for a team; also a vacancy)  "
     "[[HR: teamcut | supervisor id | how many, or a team member's name | reason]]  [[HR: fire | person id | reason]]  [[HR: review | person id]]  "
     "[[HR: promote | person id | new role | raise percent or 0]]  [[HR: raise | person id | percent]]  "
+    "[[HR: move | person id | id of their new supervisor, or player for the boss]] (someone gets another supervisor; their own team comes along)  "
     "[[HR: interview | applicant's name or proposal number | when, like: tomorrow 10:00, in 20 minutes or now | with me or without me]] (someone who applied, also before the vacancy closes; "
     "\"with me\" if the boss wants to be there themselves)  "
     "[[HR: approve | proposal number]]  [[HR: decline | proposal number]]. "
@@ -79,14 +80,14 @@ ACTION_RULE = (
     "talk it through instead. Nobody is hired on the spot: a hire request only opens a vacancy that applicants answer over the next "
     "days, then you bring a shortlist. Approving an applicant sends them the offer with the contract, so use it when the boss says to offer "
     "someone the job or send them a contract; it does not make them a colleague yet. approve/decline only when the boss clearly says yes or no to that specific waiting proposal "
-    "(see PROPOSALS WAITING). hire/fire/review/promote/raise only prepare a proposal for the boss to confirm, so say you will "
+    "(see PROPOSALS WAITING). hire/fire/review/promote/raise/move only prepare a proposal for the boss to confirm, so say you will "
     "prepare it, never that it is done. Never mention the marker."
 )
 
 HR_RULES = (
     "HR RULES\n"
-    "- You prepare things; only the boss decides. Hiring, firing, promotions, raises, perks and time off happen ONLY when the boss "
-    "has said yes to it. Never say something has been done unless the boss agreed to it in the chat. Ask for that yes in ordinary words.\n"
+    "- You prepare things; only the boss decides. Hiring, firing, promotions, raises, moves to another supervisor, perks and sending someone home to rest happen ONLY when the boss "
+    "has said yes to it. (Vacation days people ask for are decided by their supervisor and whoever looks after days off; the boss decides only for the people who report to them directly.) Never say something has been done unless the boss agreed to it in the chat. Ask for that yes in ordinary words.\n"
     "- When the boss asks for one of these, you prepare a proposal; when they then say yes or no to it, it is carried out or dropped.\n"
     "- Nobody is hired out of thin air: every hire starts as a vacancy, applicants arrive over the following days, you present a "
     "shortlist, and the boss picks.\n"
@@ -275,7 +276,7 @@ class HRDesk:
             )
         if mode == "hr_post":
             return (
-                f"You are the HR person. Tell the right people the following in your own words, using ONLY the facts here "
+                f"{'You are the HR person' if a.hr else 'You look after this in the company'}. Tell the right people the following in your own words, using ONLY the facts here "
                 f"(no new numbers, names or reasons):\n{subject}\nBe professional but human and stay in character.{MUST}"
             )
         if mode == "welcome":
@@ -328,17 +329,19 @@ class HRDesk:
     def pending_for(self, kind: str, agent_id: str | None) -> dict | None:
         return next((p for p in self.state.pending_proposals() if p["kind"] == kind and p["agent_id"] == agent_id), None)
 
-    async def propose(self, kind: str, agent_id: str | None, payload: dict, summary: str, facts: str, auto: bool = False) -> int | None:
-        """File a proposal and have HR present it in their private channel with you. Autonomous ones respect max_pending."""
+    async def propose(self, kind: str, agent_id: str | None, payload: dict, summary: str, facts: str, auto: bool = False, who: Agent | None = None) -> int | None:
+        """File a proposal and have HR (or `who`) present it in their private channel with you. Autonomous ones respect max_pending."""
         if auto and len(self.state.pending_proposals()) >= self.s.settings.max_pending:
             return None
         pid = self.state.add_proposal(self.w.now(), kind, agent_id, json.dumps(payload), summary)
-        self.w.happened("people", f"{self.agent.name if self.agent else 'HR'} asks for your decision: {summary}", self.agent.name if self.agent else "", facts)
-        self.w.schedule(self._present(pid, summary, facts))
+        who = who or self.agent
+        self.w.happened("people", f"{who.name if who else 'HR'} asks for your decision: {summary}", who.name if who else "", facts)
+        self.w.schedule(self._present(pid, summary, facts, who))
         return pid
 
-    async def _present(self, pid: int, summary: str, facts: str) -> None:
-        hr, ch = self.agent, self.dm()
+    async def _present(self, pid: int, summary: str, facts: str, who: Agent | None = None) -> None:
+        hr = who or self.agent
+        ch = self.dm(hr)
         if not (hr and ch):
             return
         async with self.w.locks[ch.id]:
@@ -347,7 +350,7 @@ class HRDesk:
                 said = await self.w.speak(hr, ch, "hr_post", subject=(
                     f"{facts}\nIt needs the boss's decision: ask in your own words whether to go ahead, as you would in any chat "
                     "(no proposal numbers, no commands)."))
-            self.w.mail.proposals([pid], summary, said or "")
+            self.w.mail.proposals([pid], summary, said or "", hr)
             if said is None:  # HR can't talk right now: don't let the question get lost
                 await self.w.say(ch.id, hr, f"{summary}. Shall I go ahead?")
             self.state.add_message(ch.id, "system", "HR", "system", f"Proposal #{pid} ({summary}) is waiting for the boss's decision.", False, ts=self.w.now())
@@ -543,6 +546,62 @@ class HRDesk:
             await self._moment(ch, facts, person=a if ch.id in a.channels else None, person_mode="react")
         await self._news(a, private)
 
+    def _move_problem(self, a: Agent, to: Agent | None) -> str:
+        """Why this person can't get this supervisor (None: you), or ""."""
+        st, up = self.s.settings, to
+        if to is a:
+            return f"{a.name} can't be their own supervisor"
+        if a.reports_to == (to.id if to else PLAYER):
+            return f"{a.name} already reports to {to.name if to else 'you'}"
+        while up:
+            if up is a:
+                return f"{to.name} works under {a.name}, so that would create a reporting loop; give {to.name} another supervisor first"
+            up = self.s.agent(up.reports_to)
+        if to and to.staff:
+            return f"{to.name} is on a team and leads nobody; let {to.name} report to you first"
+        if a.staff and to and self.w.teams.size(to) + self.offers.count(to) >= st.max_team_size:
+            return f"{to.name}'s team is at its limit of {st.max_team_size} people"
+        if a.staff and not to and self.headcount() + self.offers.count() >= st.max_staff:  # they no longer count as part of a team
+            return f"the company is at its limit of {st.max_staff} people outside the teams"
+        return ""
+
+    def _do_move(self, p: dict):
+        """Another supervisor. People who work for this person come along, because they still report to them."""
+        a, to = self._person(p), self.s.agent(p["to"])
+        if to is None and p["to"] != PLAYER:
+            raise HRError("the new supervisor no longer works here")
+        if (why := self._move_problem(a, to)):
+            raise HRError(why)
+        old = self.s.agent(a.reports_to)
+        a.reports_to = to.id if to else PLAYER
+        fields = {"reports_to": a.reports_to}
+        if a.staff:
+            if to:
+                self.w.chans.moved(a, old, to)
+            else:
+                a.staff = False  # directly below you: from now on HR and you look after them
+            fields["spec"] = json.dumps(agent_spec(a))
+        self.state.update_person(a.id, **fields)
+        compute_ranks(self.s.agents)
+        self.w.teams.forget_cache()
+        was, now = old.name if old else "the boss", to.name if to else "the boss"
+        if self.s.settings.memory_enabled:
+            self.state.add_memory(a.id, f"I report to {now} now, no longer to {was}.", 3, self.w.now())
+            if old:
+                self.state.add_memory(old.id, f"{a.name} ({a.role}) no longer works for me but for {now}.", 2, self.w.now())
+            if to:
+                self.state.add_memory(to.id, f"{a.name} ({a.role}) works for me now; before that for {was}.", 2, self.w.now())
+        self.w.happened("people", f"{a.name} ({a.role}) now reports to {now} instead of {was}", a.name)
+        return self._after_move(a, f"{a.name} ({a.role}) reports to {now} from today, and no longer to {was}. Their job stays the same.",
+                                f"From today you report to {now}, and no longer to {was}. Your job and pay stay the same.")
+
+    async def _after_move(self, a: Agent, facts: str, private: str) -> None:
+        if self.w.roster_changed:
+            await self.w.roster_changed()
+        if (ch := self.announce_channel()):
+            await self._moment(ch, facts, person=a if ch.id in a.channels and not a.hr else None)
+        await self._news(a, private)
+
     def _do_raise(self, p: dict):
         a = self._person(p)
         old, new = self.apply_raise(a, float(p["pct"]))
@@ -566,6 +625,7 @@ class HRDesk:
         t = self.w.local_now()
         end = datetime.combine(t.date() + timedelta(days=days), dtime(0), self.w.tz)
         self.state.put(f"absent:{a.id}", json.dumps({"reason": "leave", "since": self.w.now(), "until": end.timestamp(), "days": days}))
+        self.w.leave.note()
         self.w.happened("people", f"{a.name} was sent home to rest for {days} day{'s' if days != 1 else ''}", a.name)
         morale = self.s.settings.morale_stat
         if morale in self.state.stats():
@@ -575,6 +635,13 @@ class HRDesk:
         ch = self.announce_channel()
         facts = f"{a.name} is taking {days} day{'s' if days != 1 else ''} off to recharge. Say who is covering only if the chat says so."
         return self._moment(ch, facts) if ch else None
+
+    def _do_vacation(self, p: dict):
+        a, e = self._person(p), self.w.leave.get(p["leave_id"])
+        if e is None or e["status"] != "you":
+            raise HRError("that request is no longer open")
+        self.w.leave.approve(e, PLAYER)
+        return self._news(a, f"Your time off is approved: {self.w.leave.span(e)}.")
 
     def _do_perk(self, p: dict):
         stat, cost = self._pay_stat(), float(p.get("cost") or 0)
@@ -597,6 +664,14 @@ class HRDesk:
         return self._moment(ch, facts) if ch else None
 
     def _declined(self, kind: str, p: dict):
+        if kind == "vacation":
+            e, a = self.w.leave.get(p["leave_id"]), self.s.agent(p["agent_id"])
+            if e and a and e["status"] == "you":
+                self.w.leave.decline(e, self.s.player_name, "not in this period")
+                return self._news(a, f"Your request for time off ({self.w.leave.span(e)}) was not approved.")
+            return None
+        if kind == "move" and (m := self.s.agent(p.get("asked_by") or "")) and (a := self.s.agent(p["agent_id"])) and self.s.settings.memory_enabled:
+            self.state.add_memory(m.id, f"The boss said no to my idea to give {a.name} another supervisor.", 2, self.w.now())
         if kind in ("raise", "promote") and (a := self.s.agent(p.get("agent_id", ""))):
             what = "a raise" if kind == "raise" else f"a promotion to {p['new_role']}"
             return self._news(a, f"Your request for {what} was not approved this time.")
@@ -905,6 +980,38 @@ class HRDesk:
         summary = f"Raise for {a.name}: {money(a.salary)} to {money(new)} a year (+{pct}%)"
         facts = f"The boss wants to give {a.name} a raise. {self.person_line(a)}. New salary would be {money(new)} (+{pct}%)."
         pid = await self.propose("raise", a.id, {"agent_id": a.id, "pct": pct}, summary, facts)
+        return f"Proposal #{pid}: {summary}. Say yes to confirm (or `/approve {pid}`)."
+
+    async def cmd_move(self, person: str, supervisor: str, asked_by: Agent | None = None, why: str = "") -> str:
+        """Propose another supervisor for someone. `asked_by`: it is that supervisor's idea, not yours."""
+        a, err = self._check(person)
+        if not a:
+            return err
+        low = " ".join((supervisor or "").split()).lower().lstrip("@")
+        if not low:
+            return "Say who the new supervisor is."
+        to = None
+        if low not in (PLAYER, "me", "myself", "boss", "the boss", self.s.player_name.lower()):
+            to, err = self._check(low)
+            if not to:
+                return err
+        if (problem := self._move_problem(a, to)):
+            return f"That can't be done: {problem}."
+        if (old := self.pending_for("move", a.id)):
+            return f"Already waiting: #{old['id']}."
+        up, below = self.s.agent(a.reports_to), len(self.s.reports_of(a.id))
+        was, new = up.name if up else "you", to.name if to else "you"
+        summary = f"{a.name} ({a.role}) reports to {new} instead of {was}"
+        facts = (
+            f"{asked_by.name if asked_by else 'The boss'} wants {a.name} ({a.role}) to report to {to.name if to else 'the boss'} instead of {up.name if up else 'the boss'}."
+            + (f" Why: {why}." if (why := " ".join(why.split())[:200].rstrip(".")) else "")
+            + (f" The {below} {'person' if below == 1 else 'people'} who report to {a.name} come along." if below else "")
+            + " Role and pay stay the same."
+        )
+        payload = {"agent_id": a.id, "to": to.id if to else PLAYER, "asked_by": asked_by.id if asked_by else None}
+        pid = await self.propose("move", a.id, payload, summary, facts, auto=asked_by is not None)
+        if pid is None:
+            return "Too much is waiting for the boss's decision already."
         return f"Proposal #{pid}: {summary}. Say yes to confirm (or `/approve {pid}`)."
 
     # --- performance reviews --------------------------------------------------------
@@ -1237,6 +1344,8 @@ class HRDesk:
         if verb == "raise":
             m = re.search(r"\d+", args[1])
             return await self.cmd_raise(args[0], int(m.group())) if m else "I need a percentage for the raise."
+        if verb == "move":
+            return await self.cmd_move(args[0], args[1])
         if verb == "interview":
             return self.w.meetings.book_interview(args[0], args[1], join="without" not in args[2].lower())
         if verb in ("approve", "decline"):

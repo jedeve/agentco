@@ -208,6 +208,19 @@ class RoomTests(unittest.TestCase):
             sleep.assert_not_awaited()
         self.assertIn("@ac_space_company.robin:test", b.mx.members[o.rooms["dm-dana"]])
 
+    def test_typing_is_shown_for_who_is_in_the_room(self):
+        b = bot()
+        o = b.offices[0]
+        nova, room = o.scenario.agent("nova"), o.rooms["boardroom"]
+        guest = nova.__class__(id="robin", name="Robin Vale", role="Applicant", personality="")
+        with patch.object(o, "_typing", AsyncMock()) as typing:
+            async def f():
+                for a in (nova, guest):  # the guest still has to walk in
+                    async with o.world.typing("boardroom", a):
+                        pass
+            run(f())
+        self.assertEqual([c.args for c in typing.await_args_list], [(room, NOVA, True), (room, NOVA, False)])
+
     def test_team_members_are_there_before_they_speak(self):
         b = bot()
         o = b.offices[0]
@@ -359,6 +372,11 @@ class InputTests(unittest.TestCase):
         answers = " / ".join(said(self.b))
         for part in ("no !aprove", "I need a number", "Use it like this: !promote"):
             self.assertIn(part, answers)
+
+    def test_move_somebody_to_another_supervisor(self):
+        deliver(self.b, event(self.o, "boardroom", "!move teo | me"), event(self.o, "boardroom", "!move teo"))
+        self.assertIn("reports to you instead of Dr. Nova Reyes", self.o.world.state.pending_proposals()[0]["summary"])
+        self.assertIn("Use it like this: !move", " / ".join(said(self.b)))
 
     def test_an_exclamation_is_talk(self):
         deliver(self.b, event(self.o, "boardroom", "!!! great news"))

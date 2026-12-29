@@ -81,7 +81,7 @@ class State:
             CREATE TABLE IF NOT EXISTS proposals (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts REAL NOT NULL,
-                kind TEXT NOT NULL,                      -- hire | fire | promote | raise | perk | timeoff
+                kind TEXT NOT NULL,                      -- hire | fire | promote | raise | perk | timeoff | vacation
                 agent_id TEXT,
                 payload TEXT NOT NULL,
                 summary TEXT NOT NULL,
@@ -221,12 +221,16 @@ class State:
         """Newest first."""
         return self.db.execute("SELECT * FROM messages WHERE author_id=? ORDER BY id DESC LIMIT ?", (author_id, n)).fetchall()
 
+    def said_in_public(self, n: int) -> list[sqlite3.Row]:
+        """The last things colleagues said outside private chats, newest first."""
+        return self.db.execute("SELECT ts, text FROM messages WHERE is_agent=1 AND channel NOT LIKE 'dm-%' AND channel NOT LIKE 'backchannel%' ORDER BY id DESC LIMIT ?", (n,)).fetchall()
+
     def messages_by_author_since(self, ts: float) -> dict[str, int]:
         rows = self.db.execute("SELECT author_id, COUNT(*) FROM messages WHERE is_agent=1 AND ts>=? GROUP BY author_id", (ts,)).fetchall()
         return {r[0]: r[1] for r in rows}
 
     # --- HR: people, reviews, proposals ---------------------------------
-    PERSON_COLS = {"status", "salary", "role", "reports_to", "left_ts", "left_reason", "last_review_ts", "last_raise_ts", "rating"}
+    PERSON_COLS = {"status", "salary", "role", "reports_to", "left_ts", "left_reason", "last_review_ts", "last_raise_ts", "rating", "spec"}
 
     def ensure_person(self, pid: str, hired_ts: float, salary: float = 0.0, role: str | None = None,
                       reports_to: str | None = None, spec: str | None = None) -> None:

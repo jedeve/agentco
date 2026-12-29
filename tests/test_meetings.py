@@ -318,6 +318,170 @@ class MeetingTests(unittest.TestCase):
         self.assertEqual(parse_when("now", now), (now, None))
 
 
+class GoalTests(unittest.TestCase):
+    """You wanted to pick somebody and plan a talk with them; it ended up being about an audit."""
+    PREP = {"work_meeting": True, "agenda": ["Who becomes supervisor", "Workload", "Site visit"], "stances": {}}
+
+    def hold(self, lines, *messages, notes=NOTES, **kw):
+        """You are there from the start, and say these things one after the other."""
+        w, said, llm = world(lines, prep=self.PREP, notes=notes, **kw)
+        w.cal.add_event(w.s.agent("dana"), w.s.channel("boardroom"), "now", "new supervisor", source="boss", others=["nova"],
+                        live={"kind": "meeting", "boss": True, "agenda": [], "goal": "choose who, then plan a talk"})
+
+        async def f():
+            await w.cal.step()
+            while not any(a for _, a, _ in said):
+                await asyncio.sleep(0)
+            for x in messages:
+                await w.on_boss_message(said[0][0], x)
+            await w.drain()
+        run(f())
+        return w, said, llm
+
+    def live(self, w):
+        return [e for e in w.cal.entries() if e.get("live") and e["status"] == "pending"]
+
+    def test_the_goal_comes_along_and_other_work_stays_out(self):
+        w, _, llm = world()
+        w.projects.lines = lambda: ["Project 'O-Ring Audit'"]
+        go(w, w.meetings.run_request(w.s.agent("dana"), w.s.channel("dm-dana"), "now | new supervisor | @Dana @Nova | with boss | choose who, then plan a talk"))
+        prep = next(u for _, s, u in llm.calls if s == PREP_SYSTEM)
+        self.assertIn("What has to be settled: choose who, then plan a talk", prep)
+        self.assertNotIn("O-Ring Audit", prep)
+        turns = [u for _, _, u in llm.calls if "Agenda point" in u]
+        self.assertTrue(turns and all("has to settle: choose who, then plan a talk" in u for u in turns))
+
+    def test_your_correction_replaces_the_agenda(self):
+        def lines(model, system, user):
+            return "Fair. [[FOCUS: who gets promoted]]" if "The boss just spoke" in user and "boss): off topic" in user else "Hm, not sure."
+        w, said, llm = self.hold(lines, "off topic, this is about the promotion")
+        i = max(i for i, c in enumerate(llm.calls) if "The boss just spoke" in c[2])
+        after = [u for _, _, u in llm.calls[i + 1:] if "Agenda point" in u]
+        self.assertEqual(len(after), 4)
+        self.assertTrue(all("Agenda point: who gets promoted" in u and "has to settle: who gets promoted" in u for u in after))
+        self.assertFalse(any("FOCUS" in x for _, _, x in said))
+
+    def test_an_ordinary_answer_keeps_the_agenda(self):
+        w, _, llm = self.hold("Hm, not sure.", "dana, what do you think?")
+        self.assertTrue(any("Agenda point: Site visit" in u for _, _, u in llm.calls))
+
+    def test_talks_you_ask_for_are_planned_from_the_meeting(self):
+        def lines(model, system, user):
+            return ("Will do. [[MEETING: tomorrow 10:00 | the lead role | @Dana @Teo | with boss | does Teo want it]] [[MEETING: tomorrow 11:00 | the lead role | @Dana @Juno | with boss]]"
+                    if "The boss just spoke" in user else "Hm, not sure.")
+        notes = {**NOTES, "meetings": [{"who": ["teo"], "topic": "lead role with Teo", "when": ""}]}
+        w, said, llm = self.hold(lines, "dana, plan a talk with each of them", notes=notes)
+        self.assertIn("MEETING: only if the boss", next(u for _, _, u in llm.calls if "The boss just spoke" in u))
+        self.assertEqual([(e["agent"], e["with"], e["ch"], e["live"].get("goal")) for e in self.live(w)],
+                         [("dana", ["teo"], "boardroom", "does Teo want it"), ("dana", ["juno"], "boardroom", None)])  # and not a second one for Teo
+        self.assertIn("**On the calendar**", said[-1][2])
+
+    def test_a_talk_nobody_planned_is_planned_at_the_end(self):
+        notes = {**NOTES, "meetings": [{"who": ["teo", "dana", "ghost"], "topic": "the lead role", "goal": "does he want it", "when": "tomorrow 15:00"}, {"who": "juno", "topic": "lead role too"}]}
+        w, _, _ = self.hold("Fine.", "plan it, dana", notes=notes)
+        first, second = self.live(w)
+        self.assertEqual((first["agent"], first["with"], first["live"]["goal"], w.cal.when_text(first)), ("dana", ["teo"], "does he want it", "tomorrow 15:00"))
+        self.assertEqual(second["agent"], "juno")
+
+    def test_without_you_nothing_is_planned_for_you(self):
+        w, _, _ = world(notes={**NOTES, "meetings": [{"who": ["teo"], "topic": "the lead role"}]})
+        book(w)
+        hold(w)
+        self.assertEqual(self.live(w), [])
+
+    def test_a_promotion_is_only_noted_as_agreed(self):
+        w, said, llm = self.hold("Fine.", "teo it is", notes={**NOTES, "not_done": ["Teo becomes lead"]}, memory_enabled=True)
+        self.assertIn("**Agreed, but not carried out yet**\n- Teo becomes lead", said[-1][2])
+        self.assertIn("not carried out yet: Teo becomes lead", " ".join(w.memory_lines("*")))
+        self.assertEqual(w.state.pending_proposals(), [])
+        dana = next(u for _, s, u in llm.calls if "The boss just spoke" in u and s.startswith("You are Dana"))
+        self.assertIn("first asked whether they want it", dana)
+
+    def test_hr_prepares_it_when_you_plainly_ask(self):
+        w, _, _ = self.hold(lambda m, s, u: "I'll prepare it. [[HR: promote | teo | Lead Engineer | 0]]" if "The boss just spoke" in u else "Fine.", "dana, do it now")
+        [p] = w.state.pending_proposals()
+        self.assertEqual((p["kind"], p["agent_id"], w.s.agent("teo").role), ("promote", "teo", "Propulsion Engineer"))
+
+    def test_a_task_is_never_dropped_because_they_are_busy(self):
+        w, said, _ = world()
+        for i, x in enumerate(("count the bolts", "paint the door", "call the bank")):
+            w.cal.add_promise(w.s.agent("nova"), w.s.channel("engineering"), "tomorrow 12:00", x)
+        book(w)
+        hold(w)
+        self.assertIn("send the test plan", [p["what"] for p in w.cal.promises("nova")])
+
+    def test_whoever_is_asked_answers_and_quickly(self):
+        w, said, _ = world(lambda m, s, u: "@Teo what do you think?" if s.startswith("You are Dr. Nova") else "Not yet.")
+        times, say = [], w.say
+
+        async def spy(ch, a, text, **kw):
+            times.append(w.clock[0])
+            self.assertEqual(w.wait_plan(text, kw["waited"]), (0, 0)) if "Notes" not in text else None
+            return await say(ch, a, text, **kw)
+        w.say = spy
+        book(w, others=("vera", "teo"))
+        hold(w)
+        who = [a for _, a, _ in said if a][:-1]
+        self.assertTrue(all(who[i + 1] == "teo" for i, a in enumerate(who[:-1]) if a == "nova"))
+        self.assertLess(max(b - a for a, b in zip(times, times[1:])), 10)
+
+    def test_they_are_seen_typing_until_the_line_is_there(self):
+        w, _, _ = world()
+        log, say = [], w.say
+
+        async def show(ch, a, on):
+            log.append((a.id, on))
+            raise RuntimeError("chat server down")  # never stops a meeting
+
+        async def spy(ch, a, text, **kw):
+            log.append((a.id, "said"))
+            return await say(ch, a, text, **kw)
+        w.show_typing, w.say = show, spy
+        book(w)
+        hold(w)
+        turns = log[:-1]  # the wrap-up
+        self.assertEqual(len(turns), 8 * 3)
+        for i in range(0, len(turns), 3):
+            self.assertEqual([x for _, x in turns[i:i + 3]], [True, "said", False])
+            self.assertEqual(len({a for a, _ in turns[i:i + 3]}), 1)
+
+    def test_a_question_for_you_gets_time(self):
+        for line, least, most in (("Shall we do it?", 30, 31), ("We do it.", 4, 16)):
+            w, _, _ = world(line)
+            times, say = [], w.say
+
+            async def spy(ch, a, text, **kw):
+                times.append(w.clock[0])
+                return await say(ch, a, text, **kw)
+            w.say = spy
+            book(w, boss=True)
+            w.clock[0] += 11 * 60
+
+            async def f():
+                await w.cal.step()
+                while not times:
+                    await asyncio.sleep(0)
+                await w.on_boss_message(w.meetings.all()[-1]["thread"], "hello")
+                await w.drain()
+            run(f())
+            gaps = [b - a for a, b in zip(times[1:], times[2:-1])]  # the last is the wrap-up
+            self.assertTrue(gaps and all(least <= g <= most for g in gaps), gaps)
+
+    def test_an_applicant_hears_nothing_about_the_calendar(self):
+        w, _, llm = with_shortlist()
+
+        async def f():
+            w.meetings.book_interview("Robin", "now")
+            while not w.meetings.live_at("dm-dana~555"):
+                await asyncio.sleep(0)
+            await w.on_boss_message("dm-dana~555", "dana, what do you think?")
+            await w.drain()
+        run(f())
+        asked = [u for _, s, u in llm.calls if "The boss just spoke" in u]
+        self.assertTrue(asked)
+        self.assertFalse(any("PLANNED MEETINGS" in u or "[[HR:" in u or "FOCUS" in u for u in asked))
+
+
 class NaturalTests(unittest.TestCase):
     """No commands: meetings come out of what people say."""
 

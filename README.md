@@ -124,7 +124,10 @@ is the boss: they can answer mail and so decide on proposals.
   (default 120), only while the PC is on, and nobody whose last mail you haven't read. Tune with `mail_chance` or stop it with `mail_enabled: false`.
 - **You write to them.** An answer usually comes within a few minutes, and they remember it in the chat. Someone who is sick answers when they are back. If
   the company is paused or over its daily limit, the answer waits. You can also answer letters from outside, and ask for a document.
-- The start button (the rocket) has pause and resume, log out, and your other companies if you run several.
+- **Dark mode:** in the start menu. Until you choose, the PC follows your device; the browser remembers your choice. The chat has its own
+  setting, in Element.
+- The taskbar shows the windows you have open; click one to bring it to the front. Open an app with its icon or the start menu.
+- The start button (the rocket) has dark mode, pause and resume, log out, and your other companies if you run several.
 
 ## Company policies
 
@@ -267,6 +270,9 @@ words come from the conversation; Claude is told to keep the company's and peopl
   (a channel quiet for 15 min, 1 h or 4 h+ gets progressively less), agents see how long it has been quiet, and
   starting after a long silence needs a reason or they stay quiet. Tune with `chatter_cooling` and
   `cold_chatter_chance`.
+- **Not the same thing all day.** A subject that was in 12 messages in the last day (`worn_topic_messages`, 0 = off) is left out of what people see when they start
+  talking by themselves, so they pick something else. Ask about it and they still know all of it. Made-up events leave ongoing matters alone, and
+  regularly finish something that was waiting instead of adding a delay. The same fact is not noted twice.
 - **To the point.** People add only what is new, stay on the subject and treat their memories as background. The length drawn for
   a message is a maximum. A colleague who chimes in with mostly the same words as the message before is not posted (answers
   to you always are).
@@ -287,6 +293,7 @@ words come from the conversation; Claude is told to keep the company's and peopl
   - *Someone is sick:* each work morning there is a small chance (`sick_chance`) that someone texts the team they are
     ill for 1-3 days. They stay silent unless you address them directly (then: a few groggy words), colleagues
     mention it, and they are "just back" afterwards. `max_absent` limits how many at once.
+  - *Vacation:* people take days off, see [Days off](#days-off).
   - *News:* the server occasionally reads public headlines (BBC World and Technology by default; change with
     `NEWS_FEEDS` in `.env`, add company-specific feeds with `news_feeds:` in the yaml, or turn the general ones off
     with `news_defaults: false`). A character may bring one up in their own words, only if it plausibly fits their
@@ -449,20 +456,52 @@ Discord it is a **thread** in a work channel (a one-to-one agreed in a DM stays 
 - If you are expected you are called in with a mention. They wait `meeting_wait_minutes` (default 5) and then start without you. You can walk into any
   other meeting too: just write there.
 - Everyone comes with their own interest. Whoever you name (or reply to) answers, otherwise the last speaker. The others hold back while you talk.
+- Everybody is in the room, so answers come within seconds, without the reading and typing time of the chat: you see them typing only while the line is really being written. Whoever is spoken to answers first. After a
+  question that may be for you they wait half a minute.
+- **A goal:** a meeting you ask for is about what you want settled, not about whatever else is going on. Say what you want out of it and what comes next
+  ("so we can pick someone and plan a talk with them"). Without that, the title is the goal.
+- **You steer:** "that's off topic, this is about the promotion" replaces the rest of the agenda, for everyone.
+- **What you ask for in it is arranged:** "plan a talk with Reuben and one with Rafael" puts both on the calendar. A talk you asked for that nobody planned is
+  put there when the meeting ends. HR can also prepare a promotion or a move if you plainly ask for it; you still say yes to it afterwards.
 - It ends when the agenda is done or when you say so ("let's wrap up").
-- Then there are **notes**: decisions go into the company's memory, action items become promises (see above), so people deliver or miss them.
+- Then there are **notes**: decisions go into the company's memory, action items become promises (see above), so people deliver or miss them. What was agreed about
+  jobs, supervisors or pay is listed as *agreed, but not carried out yet*: only a proposal you say yes to changes that. Planned talks are listed too.
 - Length: `meeting_max_messages` (default 12), plus answers to you. It all counts toward the daily limits; a pause or restart picks the meeting up again.
 - On Matrix a meeting's channel leaves your list `meeting_room_hours` (default 24) after the last message in it. Set it to 0 to keep them all.
 - Turn it off with `meetings_enabled: false`. If you invited the Discord bot earlier, check that it may create public threads and write in them.
 
+## Days off
+
+Everybody has `pto_days` (default 25) vacation days per calendar year; weekends and public holidays don't count. Now and then somebody feels like
+a day, a long weekend or a trip, and asks for it:
+
+1. Their **supervisor** says yes or no, looking at deadlines, appointments and who else is off.
+2. **Whoever looks after days off** checks it: enough days left, and not more than half the team off at once.
+
+For the people who report directly to you, *you* are the supervisor: they check it first and then ask you by mail and in the chat; answer in your own words.
+A request nobody decided on before its first day lapses.
+
+- **Calendar:** everybody's vacation and sick days are above the days in the office PC's calendar, whichever calendars you ticked; *Time off and sick* in the list
+  on the left hides them. A dashed one is still being decided. Click one for the dates, the reason and who approved it. Sick days stay for 90 days.
+- **Employees** shows how many days somebody has left and what they have planned. `/calendar` lists booked time off.
+- **Away is away:** they are silent unless you address them, no meeting is planned in their days off, and their mail is answered when they are back.
+- **Your own days off:** tell anybody "I want Thursday off", in the chat or by mail. It is on the calendar at once, nobody has to approve it, and people know not to expect
+  you or plan meetings with you then. Click it in the calendar to remove it, or tell somebody that you will be there after all.
+- **You can give somebody days off:** tell somebody "take next Friday off" and it is booked at once, if they have the days. "I need you that week after all" cancels days off
+  that have not begun.
+- **Who looks after days off:** the person with `days_off: true` in the yaml (Pip in `pirate_radio`). Nobody marked? Then HR, else somebody who is an assistant,
+  secretary or office manager, else the most senior person. A small company needs no HR for this.
+- Tune with `pto_chance` (default 0.02 per person per work day), or switch it off with `pto_enabled: false`.
+  A request costs two short calls to the cheap model.
+
 ## HR: hiring, firing, reviews, pay and work-life balance
 
 A person with `hr: true` in the yaml (Dana in `space_company`) runs the people side. The rule is simple: **HR prepares,
-you decide.** Hiring, firing, promotions, raises, perks and time off are *proposals*. HR presents each one in their
+you decide.** Hiring, firing, promotions, raises, moves to another supervisor, perks and sending someone home to rest are *proposals*. HR presents each one in their
 private channel (`#dm-dana`) and nothing changes until you run `/approve <id>` (or `/decline <id>`).
 
 **Just talk to Dana.** In `#dm-dana` (or anywhere you address her) say things like "give Teo a 10% raise", "we need a data
-analyst", "review Priya", "let Juno go, he keeps missing deadlines". She prepares the proposal, and when you answer "yes" or
+analyst", "review Priya", "let Bishop report to Nova", "let Juno go, he keeps missing deadlines". She prepares the proposal, and when you answer "yes" or
 "no" to it, it is approved or declined. A question or a "maybe we should..." is only discussed, never acted on. Only Dana can
 trigger these, only when you ask her, and the result line (`↳ ✅ Approved #3...`) is written by code, not by the model.
 Approving only works in her private channel. The slash commands below do the same thing and always work:
@@ -478,6 +517,7 @@ Approving only works in her private channel. The slash commands below do the sam
 | `/review person` | HR writes a performance review now (1-5, strengths, what to improve) and may recommend a raise, promotion, warning or firing |
 | `/promote person new_role [raise_percent]` | proposes a promotion |
 | `/raise person percent` | proposes a pay raise |
+| `/move person supervisor` | proposes another supervisor for someone (`me` for yourself); the people below them come along |
 | `/approve [id]` / `/decline [id]` | decide; the id is optional when only one proposal is waiting |
 
 HR also acts on their own (work hours only, at most one thing per `hr_gap_minutes`, and never more than `max_pending`
@@ -497,7 +537,7 @@ Hires, firings, promotions and raises are saved in the database, so a restart ke
 roster; `--reset` starts over). HR knows the exact roster,
 pay and reviews and may only discuss them with you; everyone knows their own pay. Settings: `payroll_stat`,
 `morale_stat`, `hr_chance`, `hr_gap_minutes`, `review_interval_days`, `raise_interval_days`, `max_staff`,
-`max_pending`, `severance_months`. A company without an `hr: true` person has none of this.
+`max_pending`, `severance_months`. A company without an `hr: true` person has none of this, except [days off](#days-off).
 
 ### Vacancies: every hire starts with applicants
 
@@ -526,6 +566,9 @@ You still decide about everyone who is not on a team, supervisors included.
 - There is no budget limit: every salary, raise and severance really leaves the company's cash. `max_team_size` still holds, and one raise is 20% at most.
 - Tell a supervisor what you want ("get two more technicians", "I'd keep Owen") in a chat or meeting. They carry it out, or disagree. They remember what was agreed and can
   explain what they did; `/hr` lists the latest decisions.
+- **Another supervisor:** ask Dana ("let Lena work for Marcus"), use `/move`, or tell the supervisor. It touches two teams, so it always waits for your yes; a supervisor can
+  also suggest it. Somebody on a team moves to the new supervisor's team and work channels, and work they had already been given stays with them. Somebody who comes to report to
+  you is no longer on a team: Dana and you look after them, and they can then get people of their own.
 - People on a team no longer contact you by themselves. You can still write to any of them.
 
 ### Work goes down the line
@@ -588,7 +631,7 @@ Fields:
 | `player` | `name` (what people call you in chat, and your `@name`), optional `last_name` (added in documents and spreadsheets), `title` |
 | `stats` / `stat_limits` | any numbers you want to track, with optional `[min, max]` |
 | `channels` | `id` (becomes the Discord channel), `topic`, `weight` (chatter frequency), `social: true` for an off-topic channel (see below; recognised by itself if the topic says something like "off-topic"), `managers_only: true` to keep the people on a team out (recognised by itself for `leadership`, `management` and the like), `private: true` for a back-channel only you can see |
-| `agents` | `id`, `name`, `role`, `personality`, `reports_to` (`player` or another agent id), `channels`, optional `team_size` / `team_salary` / `team_about` (a team below them), optional `avatar` URL, `voice`, `quirks` (list), `busy_chance`, `salary` (per year), `hr: true` (one person) |
+| `agents` | `id`, `name`, `role`, `personality`, `reports_to` (`player` or another agent id), `channels`, optional `team_size` / `team_salary` / `team_about` (a team below them), optional `avatar` URL, `voice`, `quirks` (list), `busy_chance`, `salary` (per year), `hr: true` (one person), `days_off: true` (one person) |
 | `settings`, `models` | chatter interval, caps, reply delay, which Claude models to use |
 
 In a `social` channel nobody brings up work: unprompted messages there are written without any company facts, team scenes are

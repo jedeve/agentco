@@ -16,6 +16,11 @@ const memory = { // this browser only: which company, which windows
   get(key, other) { try { return JSON.parse(localStorage.getItem("pc:" + key)) ?? other; } catch { return other; } },
   set(key, value) { try { localStorage.setItem("pc:" + key, JSON.stringify(value)); } catch { /* fine without */ } },
 };
+const night = matchMedia("(prefers-color-scheme: dark)");
+const isDark = () => memory.get("dark", night.matches); // like the device, until you choose
+const drawTheme = () => document.documentElement.classList.toggle("dark", isDark());
+drawTheme();
+night.addEventListener("change", () => { drawTheme(); draw(); });
 
 let data = null;
 let company = memory.get("company", null);
@@ -161,6 +166,11 @@ function setOpen(id, value) {
 function front(id) {
   order = [...order.filter((x) => x !== id), id];
   order.forEach((x, i) => { if ($("w-" + x)) $("w-" + x).style.zIndex = i + 1; });
+  markFront();
+}
+function markFront() { // the taskbar shows which window is in front
+  const top = order.findLast((id) => open[id]);
+  for (const button of $("tasks").children) button.setAttribute("aria-pressed", String(button.dataset.app === top));
 }
 // Where you put a window and how big you made it, kept in this browser. Untouched windows follow the style sheet.
 const places = memory.get("place", {});
@@ -274,16 +284,12 @@ function draw() {
   }
   if (open.mail) $("w-mail").querySelector("h2").textContent = unread ? `Mail, ${unread} unread` : "Mail";
   if (changed("tasks", [open, unread, data.chat])) {
-    $("tasks").replaceChildren(...apps.filter(([id, app]) => !app.hidden || open[id]).map(([id, app]) =>
-      el("button", { "aria-pressed": String(!!open[id]), "aria-label": app.name, onclick: () => taskClick(id) }, icon(app.icon), app.name)));
+    $("tasks").replaceChildren(...apps.filter(([id]) => open[id]).map(([id, app]) => // only what is open
+      el("button", { "data-app": id, "aria-label": app.name, onclick: () => front(id) }, icon(app.icon), app.name)));
+    markFront();
   }
-  if (changed("menu", [data.companies, data.key, data.paused, data.chat])) drawMenu();
+  if (changed("menu", [data.companies, data.key, data.paused, data.chat, isDark()])) drawMenu();
   drawClock();
-}
-function taskClick(id) {
-  if (open[id] && order.at(-1) !== id) front(id); // behind another window: bring it forward first, as on any PC
-  else if (id === "write" && open[id]) front(id); // closing it here would throw away what you typed
-  else setOpen(id, !open[id]);
 }
 function drawClock() {
   if (data) $("clock").textContent = format(Date.now() / 1000, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
@@ -295,6 +301,7 @@ function drawMenu() {
     ...usable().filter(([, app]) => !app.hidden).map(([id, app]) => el("button", { onclick: () => { menu(false); setOpen(id, true); } }, app.name)),
     ...others,
     el("h2", {}, "Office"),
+    el("button", { onclick: () => { menu(false); memory.set("dark", !isDark()); drawTheme(); draw(); } }, isDark() ? "Light mode" : "Dark mode"),
     el("button", { onclick: () => { menu(false); attempt(async () => { const paused = !data.paused; await call("/api/pause", { paused }); await refresh(); toast(paused ? "The company is paused. Everyone goes quiet." : "Back to work, everyone."); }); } }, data.paused ? "Resume the company" : "Pause the company"),
     el("button", { onclick: () => { menu(false); attempt(async () => { await call("/api/logout", {}); showLogin(); }); } }, "Log out"),
   );
@@ -473,6 +480,8 @@ function profile(p) {
     ["Here since", p.hired && date(p.hired)],
     ["Last raise", "raised" in p && (p.raised ? date(p.raised) : "None yet")],
     ["Hours today", p.hours?.join(" to ")],
+    ["Vacation days", p.pto && `${p.pto.left} of ${p.pto.total} left in ${p.pto.year}`],
+    ["Time off", p.pto?.plans.join("; ")],
     ["Channels", p.channels.join(", ")],
   ].filter(([, value]) => value);
   return [
@@ -480,7 +489,7 @@ function profile(p) {
     p.mail && el("p", {}, el("button", { class: "primary", onclick: () => write({ to: [{ id: p.id, name: p.name }], cc: [], subject: "", body: "" }) }, "Write mail"),
       p.dm === false && el("button", { class: "plain", onclick: () => attempt(async () => { const { text } = await call("/api/dm", { person: p.id }); await refresh(); toast(text); }) }, "Open a private chat")),
     el("dl", {}, ...facts.flatMap(([name, value]) => [el("dt", {}, name), el("dd", {}, value)])),
-    ...(p.proposals || []).map((summary) => el("div", { class: "ask" }, el("strong", {}, summary), el("span", {}, "Waiting for your answer. Reply to HR by mail."))),
+    ...(p.proposals || []).map((summary) => el("div", { class: "ask" }, el("strong", {}, summary), el("span", {}, "Waiting for your answer. Reply to the mail about it."))),
     p.reviews && el("h4", {}, "Performance reviews"),
     p.reviews && !p.reviews.length && el("p", { class: "hint" }, "Not reviewed yet."),
     ...(p.reviews || []).map((r) => el("div", { class: "earlier" }, el("strong", {}, `${r.rating} of 5`), ", " + date(r.ts),
@@ -1102,6 +1111,11 @@ function showCalendar(id, on) {
   memory.set("calendars", whose);
   draw();
 }
+// Who is off: vacation (asked for and approved), sick, or sent home to rest. For everybody, whichever calendars are ticked.
+let showOff = memory.get("show-off", true);
+const OFF_COLORS = { vacation: "#23744a", sick: "#a34a22", rest: "#1f6f86" };
+const offText = (x) => (x.who === "player" ? "have time off" : x.kind === "sick" ? "sick" : x.open ? "asks for time off" : x.kind === "vacation" ? "on vacation" : "resting");
+const offOn = (date) => (showOff && !data.holidays[date] && new Date(date).getUTCDay() % 6 !== 0 ? data.leave.filter((x) => x.first <= date && date <= x.last) : []);
 function drawCalendars() { // the list of people beside the week
   if (changed("calendar-people", [data.key, data.people])) {
     const line = (id, name, role) => {
@@ -1109,10 +1123,13 @@ function drawCalendars() { // the list of people beside the week
       if (id !== "all") box.style.accentColor = calendarColor(id);
       return el("label", { title: role }, box, el("span", {}, name));
     };
-    $("calendar-people").replaceChildren(line("player", "You"), line("all", "Everyone"), el("h4", {}, "Colleagues"),
+    $("calendar-people").replaceChildren(line("player", "You"), line("all", "Everyone"),
+      el("label", { title: "Vacation and sick days of everybody" }, el("input", { type: "checkbox", id: "show-off", onchange: (e) => { showOff = e.target.checked; memory.set("show-off", showOff); draw(); } }), el("span", {}, "Time off and sick")),
+      el("h4", {}, "Colleagues"),
       ...[...data.people].sort((a, b) => a.name.localeCompare(b.name)).map((p) => line(p.id, p.name, p.role)));
   }
-  for (const box of $("calendar-people").querySelectorAll("input")) box.checked = box.dataset.calendar === "all" ? shownCalendars() === "all" : isShown(box.dataset.calendar);
+  for (const box of $("calendar-people").querySelectorAll("[data-calendar]")) box.checked = box.dataset.calendar === "all" ? shownCalendars() === "all" : isShown(box.dataset.calendar);
+  $("show-off").checked = showOff;
 }
 const isoDay = (ts) => day(ts).split("/").reverse().join("-");
 const addDays = (date, n) => new Date(Date.parse(date + "T00:00Z") + n * 86400000).toISOString().slice(0, 10);
@@ -1227,7 +1244,7 @@ function drawCalendar(body) {
   const today = isoDay(data.now);
   const monday = addDays(mondayOf(today), 7 * week);
   const days = Array.from({ length: 7 }, (_, i) => addDays(monday, i));
-  if (!changed("calendar", [monday, today, clock(data.now), data.calendar, data.holidays, chosenEvent, shownCalendars(), data.people])) return;
+  if (!changed("calendar", [monday, today, clock(data.now), data.calendar, data.holidays, data.leave, showOff, chosenEvent, shownCalendars(), data.people])) return;
 
   const year = dateText(days[6], { year: "numeric" });
   $("week-name").textContent = `${dateText(monday, { day: "numeric", month: "short" })} – ${dateText(days[6], { day: "numeric", month: "short" })} ${year}, week ${weekNumber(monday)}`;
@@ -1257,7 +1274,13 @@ function drawCalendar(body) {
         onclick: () => { chosenEvent = chosenEvent === e.id ? null : e.id; draw(); } }, e.title);
       entry.style.setProperty("--whose", calendarColor(e.ids.find(isShown) ?? e.ids[0]));
       return entry;
-    })));
+    }),
+    offOn(date).length > 0 && el("div", { class: "offs" }, ...offOn(date).map((x) => {
+      const entry = el("button", { class: "off" + (x.open ? " open" : ""), "data-event": x.id, "aria-current": String(x.id === chosenEvent), title: `${x.name} ${offText(x)}`,
+        onclick: () => { chosenEvent = chosenEvent === x.id ? null : x.id; draw(); } }, x.kind === "sick" ? `Sick: ${x.name}` : x.open ? `${x.name}?` : x.name);
+      entry.style.setProperty("--whose", OFF_COLORS[x.kind]);
+      return entry;
+    }))));
   const view = $("weekview");
   const first = !view.firstChild;
   const scroll = view.scrollTop;
@@ -1268,7 +1291,14 @@ function drawCalendar(body) {
   if (focused) view.querySelector(`[data-event="${focused}"]`)?.focus();
 
   const picked = shownMeetings().find((e) => e.id === chosenEvent);
-  $("picked").hidden = !picked;
+  const off = showOff && data.leave.find((x) => x.id === chosenEvent);
+  $("picked").hidden = !picked && !off;
+  if (off) {
+    const long = (date) => dateText(date, { weekday: "long", day: "numeric", month: "long" });
+    $("picked").replaceChildren(el("strong", {}, `${off.name} ${offText(off)}`), ` ${long(off.first)}${off.last === off.first ? "" : ` to ${long(off.last)}`}`
+      + (off.kind === "vacation" ? `, ${off.days} ${off.days === 1 ? "day" : "days"}` : "") + (off.why ? `: ${off.why}` : "") + "." + (off.state ? ` ${off.state}.` : ""),
+      ...(off.yours ? [el("span", { class: "buttons" }, el("button", { class: "plain", onclick: () => removeEntry({ id: off.id, title: "Your time off" }) }, "Remove"))] : []));
+  }
   if (picked) $("picked").replaceChildren(el("strong", {}, picked.title), ` ${picked.allday ? dateText(isoDay(picked.start), { weekday: "long", day: "numeric", month: "long" }) : `${longTime(picked.start)} – ${clock(picked.end)}`}.` + (picked.who.join() === "You" ? "" : ` With ${picked.who.join(", ")}.`),
     ...(picked.yours ? [el("span", { class: "buttons" }, el("button", { class: "plain", onclick: () => editEntry(picked) }, "Change"), el("button", { class: "plain", onclick: () => removeEntry(picked) }, "Remove"))] : []));
 }
