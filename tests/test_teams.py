@@ -50,6 +50,15 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(w.teams.unnamed(w.s.agent("nova")), 12)
         self.assertNotIn(w.teams.staff_of("nova")[0], w.s.agents)  # staff stay out of HR and the rest of the engine
 
+    def test_team_members_stay_out_of_the_boardroom(self):
+        w, said, _ = make(reply=llm(), teams_enabled=True)
+        run(w.teams.ensure_team(w.s.agent("nova")))
+        self.assertTrue(w.s.channel("boardroom").managers_only)
+        self.assertEqual(w.teams.in_channel(w.s.channel("boardroom")), [])
+        self.assertTrue(w.teams.in_channel(w.s.channel("engineering")))
+        self.assertNotIn("boardroom", w.teams.staff_of("nova")[0].channels)
+        self.assertNotIn("boardroom", [ch.id for _, ch in w.teams._huddle_options()])
+
     def test_team_persists_across_restarts(self):
         w, _, _ = make(reply=llm(), teams_enabled=True)
         run(w.teams.ensure_team(w.s.agent("nova")))

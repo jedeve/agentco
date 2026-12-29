@@ -10,7 +10,7 @@ import logging
 import re
 
 from .feeds import NOTHING
-from .scenario import Agent, Channel, looks_social
+from .scenario import Agent, Channel, looks_managers_only, looks_social
 
 log = logging.getLogger("agentco.channels")
 
@@ -41,7 +41,7 @@ class Channels:
         """Called once at start, after the roster is known."""
         for cid, e in self._load().items():
             if e["own"] and self.s.channel(cid) is None:
-                self.s.channels.append(Channel(cid, e["topic"], social=e["social"], added=True))
+                self.s.channels.append(Channel(cid, e["topic"], social=e["social"], managers_only=looks_managers_only(cid, e["topic"]), added=True))
             for a in self.s.agents:
                 if a.id in e["members"] and cid not in a.channels:
                     a.channels.append(cid)
@@ -102,7 +102,8 @@ class Channels:
         members = [a for a in (add or list(self.s.agents)) if a not in out]
         if not members:
             return "Somebody has to be in the channel."
-        ch = Channel(cid, topic, social=looks_social(cid, topic) if social is None else social, added=True)
+        ch = Channel(cid, topic, social=looks_social(cid, topic) if social is None else social,
+                     managers_only=looks_managers_only(cid, topic), added=True)
         self.s.channels.append(ch)
         self._join(ch, members)
         if self.w.roster_changed:

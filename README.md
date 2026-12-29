@@ -75,7 +75,7 @@ them all, each in its own Discord category with its own people, memories, money 
 
 ## The office PC
 
-A web page that looks like a PC: your mail, the company's figures and the calendar. It is part of the bot, so there is nothing extra to run.
+A web page that looks like a PC: your mail, the employees, the company's figures and the calendar. It is part of the bot, so there is nothing extra to run.
 
 1. Set a password in `.env`: `PC_PASSWORD=...` (empty = the PC is off).
 2. `make start` (or `python main.py`), then open http://localhost:8765.
@@ -84,6 +84,7 @@ To open it from other devices at home, set `PC_BIND=0.0.0.0` and use the address
 The page itself speaks plain http, so don't open it to the internet without a reverse proxy with https in front of it. Anyone with the password
 is the boss: they can answer mail and so decide on proposals.
 
+- **Employees:** everyone on the payroll, with role, manager, status, salary, team and performance reviews. People who have left are not listed.
 - **What arrives in your mail:** HR proposals and meeting notes (the others who were there are in CC). These also still appear in Discord,
   and cost no extra model calls.
 - **Applicants:** you can ask HR for a talk with someone who applied before the vacancy closes; others can still apply.
@@ -273,7 +274,7 @@ words come from the conversation; Claude is told to keep the company's and peopl
   they lead a team. The first time the company runs, the model invents `team_named` (default 3) of those people once, with
   a name, role and personality, and they are saved; the rest are headcount the manager knows about but you never meet.
   Now and then (`team_chance`, at most one per `team_gap_minutes`) a manager and one to three of their people have a short
-  exchange in the manager's channel (a problem, a question, a small win, a disagreement, banter), written in one cheap
+  exchange in the manager's channel (not in a `managers_only` one; a problem, a question, a small win, a disagreement, banter), written in one cheap
   model call and posted line by line. If a manager answers you and names someone ("I'll ask Lena"), that person may speak
   up (`staff_chime_chance`). You can talk to them too: `@lena` in a channel their manager is in, and they answer as someone
   junior (only their own work), after which their manager sometimes steps in (`staff_manager_chance`). `/team [person]` lists them.
@@ -483,7 +484,7 @@ Fields:
 | `language` | what everyone writes in; default English |
 | `player` | `name` (what people call you in chat, and your `@name`), optional `last_name` (added in documents and spreadsheets), `title` |
 | `stats` / `stat_limits` | any numbers you want to track, with optional `[min, max]` |
-| `channels` | `id` (becomes the Discord channel), `topic`, `weight` (chatter frequency), `social: true` for an off-topic channel (see below; recognised by itself if the topic says something like "off-topic"), `private: true` for a back-channel only you can see |
+| `channels` | `id` (becomes the Discord channel), `topic`, `weight` (chatter frequency), `social: true` for an off-topic channel (see below; recognised by itself if the topic says something like "off-topic"), `managers_only: true` to keep the people on a team out (recognised by itself for `leadership`, `management` and the like), `private: true` for a back-channel only you can see |
 | `agents` | `id`, `name`, `role`, `personality`, `reports_to` (`player` or another agent id), `channels`, optional `team_size` / `team_salary` / `team_about` (a team below them), optional `avatar` URL, `voice`, `quirks` (list), `busy_chance`, `salary` (per year), `hr: true` (one person) |
 | `settings`, `models` | chatter interval, caps, reply delay, which Claude models to use |
 

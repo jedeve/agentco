@@ -65,6 +65,7 @@ class Channel:
     weight: float = 1.0  # how often background chatter happens here
     private: bool = False  # back-channel: only you see it; agents whisper to you there
     social: bool = False  # for off-topic talk: work stays out of here (set in the yaml, or recognised by id/topic)
+    managers_only: bool = False  # the people on a team stay out (set in the yaml, or recognised by id/topic)
     added: bool = False  # made while the company runs (engine/channels.py), not in the yaml
     agent: str | None = None  # set for a one-to-one DM channel with that agent
     thread: str = ""  # set for a Discord thread the boss opened: its title
@@ -88,6 +89,14 @@ SOCIAL_TOPIC_RE = re.compile(r"off-?topic|chit-?chat|small talk|banter|office li
 
 def looks_social(cid: str, topic: str) -> bool:
     return cid in SOCIAL_IDS or bool(SOCIAL_TOPIC_RE.search(topic))
+
+
+LEADERSHIP_IDS = {"board", "leadership", "management", "managers", "executive", "executives", "exec"}
+LEADERSHIP_TOPIC_RE = re.compile(r"executive team|leadership team|management team|board meeting", re.I)
+
+
+def looks_managers_only(cid: str, topic: str) -> bool:
+    return cid in LEADERSHIP_IDS or bool(LEADERSHIP_TOPIC_RE.search(topic))
 
 
 @dataclass
@@ -323,7 +332,8 @@ def load_scenario(path: str | Path) -> Scenario:
             raise ScenarioError(f"channel id '{cid}' must be lowercase letters/digits/-/_")
         topic, private = str(c.get("topic") or ""), bool(c.get("private", False))
         social = bool(c["social"]) if c.get("social") is not None else not private and looks_social(cid, topic)
-        channels.append(Channel(cid, topic, float(c.get("weight", 1.0)), private, social))
+        closed = bool(c["managers_only"]) if c.get("managers_only") is not None else not private and looks_managers_only(cid, topic)
+        channels.append(Channel(cid, topic, float(c.get("weight", 1.0)), private, social, closed))
     if not channels:
         raise ScenarioError("scenario needs at least one channel")
     if len({c.id for c in channels}) != len(channels):

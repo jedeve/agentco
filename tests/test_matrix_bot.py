@@ -146,6 +146,18 @@ class RoomTests(unittest.TestCase):
         run(o.sync_if_changed())
         self.assertNotIn(NOVA, b.mx.members[o.rooms["boardroom"]])
 
+    def test_team_members_are_taken_out_of_the_boardroom(self):
+        b = bot()
+        o = b.offices[0]
+        o.world.teams._save_named(o.scenario.agent("nova"), [{"id": "nova-sam", "name": "Sam Field", "role": "Technician", "personality": "x"}])
+        o.world.s.settings.teams_enabled = True
+        sam = "@ac_space_company.nova-sam:test"
+        for room in ("boardroom", "engineering"):
+            b.mx.members[o.rooms[room]].add(sam)
+        run(o._ensure_rooms())
+        self.assertNotIn(sam, b.mx.members[o.rooms["boardroom"]])
+        self.assertIn(sam, b.mx.members[o.rooms["engineering"]])
+
     def test_others_come_in_when_they_first_speak(self):
         b = bot()
         o = b.offices[0]

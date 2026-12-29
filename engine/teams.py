@@ -119,7 +119,7 @@ class Teams:
             return self._cache[manager_id]
         raw = self.state.get(f"staff:{manager_id}")
         mgr = self.s.agent(manager_id)
-        public = [c for c in (mgr.channels if mgr else []) if (ch := self.s.channel(c)) and not ch.private]
+        public = [c for c in (mgr.channels if mgr else []) if (ch := self.s.channel(c)) and self.allowed_in(ch)]
         out = [
             Agent(
                 id=d["id"], name=d["name"], role=d["role"], personality=d["personality"], voice=d.get("voice", ""),
@@ -139,9 +139,13 @@ class Teams:
     def manager_of(self, staff: Agent) -> Agent | None:
         return self.s.agent(staff.reports_to)
 
+    @staticmethod
+    def allowed_in(ch: Channel) -> bool:
+        return not ch.private and not ch.managers_only
+
     def in_channel(self, ch: Channel) -> list[Agent]:
-        """Named staff who can be seen in this channel: their manager is a member and it is a public channel."""
-        if ch.private:
+        """Named staff who can be seen in this channel: their manager is a member and team members are let in."""
+        if not self.allowed_in(ch):
             return []
         return [p for m in self.s.members(ch.id) if self.size(m) > 0 for p in self.staff_of(m.id)]
 
@@ -391,7 +395,7 @@ class Teams:
                 continue
             for cid in m.channels:
                 ch = self.s.channel(cid)
-                if ch and not ch.private and self.state.agent_streak(ch.id) < cap and self.w._quiet.get(ch.id, 0) <= self.w.now() and not self.w.boss_waiting(ch):
+                if ch and self.allowed_in(ch) and self.state.agent_streak(ch.id) < cap and self.w._quiet.get(ch.id, 0) <= self.w.now() and not self.w.boss_waiting(ch):
                     out.append((m, ch))
         return out
 
@@ -513,7 +517,7 @@ class Teams:
 
     def after_manager_spoke(self, a: Agent, ch: Channel, text: str) -> None:
         """A manager named someone on their team: that person may speak up a moment later."""
-        if not self.enabled or self.size(a) <= 0 or ch.private or self.w.paused:
+        if not self.enabled or self.size(a) <= 0 or not self.allowed_in(ch) or self.w.paused:
             return
         low = text.lower()
         hits = [p for p in self.staff_of(a.id) if re.search(_word(first_name(p.name)), low)]

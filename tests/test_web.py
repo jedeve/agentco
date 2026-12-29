@@ -90,6 +90,22 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(d["key"], "pirate_radio")
         self.assertEqual((await self.c.get("/api/state?c=nope")).status, 404)
 
+    async def test_employees(self):
+        await self.login()
+        s = self.w.s
+        s.settings.teams_enabled = True
+        self.w.teams.add_person(s.agent("nova"), {"id": "sam", "name": "Sam Field", "role": "Technician", "personality": "x"})
+        self.w.state.add_review(2000.0, "vera", 4, "Checklists.", "Delegating.", "none")
+        r = await self.c.get("/api/state")
+        self.assertNotIn(s.agent("vera").personality.strip()[:30], await r.text())  # that is not on file
+        people = {p["id"]: p for p in (await r.json())["employees"]}
+        self.assertLessEqual({a.id for a in s.agents}, set(people))
+        vera, sam = people["vera"], people["sam"]
+        self.assertEqual((vera["manager"], vera["salary"], vera["hired"], vera["mail"]), ("You", 175000, self.w.state.person("vera")["hired_ts"], True))
+        self.assertEqual([x["rating"] for x in vera["reviews"]], [4])
+        self.assertEqual(people["nova"]["team"] - people["nova"]["unnamed"], 1)
+        self.assertEqual((sam["manager"], sam["salary"], sam["mail"]), ("Dr. Nova Reyes", 85000, False))
+
     async def test_mail_round_trip(self):
         await self.login()
         r = await self.c.post("/api/mail", json={"to": "vera", "subject": "Hi", "body": "All good?"})

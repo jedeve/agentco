@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id);
 const COLORS = ["#9a3f5c", "#8a5a12", "#23744a", "#5b4a9c", "#1f6f86", "#a34a22", "#52606f"];
 const APPS = {
   mail: { name: "Mail", color: "#1c56bd", icon: "M3 6h18v13H3zM3 7l9 7 9-7" },
+  employees: { name: "Employees", color: "#5b4a9c", icon: "M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM2 21v-1a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v1M16 3.5a4 4 0 0 1 0 7M18.500 14.500a6 6 0 0 1 3.500 5.500v1" },
   calendar: { name: "Calendar", color: "#b5432a", icon: "M4 6h16v14H4zM4 11h16M8 3v5M16 3v5" },
   company: { name: "Company", color: "#23744a", icon: "M4 20V10M10 20V4M16 20v-7M22 20H2" },
   write: { name: "Write mail", icon: "M4 20l4-1L20 7l-3-3L5 16zM14 7l3 3", hidden: true },
@@ -15,9 +16,11 @@ const memory = { // this browser only: which company, which windows
 let data = null;
 let company = memory.get("company", null);
 let open = memory.get("open", { mail: true, company: true, calendar: true });
-let order = ["company", "calendar", "mail", "write"]; // back to front
+let order = ["company", "calendar", "mail", "employees", "write"]; // back to front
 let folder = "in";
 let current = null; // the mail being read
+let person = null; // the employee being looked at
+let search = "";
 let draft = null; // { reply_to, to, subject, body }
 let newest = 0;
 const drawn = {}; // what each part last showed, so typing, focus and scrolling survive a refresh
@@ -167,7 +170,7 @@ function draw() {
     if (!open[id]) { $("w-" + id)?.remove(); delete drawn[id]; delete drawn[id + "-read"]; continue; }
     if (!$("w-" + id)) { $("windows").append(makeWindow(id)); front(order.at(-1)); }
     const body = $("w-" + id).querySelector(".content");
-    ({ mail: drawMail, company: drawCompany, calendar: drawCalendar, write: drawWrite })[id](body);
+    ({ mail: drawMail, employees: drawEmployees, company: drawCompany, calendar: drawCalendar, write: drawWrite })[id](body);
   }
   if (open.mail) $("w-mail").querySelector("h2").textContent = unread ? `Mail, ${unread} unread` : "Mail";
   if (changed("tasks", [open, unread])) {
@@ -206,6 +209,7 @@ function switchTo(key) {
   company = key;
   memory.set("company", key);
   current = null;
+  person = null;
   draft = null;
   open.write = false;
   attempt(refresh);
@@ -311,6 +315,72 @@ function forward() {
   const m = selected();
   const who = m.direction === "out" ? data.boss : m.name;
   write({ to: [], cc: [], subject: "Fwd: " + m.subject, body: `\n\n--- Forwarded mail from ${who}, ${longTime(m.ts)} ---\n${m.file ? `(attached: ${m.file})\n` : ""}${m.body}` });
+}
+
+// --- employees
+function drawEmployees(body) {
+  if (!body.firstChild) {
+    body.append(
+      el("div", { class: "tools" },
+        el("button", { class: "plain back", onclick: () => show(null) }, "Back"),
+        el("input", { id: "search", type: "search", placeholder: "Search name or role", "aria-label": "Search employees", value: search, oninput: (e) => { search = e.target.value; draw(); } })),
+      el("div", { class: "split", id: "staff" },
+        el("div", { class: "side" }, el("p", { class: "count", id: "count" }), el("div", { class: "list", id: "staff-list" })),
+        el("article", { class: "read", id: "profile" })));
+  }
+  const all = data.employees;
+  const chosen = all.find((p) => p.id === person);
+  if (!chosen) person = null;
+  const words = search.trim().toLowerCase();
+  const found = all.filter((p) => `${p.name} ${p.role}`.toLowerCase().includes(words));
+  const unnamed = all.reduce((n, p) => n + (p.unnamed || 0), 0);
+  $("staff").classList.toggle("reading", !!chosen);
+  if (changed("employees", [person, words, unnamed, found.map((p) => [p.id, p.name, p.role, p.status])])) {
+    const focused = document.activeElement?.dataset?.person;
+    const scroll = $("staff-list").scrollTop;
+    $("count").textContent = `${all.length + unnamed} ${all.length + unnamed === 1 ? "person" : "people"}` + (unnamed ? `, ${unnamed} of them not listed by name` : "");
+    $("staff-list").replaceChildren(...(found.length ? found.map((p) => el("button", { class: "item", "data-person": p.id, "aria-current": String(p.id === person), onclick: () => show(p.id) },
+      face(p.name),
+      el("div", {}, el("div", { class: "top" }, el("span", {}, p.name), p.status && p.status !== "At work" && el("time", {}, p.status)), el("div", { class: "sub" }, p.role)))) :
+      [el("p", { class: "empty" }, "Nobody by that name or role.")]));
+    $("staff-list").scrollTop = scroll;
+    if (focused) $("staff-list").querySelector(`[data-person="${focused}"]`)?.focus();
+  }
+  if (changed("employees-read", chosen || null)) {
+    const same = $("profile").dataset.id === String(person);
+    const scroll = same ? $("profile").scrollTop : 0;
+    $("profile").replaceChildren(...(chosen ? profile(chosen) : [el("p", { class: "hint" }, "Choose someone to see their details.")]));
+    $("profile").dataset.id = String(person);
+    $("profile").scrollTop = scroll;
+  }
+}
+function profile(p) {
+  const date = (ts) => format(ts, { day: "numeric", month: "long", year: "numeric" });
+  const facts = [
+    ["Status", p.status && p.status + (p.back ? `, back ${p.back}` : "")],
+    ["Reports to", p.manager],
+    ["Direct reports", p.reports?.join(", ")],
+    ["Team", p.team ? `${p.team} ${p.team === 1 ? "person" : "people"}. ${p.team_about}` : ""],
+    ["Salary", p.salary && `${number(p.salary)} a year`],
+    ["Here since", p.hired && date(p.hired)],
+    ["Last raise", "raised" in p && (p.raised ? date(p.raised) : "None yet")],
+    ["Hours today", p.hours?.join(" to ")],
+    ["Channels", p.channels.join(", ")],
+  ].filter(([, value]) => value);
+  return [
+    el("div", { class: "from" }, face(p.name), el("div", {}, el("h3", {}, p.name), el("small", {}, p.role))),
+    p.mail && el("p", {}, el("button", { class: "primary", onclick: () => write({ to: [{ id: p.id, name: p.name }], cc: [], subject: "", body: "" }) }, "Write mail")),
+    el("dl", {}, ...facts.flatMap(([name, value]) => [el("dt", {}, name), el("dd", {}, value)])),
+    ...(p.proposals || []).map((summary) => el("div", { class: "ask" }, el("strong", {}, summary), el("span", {}, "Waiting for your answer. Reply to HR by mail."))),
+    p.reviews && el("h4", {}, "Performance reviews"),
+    p.reviews && !p.reviews.length && el("p", { class: "hint" }, "Not reviewed yet."),
+    ...(p.reviews || []).map((r) => el("div", { class: "earlier" }, el("strong", {}, `${r.rating} of 5`), ", " + date(r.ts),
+      el("p", {}, "Strengths: " + r.strengths), el("p", {}, "To improve: " + r.improve))),
+  ].filter(Boolean);
+}
+function show(id) {
+  person = id;
+  draw();
 }
 
 // --- writing

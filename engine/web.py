@@ -1,4 +1,4 @@
-"""The office PC: a small password-protected web page with your mail, the company's figures and today's calendar.
+"""The office PC: a small password-protected web page with your mail, the employees, the company's figures and today's calendar.
 
 It runs inside the bot (same event loop, same database), so there is nothing else to start. Without PC_PASSWORD it stays off."""
 from __future__ import annotations
@@ -13,6 +13,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 from aiohttp import web
+
+from .policy import clock
 
 log = logging.getLogger("agentco.web")
 
@@ -163,7 +165,7 @@ class OfficePC:
             "ongoing": w.ongoing(),
             "out": [{"name": w.s.agent(i).name, "back": f"{datetime.fromtimestamp(w.absence(i)['until'], w.tz):%A}"} for i in sorted(w.absent_ids())],
             "people": [{"id": a.id, "name": a.name, "role": a.role} for a in w.s.agents],
-            "calendar": self._calendar(w), "mails": w.mail.view(),
+            "calendar": self._calendar(w), "mails": w.mail.view(), "employees": self._employees(w),
             "groups": [{"id": f"group:{g}", "name": f"{g}@", "size": len(m)} for g, m in w.mail.groups().items()],
         })
 
@@ -172,6 +174,37 @@ class OfficePC:
         if w.paused:
             return "The company is paused, so nobody answers. You can resume it from the start menu."
         return "Today's limit is reached. People answer again after midnight." if w.cap_reached() else ""
+
+    @staticmethod
+    def _employees(w) -> list[dict]:
+        """What a boss would have on file. Who someone is inside (personality, memories, feelings) stays with them."""
+        def channels(ids):
+            return [c for c in ids if (ch := w.s.channel(c)) and not ch.private and not ch.agent]
+
+        teams = w.s.settings.teams_enabled
+        out = []
+        for a in w.s.agents:
+            r = w.state.person(a.id)
+            presence, _, text = w.status_of(a.id)
+            away = w.absence(a.id)
+            hours = w.policy.hours_of(a.id)
+            boss = w.s.agent(a.reports_to)
+            out.append({
+                "id": a.id, "name": a.name, "role": a.role, "manager": boss.name if boss else "You",
+                "status": text or {"online": "At work", "away": "Away", "offline": "Not in"}[presence],
+                "back": f"{datetime.fromtimestamp(away['until'], w.tz):%A}" if away else "",
+                "salary": a.salary or None, "hired": r["hired_ts"] if r else None, "raised": r["last_raise_ts"] if r else None,
+                "hours": [clock(h) for h in hours] if hours else None, "channels": channels(a.channels),
+                "reports": [x.name for x in w.s.reports_of(a.id)],
+                "team": w.teams.size(a) if teams else 0, "unnamed": w.teams.unnamed(a) if teams else 0, "team_about": a.team_about,
+                "reviews": [{"ts": v["ts"], "rating": v["rating"], "strengths": v["strengths"], "improve": v["improve"]} for v in w.state.reviews(a.id, 3)],
+                "proposals": [p["summary"] for p in w.state.pending_proposals() if p["agent_id"] == a.id],
+                "mail": True,
+            })
+        for p in w.teams.all_staff() if teams else []:  # the named people on someone's team; they have no mail address
+            m = w.teams.manager_of(p)
+            out.append({"id": p.id, "name": p.name, "role": p.role, "manager": m.name, "salary": w.teams.pay(m) or None, "channels": channels(p.channels), "mail": False})
+        return out
 
     @staticmethod
     def _calendar(w) -> list[dict]:

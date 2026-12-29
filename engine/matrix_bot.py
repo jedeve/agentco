@@ -16,7 +16,7 @@ from aiohttp import ClientError
 
 from .matrix_api import Matrix, MatrixError, seg
 from .matrix_commands import run_command
-from .scenario import THREAD_SEP, Agent, Scenario, base_id
+from .scenario import THREAD_SEP, Agent, Channel, Scenario, base_id
 from .state import State
 from .world import World
 
@@ -270,7 +270,7 @@ class Office:
         self.members[room] = await self._joined(room, owner)
         for uid in [boss, *people]:
             await self._join(room, uid, owner)
-        await self._leave_departed(room, set(people))
+        await self._leave_departed(room, set(people), ch)
         if not agent:
             await self._set_topic(room, ch.topic)
         else:
@@ -280,9 +280,9 @@ class Office:
             await self.mx.request("PUT", f"/_matrix/client/v3/rooms/{seg(self.space)}/state/m.space.child/{seg(room)}",
                                   {"via": [self.mx.server]}, as_user=self.mx.uid(BOT))
 
-    async def _leave_departed(self, room: str, members: set[str]) -> None:
-        """People taken out of a channel (or out of the company) walk out. Team members and visitors drop by and may stay."""
-        keep = members | {self.uid(p.id) for p in self.world.teams.all_staff()}
+    async def _leave_departed(self, room: str, members: set[str], ch: Channel) -> None:
+        """People taken out of a channel (or out of the company) walk out. Visitors drop by and may stay, and so may team members, except where only managers belong."""
+        keep = members | ({self.uid(p.id) for p in self.world.teams.all_staff()} if not ch.managers_only else set())
         keep |= {self.uid(m["guest"]["id"]) for m in self.world.meetings.all() if m["status"] == "active" and m["guest"]}
         ours = self.mx.uid(f"ac_{self.key}.")
         for uid in list(self.members[room] - keep):

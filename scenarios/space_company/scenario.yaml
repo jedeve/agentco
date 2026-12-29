@@ -27,6 +27,7 @@ stat_limits:
 channels:
   - id: boardroom
     topic: Strategy and big decisions with the executive team
+    managers_only: true   # people on a team stay out
     weight: 1.0
   - id: engineering
     topic: Rocket design, test stands and things that go boom
