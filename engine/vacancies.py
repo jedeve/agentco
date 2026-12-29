@@ -146,9 +146,6 @@ class Vacancies:
                     vac["applicants"].append(spec)
                     self._update(vac)
                     did = True
-                    home = self.hr.dm()
-                    if home:
-                        await w.say(home.id, None, f"📨 New application for vacancy #{vac['id']} ({vac['role']}): **{spec['name']}**, {spec['role']}.")
                 else:
                     self._update(vac)
                 if len(vac["applicants"]) >= max(1, st.vacancy_applicants):
@@ -168,7 +165,7 @@ class Vacancies:
                     self._update(vac)
                     home = self.hr.dm()
                     if home:
-                        await w.say(home.id, None, f"Vacancy {self.describe(vac)} closed: nobody applied. You can open it again with a different description.")
+                        w.tell(home, self.hr.agent, f"Nobody applied for the {vac['role']} job, so you closed the vacancy. It could be opened again with a different description.")
                 did = True
         return did
 
@@ -178,7 +175,7 @@ class Vacancies:
             return False
         self.close(vac["id"])
         if (home := self.hr.dm()):
-            await self.w.say(home.id, None, f"Vacancy {self.describe(vac)} closed: that team no longer exists.")
+            self.w.tell(home, self.hr.agent, f"You closed the vacancy for {vac['role']}: that team no longer exists.")
         return True
 
     # --- the shortlist -----------------------------------------------------------------------------
@@ -194,18 +191,56 @@ class Vacancies:
         payload = {"vacancy": vac["id"], "manager_id": m.id, "person": {k: spec[k] for k in ("id", "name", "role", "personality", "voice")}, "salary": spec.get("salary", 0)}
         return "teamhire", summary, payload, f"{spec['name']}, {spec['role']}{pay}. {spec['personality']}"
 
+    def _row_for(self, vac: dict, spec: dict):
+        """This applicant's proposal, if they have one already."""
+        for pid in vac["proposals"]:
+            if (row := self.state.proposal(pid)):
+                p = json.loads(row["payload"])
+                if (p.get("person") or p)["id"] == spec["id"]:
+                    return row
+        return None
+
+    def invite(self, ref: str) -> int | None:
+        """You want to talk to an applicant before the vacancy closes: they get their proposal now, and it stays open for others."""
+        ref = " ".join(str(ref).lower().split())
+        hits = [
+            (v, spec) for v in self.all() if v["status"] == "open" for spec in v["applicants"]
+            if ref and (ref == spec["name"].lower() or ref in spec["name"].lower().split()) and not self._row_for(v, spec)
+        ]
+        if len(hits) != 1:
+            return None
+        vac, spec = hits[0]
+        kind, summary, payload, _ = self._proposal_for(vac, spec)
+        pid = self.state.add_proposal(self.w.now(), kind, None, json.dumps(payload), summary)
+        vac["proposals"].append(pid)
+        self._update(vac)
+        return pid
+
     async def present(self, vac: dict) -> None:
         hr, w = self.hr, self.w
         vac["status"] = "review"
         lines, notes = [], []
+        early = []  # met before the vacancy closed
         for spec in vac["applicants"]:
             kind, summary, payload, line = self._proposal_for(vac, spec)
-            pid = self.state.add_proposal(w.now(), kind, None, json.dumps(payload), summary)
-            vac["proposals"].append(pid)
+            if (row := self._row_for(vac, spec)):
+                if row["status"] != "pending":
+                    continue  # already turned down (or hired)
+                pid, summary = row["id"], row["summary"]
+                early.append(pid)
+            else:
+                pid = self.state.add_proposal(w.now(), kind, None, json.dumps(payload), summary)
+                vac["proposals"].append(pid)
             lines.append(f"- {line}")
-            notes.append(f"📋 **Proposal #{pid}**: {summary}")
+            notes.append(f"Proposal #{pid}: {summary}")
+        if not lines:  # everyone who applied has been turned down already
+            vac["status"] = "closed"
+            self._update(vac)
+            if (home := hr.dm()):
+                w.tell(home, hr.agent, f"The vacancy for {vac['role']} has closed and nobody else applied.")
+            return
         self._update(vac)
-        n, want = len(vac["applicants"]), vac["count"]
+        n, want = len(lines), vac["count"] - vac["filled"]
         facts = (
             f"The vacancy for {self.describe(vac)} has closed. {n} applicant{'s' if n != 1 else ''}:\n" + "\n".join(lines)
             + f"\nThe boss may hire {'one of them' if want == 1 else f'up to {want} of them'}. Tell the boss in your own words who "
@@ -219,16 +254,16 @@ class Vacancies:
             said = None
             if not w.paused and not w.absence(hr.agent.id):
                 said = await w.speak(hr.agent, ch, "hr_post", subject=facts)
-            w.mail.proposals(vac["proposals"], f"Applicants for {self.describe(vac)}", (said or "The vacancy has closed.") + "\n\n" + "\n".join(lines))
-            await w.say(ch.id, None, "\n".join(notes) + "\nSay which one (yes/no per proposal), or use `/approve <id>` / `/decline <id>`."
-)
+            w.mail.proposals([p for p in vac["proposals"] if p not in early and self.state.proposal(p)["status"] == "pending"], f"Applicants for {self.describe(vac)}", (said or "The vacancy has closed.") + "\n\n" + "\n".join(lines))
+            if said is None and not w.mail.open:
+                await w.say(ch.id, hr.agent, "The applications are in:\n" + "\n".join(lines) + "\nWho should it be?")
             self.state.add_message(ch.id, "system", "HR", "system", f"Shortlist for vacancy #{vac['id']}: " + "; ".join(notes), False, ts=w.now())
 
     # --- decisions ---------------------------------------------------------------------------------
     def on_decision(self, payload: dict, approved: bool) -> str:
         """Called after a vacancy proposal was approved or declined. Returns an extra line for the outcome message."""
         vac = self.get(int(payload.get("vacancy", 0) or 0)) if payload.get("vacancy") else None
-        if not vac or vac["status"] != "review":
+        if not vac or vac["status"] not in ("open", "review"):
             return ""
         out = ""
         if approved:
@@ -239,7 +274,7 @@ class Vacancies:
                 self.state.decide_proposal(pid, "declined", self.w.now())
             vac["status"] = "filled"
             out = f"\nVacancy #{vac['id']} is filled" + (f"; the other {len(pending)} applicant(s) were turned down." if pending else ".")
-        elif not pending:
+        elif not pending and vac["status"] == "review":  # still open: more may apply
             vac["status"] = "closed"
             out = f"\nVacancy #{vac['id']} is closed" + (f" with {vac['filled']} of {vac['count']} positions filled." if vac["filled"] else ": nobody was hired.")
         self._update(vac)
@@ -264,7 +299,8 @@ class Vacancies:
         out = []
         for v in items:
             state = "shortlist ready, waiting for your decision" if v["status"] == "review" else f"{len(v['applicants'])} applicant(s) so far, closes in {max(0, (v['deadline'] - self.w.now()) / 3600):.0f} h"
-            out.append(f"- {self.describe(v)}: {state}")
+            names = ", ".join(a["name"] for a in v["applicants"] if not (row := self._row_for(v, a)) or row["status"] == "pending")
+            out.append(f"- {self.describe(v)}: {state}" + (f" ({names})" if names else ""))
         return "\n".join(out)
 
 

@@ -15,3 +15,41 @@ services:
     volumes:
       - ./data:/app/data               # saved chat + stats, one .db per company
       - ./scenarios:/app/scenarios:ro  # edit a scenario.yaml, then just restart (no rebuild)
+      - ./matrix:/app/matrix:ro        # the Matrix keys, only used with CHAT=matrix
+
+  # Only started with CHAT=matrix and COMPOSE_PROFILES=$${CHAT} in .env. 
+  matrix-setup:               # writes the chat server's settings, then stops. Your keys, password and addresses are kept.
+    image: matrixdotorg/synapse:v1.167.1    # only for its Python
+    profiles: [matrix]
+    entrypoint: [python3, /matrix/setup.py, --auto]
+    environment:
+      MATRIX_UID: ${MATRIX_UID:-1000}
+      MATRIX_GID: ${MATRIX_GID:-1000}
+    volumes:
+      - ./matrix:/matrix
+    network_mode: none
+  synapse:                    # the chat server
+    image: matrixdotorg/synapse:v1.167.1
+    profiles: [matrix]
+    depends_on:
+      matrix-setup: {condition: service_completed_successfully}
+    restart: unless-stopped
+    environment:
+      SYNAPSE_CONFIG_PATH: /data/homeserver.yaml
+      UID: ${MATRIX_UID:-1000}
+      GID: ${MATRIX_GID:-1000}
+    volumes:
+      - ./matrix/data/synapse:/data
+    ports:
+      - "127.0.0.1:8008:8008"
+    dns: [1.1.1.1, 9.9.9.9]
+  element:                    # the chat in your browser
+    image: vectorim/element-web:v1.12.38
+    profiles: [matrix]
+    depends_on:
+      matrix-setup: {condition: service_completed_successfully}
+    restart: unless-stopped
+    volumes:
+      - ./matrix/data/element.json:/app/config.json:ro
+    ports:
+      - "127.0.0.1:8081:80"

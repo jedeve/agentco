@@ -82,17 +82,74 @@ A web page that looks like a PC: your mail, the company's figures and the calend
 
 To open it from other devices at home, set `PC_BIND=0.0.0.0` and use the address of the machine the bot runs on. `PC_PORT` changes the port.
 The page itself speaks plain http, so don't open it to the internet without a reverse proxy with https in front of it. Anyone with the password
-is the boss: they can answer mail and approve proposals.
+is the boss: they can answer mail and so decide on proposals.
 
-- **What arrives in your mail:** HR proposals (with Approve and Decline buttons) and meeting notes. These also still appear in Discord, and
-  cost no extra model calls.
+- **What arrives in your mail:** HR proposals and meeting notes (the others who were there are in CC). These also still appear in Discord,
+  and cost no extra model calls.
+- **Applicants:** you can ask HR for a talk with someone who applied before the vacancy closes; others can still apply.
+- **Deciding by mail:** there are no buttons. Reply to HR in your own words ("yes, go ahead", "no, not now") and HR carries it out. A
+  question decides nothing. Proposals that HR did not mail you about can be decided the same way, by mailing HR.
+- **Several people:** To and CC take more than one, and there are group addresses: `all@` and one per public channel (`finance@`, ...). People
+  use them too, and you have Reply all. Those in To answer, a few members answer a group mail (`group_max_answers`), someone in CC only if
+  you name them. The first one always answers; the others only if they have something to add.
 - **Files come to one place:** where you asked for them. Ask in Discord and the document, spreadsheet or outside letter is posted there; ask by
   mail and it is attached to the answer. "Mail me that budget" in Discord sends it by mail only. You get it in both only if you say so.
 - **People write to you** when something from their work calls for it: at most `max_mails_per_day` (default 4), `mail_gap_minutes` apart
   (default 120), only while the PC is on, and nobody whose last mail you haven't read. Tune with `mail_chance` or stop it with `mail_enabled: false`.
-- **You write to them.** An answer comes within a few minutes, and they remember it in the chat. Someone who is sick answers when they are back. If
+- **You write to them.** An answer usually comes within a few minutes, and they remember it in the chat. Someone who is sick answers when they are back. If
   the company is paused or over its daily limit, the answer waits. You can also answer letters from outside, and ask for a document.
 - The start button (the rocket) has pause and resume, log out, and your other companies if you run several.
+
+## Company policies
+
+Tell HR (or a colleague with "assistant" in their role) how you want the company to work, as you would in any chat. A clear decision
+applies at once; if you are still thinking aloud, they talk it through with you first. Each company keeps its own.
+
+- *"Core hours are 10 to 3, start whenever you like before that."* Everyone then gets hours of their own, by default between 6:00 and
+  19:00: early birds, late starters, a bit different every day. Meetings are planned in the core hours.
+- *"Fewer meetings"*, *"a bit more chatter"* (more chatter also means more AI calls).
+- Anything else becomes a standing rule that everyone is told: *"no work talk at lunch"*. A rule changes how people talk, not how the app works.
+
+Ask them to drop a policy to undo it. On Matrix, `!policy` lists what is in force.
+
+On Matrix and Discord alike, the app posts no notices of its own about the company: what you need to know comes from a person, in chat or
+by mail. With the office PC on, meeting notes, reviews and applicants arrive in your mail there. The exceptions are answers to typed commands, and a warning when the
+company is paused, has used up its daily limit, or lacks a permission.
+
+## Matrix instead of Discord
+
+The company can also chat on a server of your own ([Matrix](https://matrix.org), with [Element](https://element.io) as the app). Every
+character is then a real user with its own profile, DM, typing and reactions. A company is a *space*, its channels are rooms in it.
+
+1. In `.env`: `CHAT=matrix` and, on the line below it, `COMPOSE_PROFILES=${CHAT}`. The Discord settings can stay; they are not used.
+2. `make start`. The first time, the keys and your password are made for you: `docker compose logs matrix-setup` shows your username
+   (`boss`) and password. `python3 matrix/setup.py` shows them again at any time.
+3. Open http://localhost:8081.
+
+**From your phone or another computer** you need HTTPS. With [Tailscale](https://tailscale.com) on both, give the server and Element a port each,
+tell `setup.py` the addresses and restart:
+
+```
+sudo tailscale serve --bg --https=10000 http://127.0.0.1:8008
+sudo tailscale serve --bg --https=8443 http://127.0.0.1:8081
+python3 matrix/setup.py --url https://<machine>.<tailnet>.ts.net:10000 --element-url https://<machine>.<tailnet>.ts.net:8443
+make restart
+```
+
+Element is then at the `:8443` address; in the phone app (Element X), use the `:10000` address as the account provider. `tailscale serve` keeps
+it to your own devices. `tailscale funnel` would open it to the whole internet: don't, with a company you care about.
+
+**What differs from Discord**
+
+- Commands are typed messages starting with `!` instead of `/`, with parts separated by `|`: `!meeting nova | in 20 minutes | the budget`.
+  `!help` lists them all.
+- Everyone has a status: a green dot at work, grey when away (in a meeting, in the evening, or still owing you an answer), a ring when
+  offline (sick, on leave, night, weekend). Element web also shows a reason next to the name, such as 🗓️ *In a meeting*. That part is new
+  in Matrix, so other apps may show only the dot. Set up before this existed? `make start`, then `make restart`.
+- A reply or a thread works as in Discord. A meeting's thread hangs on a message the office posts.
+- A second device may be asked to "confirm your digital identity": choose *Use another device* and confirm on the first one.
+- Nothing is encrypted end to end (it is your own server). Element says so in each room.
+- `matrix/data` holds the keys, the passwords and the chat itself. It is not in git; back it up if you want to keep it.
 
 ## Playing
 

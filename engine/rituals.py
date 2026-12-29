@@ -10,7 +10,7 @@ from datetime import datetime
 
 from .feeds import _json
 from .language import DAYS
-from .scenario import Channel, base_id
+from .scenario import Agent, Channel, base_id
 
 log = logging.getLogger("agentco.rituals")
 
@@ -120,12 +120,12 @@ class Rituals:
             "Say you're setting it up, not that it is done. To stop one, the boss uses /rituals. Never mention the marker."
         )
 
-    async def run_requests(self, ch: Channel, requests: list[str]) -> None:
+    async def run_requests(self, a: Agent, ch: Channel, requests: list[str]) -> None:
         for raw in requests[:2]:
             name, when, title, what, kind = ([x.strip() for x in raw.split("|")] + [""] * 5)[:5]
             cid = re.sub(r"[^a-z0-9_]+", "-", name.lower()).strip("-")
             result = self.add(cid or ch.id, when, title, what, kind.lower() == "vote")
-            await self.w.say(ch.id, None, f"↳ {result}")
+            self.w.tell(ch, a, result)
             self.state.add_message(ch.id, "system", "Rituals", "system", result, False, ts=self.w.now())
 
     def suggested(self, cid: str, d) -> str:
@@ -196,8 +196,8 @@ class Rituals:
             if (winners := out.get("winners")):
                 pick = w.rng.choice(winners)
                 if len(winners) > 1:  # there has to be one
-                    note = f"🎲 We drew lots: **{pick}** it is."
-                    await w.say(ch.id, None, note)
+                    note = f"We couldn't agree, so I drew lots: **{pick}** it is."
+                    await w.say(ch.id, host, note)
                     self.state.add_message(ch.id, "system", "Poll", "system", note, False, ts=w.now())
                 r = next((x for x in self.all() if x["id"] == r["id"]), r)  # may have been changed meanwhile
                 r["past"] = (r["past"] + [pick])[-24:]

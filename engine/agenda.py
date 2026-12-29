@@ -306,7 +306,7 @@ class Agenda:
         if live and (w.now() >= e["end"] or not w.meetings.begin(e)):
             e["status"] = "cancelled"
             if e["source"] == "boss" and live["kind"] == "interview":
-                w.schedule(w.say(w.hr.dm().id, None, f"📅 The {e['title']} didn't happen: nobody could be there, or it was already decided. Ask HR for a new time if you still want one."))
+                w.tell(w.hr.dm(), w.hr.agent, f"The {e['title']} didn't happen: nobody could be there, or it was already decided. You can set a new time if the boss still wants one.")
         self._update(e)
 
     def _channel_for(self, a: Agent, preferred: str | None) -> Channel | None:

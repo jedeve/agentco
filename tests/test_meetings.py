@@ -68,6 +68,40 @@ def with_shortlist(**kw):
     return w, said, llm
 
 
+class EarlyInterviewTests(unittest.TestCase):
+    def one_applicant(self):
+        w, _, _ = world(notes=VERDICT, payroll_stat="cash")
+        go(w, w.hr.cmd_hire("a data analyst"))
+        for _ in range(100):
+            w.clock[0] += 1800
+            go(w, w.hr.vac.step())
+            [vac] = w.hr.vac.all()
+            if vac["applicants"]:
+                return w, vac["applicants"][0]["name"]
+        self.fail("nobody applied")
+
+    def test_you_can_meet_an_applicant_before_the_vacancy_closes(self):
+        w, name = self.one_applicant()
+        self.assertIn(name, w.hr.vac.text())
+        self.assertIn("booked", w.meetings.book_interview(name.split()[0], "tomorrow 11:00"))
+        [vac] = w.hr.vac.all()
+        self.assertEqual((vac["status"], len(vac["proposals"])), ("open", 1))
+        self.assertIn(name, [e["title"].removeprefix("interview with ") for e in w.cal.entries()])
+        shortlist(w)  # the rest apply: nobody gets a second proposal
+        [vac] = w.hr.vac.all()
+        self.assertEqual((vac["status"], len(vac["proposals"])), ("review", len(vac["applicants"])))
+
+    def test_turning_them_down_early_keeps_the_vacancy_open(self):
+        w, name = self.one_applicant()
+        w.meetings.book_interview(name, "tomorrow 11:00")
+        [pid] = w.hr.vac.all()[0]["proposals"]
+        dec(w, pid, False)
+        self.assertEqual(w.hr.vac.all()[0]["status"], "open")
+        shortlist(w)
+        [vac] = w.hr.vac.all()
+        self.assertEqual(len(w.state.pending_proposals()), len(vac["applicants"]) - 1)
+
+
 class MeetingTests(unittest.TestCase):
     def test_held_in_a_thread_with_notes_decisions_and_promises(self):
         w, said, llm = world(memory_enabled=True)
@@ -78,8 +112,8 @@ class MeetingTests(unittest.TestCase):
         thread = f"{parent}~555"
         self.assertEqual({c for c, _, _ in said}, {thread})
         speakers = [a for _, a, _ in said if a]
-        self.assertEqual(speakers, ["nova", "vera"] * 4)  # 2 points, 4 messages each
-        self.assertIn("Engine budget", said[0][2])
+        self.assertEqual(speakers, ["nova", "vera"] * 4 + ["nova"])  # 2 points, 4 messages each, then the chair wraps up
+        self.assertTrue(any('Engine budget' in u for _, _, u in llm.calls))  # said by a person, in their own words
         self.assertIn("Delay the launch by a week", said[-1][2])
         self.assertNotIn("haunt", said[-1][2])
         self.assertIn("Delay the launch", " ".join(w.memory_lines("marcus") + w.memory_lines("*")))
@@ -95,11 +129,10 @@ class MeetingTests(unittest.TestCase):
         self.assertEqual(len(said), n)
 
     def test_your_agenda_is_used(self):
-        w, said, _ = world()
+        w, _, llm = world()
         book(w, agenda=["The coffee machine"])
         hold(w)
-        self.assertIn("1. The coffee machine", said[0][2])
-        self.assertNotIn("Engine budget", said[0][2])
+        self.assertTrue(any('The coffee machine' in u for _, _, u in llm.calls))  # said by a person, in their own words
 
     def test_the_boss_is_called_and_they_wait_then_start_anyway(self):
         w, said, _ = world(meeting_wait_minutes=5)
@@ -112,8 +145,8 @@ class MeetingTests(unittest.TestCase):
         w.say = spy
         book(w, boss=True)
         hold(w)
-        self.assertTrue(said[1][2].startswith("@Boss"))
-        self.assertGreaterEqual(t[2] - t[1], 300)
+        self.assertTrue(said[0][2].startswith("@Boss"))  # the chair opens by calling you in
+        self.assertGreaterEqual(t[1] - t[0], 300)
         self.assertTrue(any("Notes" in x for _, _, x in said))
 
     def test_boss_joins_is_answered_and_ends_it(self):
@@ -144,7 +177,7 @@ class MeetingTests(unittest.TestCase):
         w, said, _ = world()
         book(w, boss=True, others=())
         hold(w)
-        self.assertIn("you weren't there", said[-1][2])
+        self.assertIn("missed each other", said[-1][2])
         self.assertEqual(w.meetings.all()[-1]["status"], "done")
 
     def test_a_message_just_as_it_ends_is_still_answered(self):
@@ -176,7 +209,7 @@ class MeetingTests(unittest.TestCase):
             await w.drain()
             self.assertGreater(len(said), n)
         run(f())
-        self.assertEqual(sum(1 for _, a, _ in said if a), 8)
+        self.assertEqual(sum(1 for _, a, _ in said if a), 9)  # eight turns and the wrap-up
         self.assertIn("Notes", said[-1][2])
 
     def test_no_thread_possible_is_explained(self):
@@ -253,10 +286,10 @@ class NaturalTests(unittest.TestCase):
         self.assertEqual(w.start_thread.await_args.args[0], "dm-nova")
 
     def test_unclear_time_is_said(self):
-        w, said, _ = world()
+        w, _, llm = world()
         self.ask(w, "Sure. [[MEETING: whenever | x y z | @Nova | with boss]]")
         self.assertEqual(self.live(w), [])
-        self.assertIn("not planned", said[-1][2])
+        self.assertTrue(any('not planned' in u for _, _, u in llm.calls))  # said by a person, in their own words
 
     def test_change_it_by_talking(self):
         w, _, llm = world()
@@ -320,7 +353,7 @@ class InterviewTests(unittest.TestCase):
         self.assertEqual({ch for ch, _, _ in said}, {"dm-dana~555"})
         self.assertEqual({a for _, a, _ in said if a}, {"dana", "marcus", c["id"]})  # HR, the future manager and the applicant
         self.assertIn("Advice: **hire**", said[-1][2])
-        self.assertIn(f"Proposal #{c['proposal']}", said[-1][2])
+        self.assertIn("Shall we hire", said[-1][2])
         self.assertIn("Solid but was let go", w.transcript(w.s.channel("dm-dana")))
         self.assertEqual(w.state.proposal(c["proposal"])["status"], "pending")  # only you decide
 
@@ -378,14 +411,14 @@ class InterviewTests(unittest.TestCase):
         self.assertIn("meetings_enabled", w.meetings.book_interview("Quinn", "tomorrow 15:00"))
 
     def test_turned_down_before_it_started(self):
-        w, said, _ = with_shortlist()
+        w, said, llm = with_shortlist()
         c = w.meetings.candidates()[0]
         w.meetings.book_interview(c["name"], "in 10 minutes")
         dec(w, c["proposal"], False)
         said.clear()
         hold(w)
         self.assertEqual(len(said), 1)
-        self.assertIn("didn't happen", said[0][2])
+        self.assertTrue(any("didn't happen" in u for _, _, u in llm.calls))  # said by a person, in their own words
 
     def test_team_applicant_meets_the_supervisor(self):
         w, said, _ = world(notes=VERDICT, teams_enabled=True)

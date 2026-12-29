@@ -163,8 +163,8 @@ class Meetings:
         """A marker `a` wrote. Only a failure is reported: that it worked is what they just said themselves."""
         problem = self._request(a, ch, [x.strip() for x in marker.split("|")] + [""] * 4, own)
         if problem and not own:
-            await self.w.say(ch.id, None, f"↳ {problem}")
             self.state.add_message(ch.id, "system", "Calendar", "system", problem, False, ts=self.w.now())
+            self.w.tell(ch, a, problem)
 
     def _request(self, a: Agent, ch: Channel, parts: list[str], own: bool) -> str:
         verb, cal = parts[0].lower(), self.w.cal
@@ -299,6 +299,8 @@ class Meetings:
         if hr is None:
             return "There is no HR person in this company."
         c = self._candidate(ref)
+        if c is None and (pid := self.w.hr.vac.invite(ref)):
+            c = self._candidate(str(pid))
         if c is None:
             names = ", ".join(f"{x['name']} (#{x['proposal']})" for x in self.candidates())
             return f"Who do you mean? On the shortlist now: {names}." if names else "There is nobody on a shortlist to interview yet."
@@ -424,9 +426,6 @@ class Meetings:
         self.s.threads[key] = m["title"]
         m = self._set(m["id"], thread=key, opened=w.now(), plan=self._plan(m))
         names = ", ".join(f"{a.name} ({a.role})" for a in self.room(m)) + (f", {self.s.player_name}" if m["boss"] else "")
-        points = "\n".join(f"{i}. {p}" for i, p in enumerate(m["agenda"], 1))
-        head = f"📅 **{m['title'][:1].upper()}{m['title'][1:]}**\nPresent: {names}\n{points}"
-        await w.say(key, None, head[:1900])
         self.state.add_message(key, "system", "Meeting", "system", f"The meeting starts. Present: {names}. Agenda: {'; '.join(m['agenda'])}", False, ts=w.now())
         if m["boss"]:
             async with w.locks[key]:
@@ -634,14 +633,23 @@ class Meetings:
         d = await self._notes(m, said) if talked else {}
         self._set(m["id"], status="done")
         w.cal.finish(m["event"])
+        chair = next(iter(self.staff(m)), None)
         if not talked:
-            text = f"📅 '{m['title']}' didn't happen" + (": you weren't there." if no_show else ".")
+            text = f"'{m['title']}' didn't happen" + (": you weren't there." if no_show else ".")
+            said = "Looks like we missed each other. Shall we find another time?" if no_show else "We didn't get to it after all."
         elif not d:
-            text = f"📝 '{m['title']}' is over. Nobody took notes."
+            text = said = f"'{m['title']}' is over. Nobody took notes."
         else:
             text = self._interview_result(m, d) if m["guest"] else self._meeting_result(m, d)
-            w.mail.notes(next(iter(self.staff(m)), None), m["title"], text.split("\n", 1)[-1])
-        await w.say(m["thread"], None, text[:1900])
+            w.mail.notes(chair, m["title"], text.split("\n", 1)[-1], self.staff(m)[1:])
+            said = text
+            if w.mail.open:  # the notes come by mail; the chat only gets what a person would say on the way out
+                said = "Thanks, all. I'll send the notes by mail."
+                if m["guest"]:
+                    row = self.state.proposal(m["guest"]["proposal"])
+                    said = "The notes are in your mail." + (f" Shall we hire {m['guest']['name']}?" if row and row["status"] == "pending" else "")
+        if chair:
+            await w.say(m["thread"], chair, said[:1900])
         self.state.add_message(m["thread"], "system", "Meeting", "system", text, False, ts=w.now())
         if m["guest"] and d:  # HR and you go on talking about it in the ordinary private chat
             self.state.add_message(m["ch"], "system", "HR", "system", text, False, ts=w.now())
@@ -672,7 +680,7 @@ class Meetings:
 
     def _meeting_result(self, m: dict, d: dict) -> str:
         w, st = self.w, self.s.settings
-        out = [f"📝 **Notes: {m['title']}**", d["summary"]]
+        out = [f"**Notes: {m['title']}**", d["summary"]]
         decisions, still = _lines(d.get("decisions"), 4, 160), _lines(d.get("open"), 3, 140)
         if decisions:
             out += ["**Decided**", *(f"- {x}" for x in decisions)]
@@ -699,10 +707,10 @@ class Meetings:
         g, st = m["guest"], self.s.settings
         good, doubts = _lines(d.get("good"), 3, 130), _lines(d.get("doubts"), 3, 130)
         advice = d.get("advice") if d.get("advice") in ("hire", "unsure", "decline") else "unsure"
-        out = [f"📝 **Interview: {g['name']}, {g['role']}**", d["summary"], *(f"➕ {x}" for x in good), *(f"➖ {x}" for x in doubts), f"Advice: **{advice}**"]
+        out = [f"**Interview: {g['name']}, {g['role']}**", d["summary"], *(f"➕ {x}" for x in good), *(f"➖ {x}" for x in doubts), f"Advice: **{advice}**"]
         row = self.state.proposal(g["proposal"])
         if row is None or row["status"] != "pending":
-            return "\n".join([*out, f"Proposal #{g['proposal']} was already {row['status'] if row else 'gone'}."])
+            return "\n".join([*out, f"That one was already {row['status'] if row else 'gone'}."])
         p, summary = json.loads(row["payload"]), row["summary"]
         p["interview"] = d["summary"]
         try:
@@ -718,4 +726,4 @@ class Meetings:
         if st.memory_enabled:
             for a in self.staff(m):
                 self.state.add_memory(a.id, f"I interviewed {g['name']} for {g['role']}: {d['summary']}", 2, self.w.now())
-        return "\n".join([*out, f"Proposal #{row['id']} is yours to decide: just say yes or no."])
+        return "\n".join([*out, f"Shall we hire {g['name']}?"])

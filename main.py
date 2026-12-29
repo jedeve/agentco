@@ -1,4 +1,5 @@
-"""Run a company:  python main.py --scenario space_company
+"""Run a company (in Discord, or with CHAT=matrix in .env on your own Matrix server):
+  python main.py --scenario space_company
 Several at once:  python main.py --scenario space_company,pirate_radio
 Make a company:   python main.py --setup
 Wipe one company's saved history and start over: --scenario <company> --reset"""
@@ -17,7 +18,7 @@ HERE = Path(__file__).parent
 
 def main() -> int:
     load_dotenv(HERE / ".env")
-    p = argparse.ArgumentParser(description="AI company roleplay in Discord")
+    p = argparse.ArgumentParser(description="AI company roleplay in Discord or Matrix")
     p.add_argument("--scenario", default=os.getenv("SCENARIO", "space_company"), help="folder name under scenarios/, or several separated by commas")
     p.add_argument("--reset", action="store_true", help="delete this scenario's saved chat and stats first")
     p.add_argument("--check", action="store_true", help="validate the scenario and exit")
@@ -50,13 +51,16 @@ def main() -> int:
         return 0
 
     backend = os.getenv("LLM_BACKEND", "claude-cli")
-    need = ["DISCORD_TOKEN", "DISCORD_GUILD_ID"] + (["ANTHROPIC_API_KEY"] if backend == "api" else [])
+    chat = (os.getenv("CHAT") or "discord").strip().lower()
+    if chat not in ("discord", "matrix"):
+        print(f"CHAT in .env must be discord or matrix, not '{chat}'", file=sys.stderr)
+        return 2
+    need = (["DISCORD_TOKEN", "DISCORD_GUILD_ID"] if chat == "discord" else []) + (["ANTHROPIC_API_KEY"] if backend == "api" else [])
     missing = [k for k in need if not os.getenv(k)]
     if missing:
         print(f"Missing in .env: {', '.join(missing)} (see .env.example)", file=sys.stderr)
         return 2
 
-    from engine.discord_bot import CompanyBot
     from engine.llm import make_llm
     from engine.state import State
 
@@ -74,20 +78,29 @@ def main() -> int:
         if os.getenv("MAX_AGENT_STREAK"):
             scenario.settings.max_agent_streak = int(os.environ["MAX_AGENT_STREAK"])
     print(f"LLM backend: {backend}")
-    owner = os.getenv("OWNER_ID")
-    bot = CompanyBot(
-        [(s, State(str(HERE / "data" / f"{s.key}.db"))) for s in scenarios],
-        make_llm(backend, os.getenv("ANTHROPIC_API_KEY")),
-        guild_id=int(os.environ["DISCORD_GUILD_ID"]),
-        owner_id=int(owner) if owner else None,
-    )
+    companies = [(s, State(str(HERE / "data" / f"{s.key}.db"))) for s in scenarios]
+    llm = make_llm(backend, os.getenv("ANTHROPIC_API_KEY"))
+    if chat == "matrix":
+        from engine.matrix_api import Matrix, load_keys
+        from engine.matrix_bot import MatrixBot
+
+        keys = load_keys(Path(os.getenv("MATRIX_SECRETS") or HERE / "matrix" / "data" / "secrets.json"))
+        bot = MatrixBot(companies, llm, Matrix(os.getenv("MATRIX_HOMESERVER") or "http://synapse:8008", keys))
+    else:
+        from engine.discord_bot import CompanyBot
+
+        owner = os.getenv("OWNER_ID")
+        bot = CompanyBot(companies, llm, guild_id=int(os.environ["DISCORD_GUILD_ID"]), owner_id=int(owner) if owner else None)
     if (password := os.getenv("PC_PASSWORD", "").strip()):
         from engine.web import OfficePC
 
         bot.pc = OfficePC(bot, password, os.getenv("PC_BIND") or "127.0.0.1", int(os.getenv("PC_PORT") or 8765))
     else:
         print("The office PC is off (set PC_PASSWORD in .env to switch it on)")
-    bot.run(os.environ["DISCORD_TOKEN"], log_handler=None)
+    if chat == "matrix":
+        bot.run()
+    else:
+        bot.run(os.environ["DISCORD_TOKEN"], log_handler=None)
     return 0
 
 

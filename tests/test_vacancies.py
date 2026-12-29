@@ -62,7 +62,7 @@ class VacancyTests(unittest.TestCase):
         w.clock[0] = vac["arrivals"][0] + 1  # the first application is in
         go(w, w.hr.vac.step())
         self.assertEqual(len(w.hr.vac.get(1)["applicants"]), 1)
-        self.assertTrue(any("New application" in (t or "") for _, _, t in said))
+        self.assertEqual(said, [])  # no running commentary; HR comes with the shortlist
         self.assertEqual(w.state.pending_proposals(), [])  # still collecting
         shortlist(w)
         self.assertEqual(len(w.state.pending_proposals()), 3)

@@ -102,7 +102,8 @@ class AskTests(unittest.TestCase):
         w, said = self.ask("[[CHANNEL: books | Talking about books | social | juno, teo]]")
         self.assertEqual(ids(w, "books"), {"juno", "teo"})
         self.assertIn(("boardroom", "vera", "Setting it up."), said)
-        self.assertTrue(any(a is None and "Created #books" in t for _, a, t in said))
+        self.assertTrue(any("Created #books" in u for _, _, u in w.llm.calls))  # vera tells you, in her own words
+        self.assertFalse(any(a is None for _, a, _ in said))
         self.assertFalse(any("[[" in t for _, _, t in said))
 
     def test_a_character_cannot_rewrite_a_topic(self):

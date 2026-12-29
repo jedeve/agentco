@@ -1,5 +1,4 @@
 """The office PC's web server, over real HTTP on this machine."""
-import json
 import sys
 import unittest
 from pathlib import Path
@@ -43,7 +42,7 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         mid = self.w.mail.deliver(self.w.s.agent("vera"), "Secret", "x", file_name="a.docx", file_data=b"PK")
         for path in ("/api/state", f"/api/mail/{mid}/file"):
             self.assertEqual((await self.c.get(path)).status, 401)
-        for path in ("/api/mail", f"/api/mail/{mid}/delete", "/api/proposal/1", "/api/pause"):
+        for path in ("/api/mail", f"/api/mail/{mid}/delete", "/api/pause"):
             self.assertEqual((await self.c.post(path, json={})).status, 401)
         page = await self.c.get("/")
         self.assertEqual(page.status, 200)
@@ -116,18 +115,21 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await r.read(), r.headers["Content-Disposition"]), (b"PK1", "attachment; filename*=UTF-8''bud%22get%20%C3%A9.xlsx"))
         self.assertEqual((await self.c.get(f"/api/mail/{mid}/file?c=pirate_radio")).status, 404)
 
-    async def test_decide(self):
+    async def test_mail_to_several_and_not_before_the_chat_is_there(self):
         await self.login()
-        pid = self.w.state.add_proposal(self.w.now(), "raise", "teo", json.dumps({"agent_id": "teo", "pct": 5}), "Raise Teo")
-        self.assertEqual((await self.c.post(f"/api/proposal/{pid}", json={"approve": "yes"})).status, 400)
         self.pc.bot.is_ready = lambda: False
-        self.assertEqual((await self.c.post(f"/api/proposal/{pid}", json={"approve": True})).status, 503)
-        self.assertEqual(self.w.state.proposal(pid)["status"], "pending")
+        self.assertEqual((await self.c.post("/api/mail", json={"to": ["vera"], "body": "x"})).status, 503)
         self.pc.bot.is_ready = lambda: True
-        r = await self.c.post(f"/api/proposal/{pid}", json={"approve": True})
-        self.assertIn("Approved", (await r.json())["text"])
+        for bad in ({"to": [1], "body": "x"}, {"to": ["vera"], "cc": "teo", "body": "x"}):
+            self.assertEqual((await self.c.post("/api/mail", json=bad)).status, 400)
+        r = await self.c.post("/api/mail", json={"to": ["vera", "group:finance"], "cc": ["teo"], "body": "Budget?"})
+        self.assertEqual(r.status, 200)
         await self.w.drain()
-        self.assertEqual(self.w.state.proposal(pid)["status"], "approved")
+        d = await (await self.c.get("/api/state")).json()
+        self.assertIn("group:all", [g["id"] for g in d["groups"]])
+        sent = next(m for m in d["mails"] if m["direction"] == "out")
+        self.assertEqual([x["name"] for x in sent["to"]], ["Vera Okonkwo", "finance@"])
+        self.assertEqual([x["id"] for x in sent["cc"]], ["teo"])
 
     async def test_pause(self):
         await self.login()

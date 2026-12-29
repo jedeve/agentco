@@ -24,10 +24,11 @@ if TYPE_CHECKING:  # pragma: no cover
 log = logging.getLogger("agentco.hr")
 
 DAY = 86400
-HR_MODES = {"hr_post", "welcome", "paytalk", "farewell", "news", "teamnews"}
+HR_MODES = {"relay", "hr_post", "welcome", "paytalk", "farewell", "news", "teamnews"}
 
 # (weight, instruction) per mode, merged into World.LENGTHS
 HR_LENGTHS = {
+    "relay": [(1, "SHORT: one or two short sentences.")],
     "hr_post": [
         (45, "SHORT: two short sentences."),
         (45, "MEDIUM: three short sentences."),
@@ -68,7 +69,7 @@ ACTION_RULE = (
     "[[HR: teamhire | supervisor id | how many | what kind of people]] (people for a team; also a vacancy)  "
     "[[HR: teamcut | supervisor id | how many, or a team member's name | reason]]  [[HR: fire | person id | reason]]  [[HR: review | person id]]  "
     "[[HR: promote | person id | new role | raise percent or 0]]  [[HR: raise | person id | percent]]  "
-    "[[HR: interview | applicant's name or proposal number | when, like: tomorrow 10:00, in 20 minutes or now | with me or without me]] (someone on the shortlist; "
+    "[[HR: interview | applicant's name or proposal number | when, like: tomorrow 10:00, in 20 minutes or now | with me or without me]] (someone who applied, also before the vacancy closes; "
     "\"with me\" if the boss wants to be there themselves)  "
     "[[HR: approve | proposal number]]  [[HR: decline | proposal number]]. "
     "Add a marker ONLY when the boss's LAST message clearly asks for that. A question, a doubt or a 'maybe we should' is not a request: "
@@ -81,7 +82,7 @@ ACTION_RULE = (
 HR_RULES = (
     "HR RULES\n"
     "- You prepare things; only the boss decides. Hiring, firing, promotions, raises, perks and time off happen ONLY when the boss "
-    "runs /approve on a proposal. Never say something has been done unless a proposal was approved in the chat.\n"
+    "has said yes to it. Never say something has been done unless the boss agreed to it in the chat. Ask for that yes in ordinary words.\n"
     "- When the boss asks for one of these, you prepare a proposal; when they then say yes or no to it, it is carried out or dropped.\n"
     "- Nobody is hired out of thin air: every hire starts as a vacancy, applicants arrive over the following days, you present a "
     "shortlist, and the boss picks.\n"
@@ -256,6 +257,11 @@ class HRDesk:
     def task_text(self, a: Agent, mode: str, subject: str | None) -> str:
         from .world import MUST
 
+        if mode == "relay":
+            return (
+                f"Let the boss (or the channel) know the following, the way you would mention it to a colleague. Use only these facts, "
+                f"keep every name, day and time exact, and leave out list numbers and commands:\n{subject}{MUST}"
+            )
         if mode == "hr_post":
             return (
                 f"You are the HR person. Tell the right people the following in your own words, using ONLY the facts here "
@@ -326,10 +332,12 @@ class HRDesk:
         async with self.w.locks[ch.id]:
             said = None
             if not self.w.paused:
-                said = await self.w.speak(hr, ch, "hr_post", subject=f"{facts}\nIt is waiting for the boss's decision.")
+                said = await self.w.speak(hr, ch, "hr_post", subject=(
+                    f"{facts}\nIt needs the boss's decision: ask in your own words whether to go ahead, as you would in any chat "
+                    "(no proposal numbers, no commands)."))
             self.w.mail.proposals([pid], summary, said or "")
-            note = f"📋 **Proposal #{pid}**: {summary}\nSay yes or no here, or use `/approve {pid}` / `/decline {pid}`."
-            await self.w.say(ch.id, None, note)
+            if said is None:  # HR can't talk right now: don't let the question get lost
+                await self.w.say(ch.id, hr, f"{summary}. Shall I go ahead?")
             self.state.add_message(ch.id, "system", "HR", "system", f"Proposal #{pid} ({summary}) is waiting for the boss's decision.", False, ts=self.w.now())
 
     def resolve_pending(self, pid: int | None) -> tuple[int | None, str]:
@@ -646,7 +654,7 @@ class HRDesk:
         vac, err = self.vac.open("agent", role_text)
         if vac is None:
             return err
-        await self._announce_vacancy(vac)
+        self._remember_vacancy(vac)
         return f"HR is opening a vacancy: {self.vac.describe(vac)}. Applications come in over the next days; you will get a shortlist in #{self.dm().id}."
 
     async def cmd_teamhire(self, manager: str, count: int, role_text: str) -> str:
@@ -665,14 +673,12 @@ class HRDesk:
         vac, err = self.vac.open("team", role_text, m, count)
         if vac is None:
             return err
-        each = self.w.teams.pay(m)
-        await self._announce_vacancy(vac, f" Each would cost about {money(each)} a year ({money(each / 12)} a month).")
+        self._remember_vacancy(vac)
         return f"HR is opening a vacancy: {self.vac.describe(vac)}. You will get a shortlist in #{self.dm().id}."
 
-    async def _announce_vacancy(self, vac: dict, extra: str = "") -> None:
+    def _remember_vacancy(self, vac: dict) -> None:
         home = self.dm()
         if home:
-            await self.w.say(home.id, None, self.vac.opened_text(vac) + extra)
             self.state.add_message(home.id, "system", "HR", "system", f"Vacancy {self.vac.describe(vac)} was opened.", False, ts=self.w.now())
 
     def _do_teamhire(self, p: dict):
@@ -907,8 +913,13 @@ class HRDesk:
         )
         async with self.w.locks[ch.id]:
             if not self.w.paused:
-                await self.w.speak(hr, ch, "hr_post", subject=facts)
-            await self.w.say(ch.id, None, f"🗒️ **Review: {a.name}** {rv['rating']}/5, recommends {what}.")
+                said = await self.w.speak(hr, ch, "hr_post", subject=facts)
+            else:
+                said = None
+            if self.w.mail.open:  # the review itself goes on paper, like in any office
+                self.w.mail.deliver(hr, f"Review: {a.name}", facts.replace(" Your recommendation:", " My recommendation:"))
+            elif said is None:
+                await self.w.say(ch.id, hr, f"I reviewed {a.name}: {rv['rating']}/5. My recommendation is {what}.")
             self.state.add_message(ch.id, "system", "HR", "system", f"Review of {a.name}: {rv['rating']}/5, recommends {what}.", False, ts=self.w.now())
         rec = rv["rec"]
         if rec == "raise" and not self.pending_for("raise", a.id) and a.salary > 0:
@@ -1095,13 +1106,15 @@ class HRDesk:
         return "\n".join(lines)[:1990]
 
     # --- acting on what the boss says in normal chat -------------------------------------------
-    async def run_actions(self, ch: Channel, actions: list[str], waiting: set[int] | None = None) -> None:
+    async def run_actions(self, ch: Channel, actions: list[str], waiting: set[int] | None = None, by_mail: bool = False) -> list[str]:
         """Markers HR wrote at the end of a reply to the boss. Everything goes through the same checked code as the slash
         commands, and the outcome is stated by code (not by the model) in HR's private channel. `waiting`: the proposals that
-        were open when HR wrote the reply. Only those can be decided, so nothing is prepared and approved in one breath."""
+        were open when HR wrote the reply. Only those can be decided, so nothing is prepared and approved in one breath.
+        `by_mail`: the boss wrote by mail; what went wrong is returned for HR's answer instead of being said in the chat."""
         hr, home = self.agent, self.dm()
         if not (hr and home):
-            return
+            return []
+        problems: list[str] = []
         if waiting is None:
             waiting = {p["id"] for p in self.state.pending_proposals()}
         seen: set[str] = set()
@@ -1110,12 +1123,20 @@ class HRDesk:
             if key in seen:
                 continue
             seen.add(key)
-            result = await self._one_action(ch, [x.strip() for x in raw.split("|")], waiting)
+            last = max((p["id"] for p in self.state.pending_proposals()), default=0)
+            result = await self._one_action(ch, [x.strip() for x in raw.split("|")], waiting, by_mail)
             if result:
-                await self.w.say(home.id, None, f"↳ {result}")
+                # A prepared or settled matter is talked about by people; only what went wrong still needs saying.
+                smooth = result.startswith(("✅", "❌")) or any(p["id"] > last for p in self.state.pending_proposals())
+                if by_mail:
+                    if not smooth or "Could not carry out" in result:
+                        problems.append(result.removeprefix("✅ ").removeprefix("❌ "))
+                elif not smooth:
+                    self.w.tell(home, hr, result)
                 self.state.add_message(home.id, "system", "HR", "system", result, False, ts=self.w.now())
+        return problems
 
-    async def _one_action(self, ch: Channel, parts: list[str], waiting: set[int]) -> str:
+    async def _one_action(self, ch: Channel, parts: list[str], waiting: set[int], by_mail: bool = False) -> str:
         verb, args = parts[0].lower(), parts[1:] + [""] * 4
         if verb == "hire":
             return await self.cmd_hire(args[0])
@@ -1137,7 +1158,7 @@ class HRDesk:
         if verb == "interview":
             return self.w.meetings.book_interview(args[0], args[1], join="without" not in args[2].lower())
         if verb in ("approve", "decline"):
-            if ch.agent != (self.agent.id if self.agent else None):
+            if not by_mail and ch.agent != (self.agent.id if self.agent else None):
                 return f"Decisions are made in #{self.dm().id} (or with /approve and /decline), so I'm sure which proposal you mean."
             m = re.search(r"\d+", args[0])
             pid, err = self.resolve_pending(int(m.group()) if m else None)

@@ -75,7 +75,6 @@ class OfficePC:
         app.router.add_post("/api/mail", self._write)
         app.router.add_post("/api/mail/{id:[0-9]{1,15}}/{what:seen|delete}", self._mark)
         app.router.add_get("/api/mail/{id:[0-9]{1,15}}/file", self._file)
-        app.router.add_post("/api/proposal/{id:[0-9]{1,15}}", self._decide)
         app.router.add_post("/api/pause", self._pause)
         return app
 
@@ -165,6 +164,7 @@ class OfficePC:
             "out": [{"name": w.s.agent(i).name, "back": f"{datetime.fromtimestamp(w.absence(i)['until'], w.tz):%A}"} for i in sorted(w.absent_ids())],
             "people": [{"id": a.id, "name": a.name, "role": a.role} for a in w.s.agents],
             "calendar": self._calendar(w), "mails": w.mail.view(),
+            "groups": [{"id": f"group:{g}", "name": f"{g}@", "size": len(m)} for g, m in w.mail.groups().items()],
         })
 
     @staticmethod
@@ -196,8 +196,14 @@ class OfficePC:
         reply_to = d.get("reply_to")
         if reply_to is not None and (not isinstance(reply_to, int) or not 0 < reply_to < 10**15):
             raise web.HTTPBadRequest()
+        to, cc = d.get("to") or [], d.get("cc") or []
+        to = [to] if isinstance(to, str) else to
+        if not all(isinstance(x, list) and len(x) <= 50 and all(isinstance(i, str) for i in x) for x in (to, cc)):
+            raise web.HTTPBadRequest()
+        if not self.bot.is_ready():  # an answer can set things going in the chat
+            return self._no("The office isn't connected to the chat yet. Try again in a moment.", 503)
         try:
-            mid = w.mail.write(str(d.get("body") or ""), str(d.get("subject") or ""), str(d.get("to") or ""), reply_to)
+            mid = w.mail.write(str(d.get("body") or ""), str(d.get("subject") or ""), to, reply_to, cc)
         except ValueError as e:
             return self._no(str(e))
         return web.json_response({"id": mid})
@@ -214,14 +220,6 @@ class OfficePC:
         if found is None:
             raise web.HTTPNotFound()
         return web.Response(body=found[1], content_type="application/octet-stream", headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(found[0], safe='')}"})
-
-    async def _decide(self, request: web.Request) -> web.Response:
-        d, w = await self._json(request), self._world(request)
-        if not isinstance(d.get("approve"), bool):
-            raise web.HTTPBadRequest()
-        if not self.bot.is_ready():  # people react to a decision in Discord
-            return self._no("The office isn't connected to Discord yet. Try again in a moment.", 503)
-        return web.json_response({"text": w.hr.decide(int(request.match_info["id"]), d["approve"])})
 
     async def _pause(self, request: web.Request) -> web.Response:
         d, w = await self._json(request), self._world(request)

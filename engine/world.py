@@ -26,6 +26,7 @@ from .agenda import CAL_MODES, CAL_RE, CAL_RULE, DELIVER_LENGTHS, MEETING_LENGTH
 from .channels import CHANNEL_MODES, CHANNEL_RE, Channels
 from .feeds import Feeds
 from .mail import MAIL_RULES, VIA_CHAT_RULE, VIA_RE, Mail, via
+from .policy import POLICY_RE, Policy, clock
 from .meetings import MEETING_LENGTHS as LIVE_LENGTHS, MEETING_MODES, MEETING_RE, WRAP_RE, Meetings
 from .reactions import NOTE_RE, REACT_MODES, REACT_RE, Reactions
 from .rituals import RITUAL_RE, Rituals
@@ -57,7 +58,7 @@ DOC_OFFER_MODES = {"chatter", "react", "report", "group", "arc"}  # unprompted m
 
 RULES = """\
 RULES
-- You are texting coworkers in a Discord channel. Write like a real person in a work chat. Plain text only,
+- You are texting coworkers in a chat channel. Write like a real person in a work chat. Plain text only,
   except when you write a briefing as the LENGTH instruction allows (then short bullet points and **bold** labels are fine).
 - Message length varies a lot in real chat. Follow the LENGTH instruction given for this message exactly.
 - No asterisk actions or stage directions, no hashtags, and at most an occasional emoji. Outside briefings: no bullet lists or markdown.
@@ -127,6 +128,8 @@ class World:
         self.sleep = sleep
         self.send_file = send_file
         self.put_reaction = put_reaction
+        self.answering_later: defaultdict[str, int] = defaultdict(int)  # who still owes you an answer
+        self.own_reactions = False  # the front-end can react in a character's own name: put_reaction also gets who
         self.start_thread = start_thread
         self.news_fetch = news_fetch or self._default_news_fetch
         # Addresses that did not come from your own settings go through these; they refuse anything that isn't on the public internet.
@@ -173,6 +176,7 @@ class World:
         self.hr = HRDesk(self)
         self.social = Social(self)
         self.cal = Agenda(self)
+        self.policy = Policy(self)
         self.meetings = Meetings(self)
         self.teams = Teams(self)
         self.mail = Mail(self)
@@ -259,7 +263,40 @@ class World:
         return {a.id for a in self.s.agents if self.absence(a.id)}
 
     def present(self, members: list[Agent]) -> list[Agent]:
-        return [m for m in members if not self.absence(m.id) and not self.cal.in_meeting(m.id)]
+        here = [m for m in members if not self.absence(m.id) and not self.cal.in_meeting(m.id)]
+        if self.phase() == "work":  # with flexible hours, not everyone is in yet (or still there)
+            here = [m for m in here if self.at_work(m.id) is not False]
+        return here
+
+    def at_work(self, aid: str) -> bool | None:
+        """Within this person's own hours today? None when the company has no policy on hours."""
+        if not self.s.settings.time_of_day or not (hours := self.policy.hours_of(aid)):
+            return None
+        t = self.local_now()
+        return t.weekday() < 5 and not self.holiday_name(t.date()) and hours[0] <= t.hour + t.minute / 60 < hours[1]
+
+    def day_bounds(self) -> tuple[float, float]:
+        """When the first person comes in and the last one leaves."""
+        own = [h for a in self.s.agents if (h := self.policy.hours_of(a.id))]
+        return (min(h[0] for h in own), max(h[1] for h in own)) if own else self.s.settings.work_hours
+
+    def status_of(self, aid: str) -> tuple[str, str, str]:
+        """What the chat shows next to someone: ("online" | "away" | "offline", emoji, status text)."""
+        if (away := self.absence(aid)):
+            return ("offline", "🤒", "Off sick") if away["reason"] == "sick" else ("offline", "🌴", "On leave")
+        if self.cal.in_meeting(aid):
+            return "away", "🗓️", "In a meeting"
+        if (here := self.at_work(aid)) is not None and self.local_now().weekday() < 5 and not self.holiday_name(self.local_now().date()):
+            if here:
+                return "away" if self.answering_later[aid] else "online", "", ""
+            return "offline", "", ""  # when they come in or leave is their own business
+        phase = self.phase()
+        if phase == "weekend":
+            holiday = self.holiday_name(self.local_now().date())
+            return ("offline", "🎉", holiday) if holiday else ("offline", "🌙", "Weekend")
+        if phase == "night":
+            return "offline", "", ""
+        return "away" if phase == "evening" or self.answering_later[aid] else "online", "", ""
 
     # --- time of day --------------------------------------------------
     def local_now(self) -> datetime:
@@ -275,9 +312,9 @@ class World:
             return "weekend"
         h = t.hour + t.minute / 60
         lo, hi = st.work_hours
-        if lo <= h < hi:
+        if lo <= h < hi or any(self.at_work(a.id) for a in self.s.agents):
             return "work"
-        return "evening" if hi <= h < hi + 3 else "night"
+        return "evening" if hi <= h < self.day_bounds()[1] + 3 else "night"
 
     # --- routing ------------------------------------------------------
     @staticmethod
@@ -494,7 +531,17 @@ class World:
                 time_lines.append(label + ", ".join(names) + ".")
         if mode not in MEETING_MODES:  # those are said in the meeting itself
             time_lines += self.cal.time_lines(a)
+        if phase == "work" and self.at_work(a.id) is False:
+            start, end = self.policy.hours_of(a.id)
+            early = t.hour + t.minute / 60 < start
+            time_lines.append(f"You are not at work yet: you start at {clock(start)} today." if early else f"You finished work for today at {clock(end)}.")
+        elif (own := self.policy.hours_of(a.id)):
+            time_lines.append(f"Your own hours today: {clock(own[0])} to {clock(own[1])}.")
         parts.append("TIME\n" + "\n".join(time_lines))
+        if (agreed := self.policy.prompt_section()):
+            parts.append(agreed)
+        if mode in BOSS_MODES and (keeper := self.policy.rule(a)):
+            parts.append(keeper)
         if off_duty:
             if (lives := self.social_memories()):
                 parts.append("WHAT COLLEAGUES TOLD ABOUT THEIR OWN LIVES (mention only when relevant)\n" + "\n".join(f"- {x}" for x in lives))
@@ -970,6 +1017,8 @@ class World:
         text = self.clean(raw, a)
         hr_actions = ACTION_RE.findall(text) if mode in BOSS_MODES and a.hr else []  # markers only count from HR, answering the boss
         text = ACTION_RE.sub("", text)
+        policies = POLICY_RE.findall(text)[:3] if mode in BOSS_MODES and self.policy.keeper(a) else []
+        text = POLICY_RE.sub("", text)
         chan_requests = CHANNEL_RE.findall(text) if mode in CHANNEL_MODES else []
         text = CHANNEL_RE.sub("", text)
         ritual_requests = RITUAL_RE.findall(text) if mode in CHANNEL_MODES and self.s.settings.rituals_enabled else []
@@ -1010,7 +1059,7 @@ class World:
                 ("Let me dig it out of the files." if doc_kind == "external" else "Give me a minute, I'll put it together.")
                 if mode in BOSS_MODES else ("This just came in, have a look." if doc_kind == "external" else "Here, thought you'd want to see this.")
             )
-        if (hr_actions or chan_requests or ritual_requests or meeting) and not text.strip():
+        if (hr_actions or policies or chan_requests or ritual_requests or meeting) and not text.strip():
             text = "On it."
         if (share or link) and not text:
             text = "👀"
@@ -1037,7 +1086,7 @@ class World:
         ref = await self.say(ch.id, a, shown, waited=max(0.0, self.now() - started))
         self.reactions.posted(ch, ref, self.state.add_message(ch.id, a.id, a.name, a.role, noted, True, ts=self.now()), a.id)
         if share and not link and mode in BOSS_MODES:
-            await self.say(ch.id, None, f"↳ No fitting {share.group(1).lower()} found.")
+            self.tell(ch, a, f"You wanted to show a {share.group(1).lower()}, but you couldn't find a fitting one.")
         if sheet_request and self.send_file and self.s.settings.sheets_enabled:
             self.schedule(self._share_sheet(a, ch, sheet_request, where))
         if meeting:
@@ -1056,6 +1105,8 @@ class World:
             self.schedule(self._channel_requests(a, ch, chan_requests, ritual_requests))
         if hr_actions:
             self.schedule(self.hr.run_actions(ch, hr_actions, waiting))
+        if policies:
+            self.schedule(self.policy.run_requests(ch, policies))
         if mode not in NO_FOLLOWUP_MODES:
             await self._followup(a, ch, text, depth)
             self.teams.after_manager_spoke(a, ch, text)
@@ -1064,7 +1115,18 @@ class World:
     async def _channel_requests(self, a: Agent, ch: Channel, channels: list[str], rituals: list[str]) -> None:
         """The channel first: a ritual asked for in the same breath belongs in it (and replaces one the model would think of)."""
         await self.chans.run(a, ch, channels, ritual=not rituals)
-        await self.rituals.run_requests(ch, rituals)
+        await self.rituals.run_requests(a, ch, rituals)
+
+    def tell(self, ch: Channel, a: Agent | None, facts: str) -> None:
+        """Something the app has to let you know comes from a person, in their own words (never as a notice of its own)."""
+        if a is not None:
+            self.schedule(self._tell(ch, a, facts))
+
+    async def _tell(self, ch: Channel, a: Agent, facts: str) -> None:
+        async with self.locks[ch.id]:
+            if await self.speak(a, ch, "relay", subject=facts) is None:  # they can't right now: the bare facts, still from them
+                await self.say(ch.id, a, facts)
+                self.state.add_message(ch.id, a.id, a.name, a.role, facts, True, ts=self.now())
 
     async def _followup(self, speaker: Agent, ch: Channel, text: str, depth: int) -> None:
         """If a colleague was addressed with @handle, they usually answer (bounded chain)."""
@@ -1080,18 +1142,26 @@ class World:
         return not ch.private and not self.absence(a.id) and self.rng.random() < chance
 
     async def _callback(self, a: Agent, ch: Channel, responders: list[Agent], addressed: bool) -> None:
-        await self.sleep(self.rng.uniform(*self.s.settings.callback_delay_seconds))
-        if self.paused:
-            return
-        async with self.locks[ch.id]:
-            await self._answer(a, ch, "callback", responders, addressed)
+        self.answering_later[a.id] += 1  # shows as away until the answer is there
+        try:
+            await self.sleep(self.rng.uniform(*self.s.settings.callback_delay_seconds))
+            if self.paused:
+                return
+            async with self.locks[ch.id]:
+                await self._answer(a, ch, "callback", responders, addressed)
+        finally:
+            self.answering_later[a.id] -= 1
 
     async def _late_reply(self, a: Agent, ch: Channel, delay: float, responders: list[Agent], addressed: bool) -> None:
-        await self.sleep(delay)
-        if self.paused:
-            return
-        async with self.locks[ch.id]:
-            await self._answer(a, ch, "reply", responders, addressed)
+        self.answering_later[a.id] += 1  # shows as away until the answer is there
+        try:
+            await self.sleep(delay)
+            if self.paused:
+                return
+            async with self.locks[ch.id]:
+                await self._answer(a, ch, "reply", responders, addressed)
+        finally:
+            self.answering_later[a.id] -= 1
 
     async def _answer(self, a: Agent, ch: Channel, mode: str, responders: list[Agent], addressed: bool) -> None:
         """The real answer to the boss, now or later. A message meant for everyone then opens the floor: a few colleagues
@@ -1119,9 +1189,9 @@ class World:
             self.state.add_message(channel_id, "system", "Thread", "system", f"The boss opened a thread on this message. {starter}", False, ts=self.now())
 
     async def on_boss_message(self, channel_id: str, text: str, to: str | None = None, quote: str = "",
-                              images: list[tuple[str, bytes]] | None = None, ref: int | None = None) -> None:
-        """`to`: whose message you used Discord's Reply on (they count as addressed); `quote`: what that message said;
-        `images`: (media type, data) of the pictures you attached; `ref`: the message's id in Discord."""
+                              images: list[tuple[str, bytes]] | None = None, ref: int | str | None = None) -> None:
+        """`to`: whose message you used the chat's Reply on (they count as addressed); `quote`: what that message said;
+        `images`: (media type, data) of the pictures you attached; `ref`: the message's id in the chat."""
         ch = self.s.channel(channel_id)
         if not ch:
             return
@@ -1354,7 +1424,7 @@ class World:
             return False
         t = self.local_now()
         h = t.hour + t.minute / 60
-        lo, hi = st.work_hours
+        lo, hi = self.day_bounds()
         for kind, due in (("greeting", h < lo + 1.5), ("signoff", h >= hi - 1)):
             key = f"{kind}:{t.date().isoformat()}"
             if not due or self.state.get(key) is not None:

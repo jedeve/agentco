@@ -220,8 +220,9 @@ function drawMail(body) {
     body.append(
       el("div", { class: "tools" },
         el("button", { class: "plain back", onclick: () => pick(null) }, "Back"),
-        el("button", { class: "primary", onclick: () => write({ to: "", subject: "", body: "" }) }, "Write mail"),
+        el("button", { class: "primary", onclick: () => write({ to: [], cc: [], subject: "", body: "" }) }, "Write mail"),
         el("button", { class: "plain", id: "do-reply", onclick: reply }, "Reply"),
+        el("button", { class: "plain", id: "do-reply-all", onclick: replyAll }, "Reply all"),
         el("button", { class: "plain", id: "do-forward", onclick: forward }, "Forward"),
         el("button", { class: "plain", id: "do-delete", onclick: remove }, "Delete")),
       el("p", { class: "notice", id: "notice", hidden: "" }),
@@ -240,13 +241,14 @@ function drawMail(body) {
     const scroll = $("list").scrollTop;
     $("list").replaceChildren(...(mails.length ? mails.map((m) => el("button", { class: "item" + (m.seen ? "" : " new"), "data-mail": m.id, "aria-current": String(m.id === current), onclick: () => pick(m.id) },
       face(m.name),
-      el("div", {}, el("div", { class: "top" }, el("span", {}, m.name), el("time", {}, shortTime(m.ts))), el("div", { class: "sub" }, m.subject)))) :
+      el("div", {}, el("div", { class: "top" }, el("span", {}, m.direction === "out" ? names(m.to) : m.name), el("time", {}, shortTime(m.ts))), el("div", { class: "sub" }, m.subject)))) :
       [el("p", { class: "empty" }, folder === "in" ? "No mail yet. HR proposals and meeting notes will arrive here, and people write to you when something comes up. Files you ask for by mail come here too." : "You haven't sent anything yet.")]));
     $("list").scrollTop = scroll;
     if (focused) $("list").querySelector(`[data-mail="${focused}"]`)?.focus();
   }
   const mail = mails.find((m) => m.id === current);
   $("do-reply").disabled = !mail?.answerable;
+  $("do-reply-all").disabled = !mail?.answerable || others(mail).length < 2;
   $("do-forward").disabled = $("do-delete").disabled = !mail;
   const earlier = mail ? data.mails.filter((m) => m.thread === mail.thread && m.id < mail.id) : [];
   if (changed("mail-read", [mail, earlier.map((m) => m.id)])) {
@@ -261,14 +263,15 @@ function readMail(m, earlier) {
   const mine = m.direction === "out";
   return [
     el("h3", {}, m.subject),
-    el("div", { class: "from" }, face(m.name), el("div", {}, el("strong", {}, (mine ? "To " : "") + m.name), el("small", {}, [m.role, longTime(m.ts)].filter(Boolean).join(", ")))),
+    el("div", { class: "from" }, face(m.name), el("div", {}, el("strong", {}, mine ? "To " + names(m.to) : m.name),
+      el("small", {}, [!mine && m.role, longTime(m.ts)].filter(Boolean).join(", ")),
+      !mine && (m.to.length > 1 || m.cc.length > 0) && el("small", {}, "To " + names(m.to)),
+      m.cc.length > 0 && el("small", {}, "CC " + names(m.cc)))),
     el("div", { class: "text" }, m.body),
     m.file && el("a", { class: "file", href: `/api/mail/${m.id}/file?c=${encodeURIComponent(data.key)}` }, "Download " + m.file),
-    m.waiting && el("p", { class: "hint" }, m.back ? `${m.name} is out and answers after coming back on ${m.back}.` : "No answer yet."),
+    m.waiting && el("p", { class: "hint" }, m.back ? `${m.away} is out and answers after coming back on ${m.back}.` : "No answer yet."),
     ...m.asks.map((p) => el("div", { class: "ask" }, el("strong", {}, p.summary),
-      p.status === "pending"
-        ? el("div", {}, el("button", { class: "primary", onclick: (e) => decide(e, p.id, true) }, "Approve"), el("button", { class: "plain", onclick: (e) => decide(e, p.id, false) }, "Decline"))
-        : el("span", {}, p.status === "approved" ? "You approved this." : "This was declined."))),
+      el("span", {}, p.status === "pending" ? "Waiting for your answer. Reply to this mail." : p.status === "approved" ? "You approved this." : "This was declined."))),
     ...earlier.map((x) => el("div", { class: "earlier" }, el("strong", {}, x.direction === "out" ? "You" : x.name), ", " + longTime(x.ts), el("div", { class: "text" }, x.body))),
   ].filter(Boolean);
 }
@@ -282,14 +285,6 @@ function pick(id) {
   draw();
 }
 const selected = () => data.mails.find((m) => m.id === current);
-async function decide(event, id, approve) {
-  for (const b of event.target.parentNode.children) b.disabled = true;
-  const done = await attempt(() => call(`/api/proposal/${id}`, { approve }));
-  if (done) toast(done.text);
-  delete drawn["mail-read"]; // the buttons come back if it failed
-  await attempt(refresh);
-  draw();
-}
 async function remove() {
   const id = current;
   if (await attempt(() => call(`/api/mail/${id}/delete`, {}))) {
@@ -297,14 +292,25 @@ async function remove() {
     await attempt(refresh);
   }
 }
+const names = (list) => list.map((x) => (x.id === "player" ? "you" : x.name)).join(", ");
+// Everyone on a mail apart from yourself: the sender first.
+const others = (m) => [...(m.direction === "in" ? [{ id: m.person, name: m.name }] : []), ...m.to, ...m.cc].filter((x) => x.id !== "player");
+function answer(m, to, cc) {
+  write({ reply_to: m.id, to, cc, subject: /^re:/i.test(m.subject) ? m.subject : "Re: " + m.subject, body: "" });
+}
 function reply() {
   const m = selected();
-  write({ reply_to: m.id, name: m.name, subject: /^re:/i.test(m.subject) ? m.subject : "Re: " + m.subject, body: "" });
+  answer(m, m.direction === "in" ? [{ id: m.person, name: m.name }] : [...m.to], []);
+}
+function replyAll() {
+  const m = selected();
+  if (m.direction === "out") answer(m, [...m.to], [...m.cc]);
+  else answer(m, [{ id: m.person, name: m.name }], [...m.to, ...m.cc].filter((x) => x.id !== "player"));
 }
 function forward() {
   const m = selected();
   const who = m.direction === "out" ? data.boss : m.name;
-  write({ to: "", subject: "Fwd: " + m.subject, body: `\n\n--- Forwarded mail from ${who}, ${longTime(m.ts)} ---\n${m.file ? `(attached: ${m.file})\n` : ""}${m.body}` });
+  write({ to: [], cc: [], subject: "Fwd: " + m.subject, body: `\n\n--- Forwarded mail from ${who}, ${longTime(m.ts)} ---\n${m.file ? `(attached: ${m.file})\n` : ""}${m.body}` });
 }
 
 // --- writing
@@ -320,27 +326,49 @@ function write(next) {
   $(draft.reply_to ? "write-body" : "write-to").focus();
   $("write-body").setSelectionRange(0, 0);
 }
+// A line of addresses: the chosen ones as buttons that remove them, and a list to add more.
+function addresses(key) {
+  const box = el("div", { class: "addresses" });
+  const fill = (focus) => {
+    const chosen = draft[key];
+    const taken = new Set([...draft.to, ...draft.cc].map((x) => x.id));
+    const option = (x, text) => !taken.has(x.id) && el("option", { value: x.id }, text);
+    const select = el("select", { id: "write-" + key, onchange: () => {
+      const found = [...data.groups, ...data.people].find((x) => x.id === select.value);
+      if (found) { chosen.push({ id: found.id, name: found.name }); fill(true); }
+    } },
+    el("option", { value: "" }, chosen.length ? "Add more" : "Choose someone"),
+    el("optgroup", { label: "Groups" }, ...data.groups.map((g) => option(g, `${g.name} (${g.size})`))),
+    el("optgroup", { label: "People" }, ...data.people.map((p) => option(p, `${p.name}, ${p.role}`))));
+    box.replaceChildren(...chosen.map((x, i) => el("button", { type: "button", class: "chip", "aria-label": `Remove ${x.name}`, onclick: () => { chosen.splice(i, 1); for (const k of ["to", "cc"]) lines[k](); } }, x.name + " \u00d7")), select);
+    if (focus) { lines[key === "to" ? "cc" : "to"](); $("write-" + key)?.focus(); }
+  };
+  lines[key] = () => fill(false);
+  return box;
+}
+const lines = {}; // redraws each address line
 function drawWrite(body) {
-  if (!draft) { draft = { to: "", subject: "", body: "" }; }
+  if (!draft) { draft = { to: [], cc: [], subject: "", body: "" }; }
   if (!changed("write", true)) return; // never redraw while you type
-  const to = draft.reply_to
-    ? el("input", { id: "write-to", value: draft.name, readonly: "" })
-    : el("select", { id: "write-to", required: "" }, el("option", { value: "" }, "Choose someone"), ...data.people.map((p) => el("option", { value: p.id }, `${p.name}, ${p.role}`)));
+  const to = addresses("to"), cc = addresses("cc");
   const text = el("textarea", { id: "write-body", required: "", maxlength: 5000 });
   text.value = draft.body;
   body.replaceChildren(el("form", { class: "form", onsubmit: send },
     el("label", { for: "write-to" }, "To"), to,
+    el("label", { for: "write-cc" }, "CC"), cc,
     el("label", { for: "write-subject" }, "Subject"), el("input", { id: "write-subject", value: draft.subject, maxlength: 150 }),
     el("label", { for: "write-body" }, "Message"), text,
     el("p", { class: "error", id: "write-error", role: "alert" }),
-    el("button", { class: "primary" }, "Send")));
+    el("button", { class: "primary", id: "write-send" }, "Send")));
+  lines.to();
+  lines.cc();
 }
 async function send(event) {
   event.preventDefault();
-  const button = event.target.querySelector("button");
-  const mail = { subject: $("write-subject").value, body: $("write-body").value };
+  const button = $("write-send");
+  const mail = { subject: $("write-subject").value, body: $("write-body").value, to: draft.to.map((x) => x.id), cc: draft.cc.map((x) => x.id) };
   if (draft.reply_to) mail.reply_to = draft.reply_to;
-  else mail.to = $("write-to").value;
+  if (!mail.to.length) { $("write-error").textContent = "Choose who it is for."; return; }
   button.disabled = true;
   try {
     await call("/api/mail", mail);

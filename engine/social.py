@@ -452,9 +452,10 @@ class Social:
                 votes[who] = (choice, re.sub(r"\s+", " ", str(v.get("why", ""))).strip()[:120])
         if not votes:
             return "Nobody voted. Try rephrasing the question."
-        header = f"📊 **Poll:** {question}\n" + "\n".join(f"**{LETTERS[i]}** {o}" for i, o in enumerate(options))
+        host = next((a for a in voters if a.name == caller), voters[0])  # whoever called it puts it up
+        header = f"**Poll:** {question}\n" + "\n".join(f"**{LETTERS[i]}** {o}" for i, o in enumerate(options))
         async with w.locks[ch.id]:
-            await w.say(ch.id, None, header)
+            await w.say(ch.id, host, header)
             w.state.add_message(ch.id, "system", "Poll", "system", f"{caller or 'The boss'} called a poll: {question} Options: {'; '.join(options)}", False, ts=w.now())
             for a in voters:
                 if a.id not in votes:
@@ -470,10 +471,10 @@ class Social:
             if out is not None:
                 out["winners"] = winners
             result = (
-                "🏆 " + (f"**{winners[0]}** wins" if len(winners) == 1 else "It's a tie between " + " and ".join(f"**{x}**" for x in winners))
+                (f"**{winners[0]}** wins" if len(winners) == 1 else "It's a tie between " + " and ".join(f"**{x}**" for x in winners))
                 + "  (" + ", ".join(f"{LETTERS[i]} {n}" for i, n in enumerate(tally)) + f"; {len(votes)} of {len(voters)} voted)"
             )
-            await w.say(ch.id, None, result)
+            await w.say(ch.id, host, result)
             w.state.add_message(ch.id, "system", "Poll", "system", f"Poll result: {question} -> {result}", False, ts=w.now())
             if st.memory_enabled:
                 w.state.add_memory("*", f"Poll '{question}': {', '.join(winners)} {'won' if len(winners) == 1 else 'tied'}", 1, w.now())

@@ -19,7 +19,7 @@ from .language import is_english, rule
 from .scenario import Agent, ScenarioError, Settings, load_scenario
 from .sheets import slug
 
-SYSTEM = "You design a fictional company for a workplace roleplay in Discord. Output ONLY a JSON object, no prose."
+SYSTEM = "You design a fictional company for a workplace roleplay in a team chat. Output ONLY a JSON object, no prose."
 MIN_PEOPLE, MAX_PEOPLE = 3, 10
 
 
@@ -76,6 +76,8 @@ def ask_env(path: Path) -> dict:
         else ("CLAUDE_CODE_OAUTH_TOKEN", "Claude token from `claude setup-token` (hidden)", None, "", True),
         ("TZ", "Your time zone, for work hours and holidays (like Europe/Amsterdam)", valid_tz, "I don't know that one. It looks like Europe/Amsterdam or America/New_York.", False),
     ]
+    if have.get("CHAT", "").lower() == "matrix":  # matrix/setup.py makes its keys
+        questions = [q for q in questions if q[0] not in ("DISCORD_TOKEN", "DISCORD_GUILD_ID", "OWNER_ID")]
     missing = [q for q in questions if not have.get(q[0])]
     if missing:
         print("\nA few settings are missing in .env. Press Enter to skip one.")

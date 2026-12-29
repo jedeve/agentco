@@ -184,6 +184,93 @@ class ArrivalTests(unittest.TestCase):
         self.assertEqual([m["subject"] for m in inbox(w)], ["Raise Teo by 5%"])
 
 
+class SeveralPeopleTests(unittest.TestCase):
+    def test_to_two_people_the_second_may_stay_quiet(self):
+        def reply(model, system, user):
+            return "PASS" if "someone has already answered" in user else "On it."
+        w, _, llm = make(reply=reply)
+        mid = write(w, to=["vera", "teo"], body="Who checks the pad?")
+        [m] = inbox(w)
+        self.assertEqual(m["person"], "vera")
+        self.assertEqual(json.loads(m["cc_ids"]), ["teo"])  # reply to all
+        self.assertEqual(len(llm.calls), 2)
+        self.assertIn("To: Vera Okonkwo, Teo Lindqvist", llm.calls[0][2])
+        row = w.state.mail(mid)
+        self.assertEqual((row["due"], row["pending"]), (None, "[]"))
+
+    def test_a_group_is_answered_by_a_few(self):
+        w, _, llm = make(group_max_answers=2)
+        write(w, to="group:all", body="Any news?")
+        self.assertEqual((len(llm.calls), len(inbox(w))), (2, 2))
+        self.assertIn("all@", llm.calls[0][2])
+
+    def test_cc_only_answers_when_named(self):
+        w, _, _ = make()
+        write(w, to="vera", cc=["teo"], body="Please plan the test.")
+        self.assertEqual([m["person"] for m in inbox(w)], ["vera"])
+        w, _, _ = make()
+        write(w, to="vera", cc=["teo"], body="Please plan the test with Teo.")
+        self.assertEqual({m["person"] for m in inbox(w)}, {"vera", "teo"})
+
+    def test_someone_out_does_not_hold_up_the_others(self):
+        w, _, _ = make()
+        back = w.now() + 86400
+        w.state.put("absent:vera", json.dumps({"until": back, "reason": "sick"}))
+        mid = write(w, to=["vera", "teo"], body="Hello?")
+        self.assertEqual([m["person"] for m in inbox(w)], ["teo"])
+        self.assertEqual((w.state.mail(mid)["due"], w.state.mail(mid)["pending"]), (back, '["vera"]'))
+
+    def test_people_only_read_what_they_were_on(self):
+        w, _, llm = make(reply="Noted.")
+        write(w, to="vera", body="Secret about pay.")
+        write(w, reply_to=inbox(w)[0]["id"], to="teo", body="Can you help?")
+        self.assertNotIn("Secret about pay", llm.calls[-1][2])
+
+    def test_a_colleague_added_to_a_reply_to_someone_outside(self):
+        w, _, _ = make()
+        mid = w.mail.deliver(None, "Invoice", "Please pay.", name="Halden")
+        sent = write(w, reply_to=mid, to=["", "marcus"], body="Marcus will look.")
+        self.assertEqual(json.loads(w.state.mail(sent)["to_ids"]), ["", "marcus"])
+        self.assertEqual({m["name"] for m in inbox(w)[:2]}, {"Halden", "Marcus Hale"})
+
+    def test_staff_can_mail_several(self):
+        w, _, _ = make(reply='{"subject": "Valve", "body": "It sticks.", "to": ["teo"], "cc": ["finance@", "ghost"]}', mail_chance=1.0)
+        w.mail.open = True
+        self.assertTrue(run(w.mail.idea()))
+        [m] = w.mail.view()
+        self.assertEqual([x["id"] for x in m["to"]][0], "player")
+        self.assertEqual([x["id"] for x in m["cc"] if x["id"].startswith("group")], ["group:finance"])
+
+
+class DecideByMailTests(unittest.TestCase):
+    def proposal(self, answer, **settings):
+        w, said, llm = make(reply=lambda model, system, user: answer if "THE MAILS SO FAR" in user else "Teo earned this.", **settings)
+
+        async def go():
+            await w.hr.cmd_raise("teo", 5)
+            await w.drain()
+        run(go())
+        [m] = inbox(w)
+        return w, llm, m, json.loads(m["proposals"])[0]
+
+    def test_yes_by_mail(self):
+        for dm in (True, False):
+            w, llm, m, pid = self.proposal("Done, I'll tell Teo. [[HR: approve | 1]]", dm_channels=dm)
+            write(w, reply_to=m["id"], body="Yes, go ahead.")
+            self.assertEqual(w.state.proposal(pid)["status"], "approved")
+            self.assertEqual(inbox(w)[0]["body"], "Done, I'll tell Teo.")
+
+    def test_a_question_decides_nothing(self):
+        w, _, m, pid = self.proposal("It is within the band.")
+        write(w, reply_to=m["id"], body="Is that a lot?")
+        self.assertEqual(w.state.proposal(pid)["status"], "pending")
+
+    def test_only_hr_can_decide(self):
+        w, _, _, pid = self.proposal("Sure. [[HR: approve | 1]]")
+        write(w, to="vera", body="Yes, go ahead.")
+        self.assertEqual(w.state.proposal(pid)["status"], "pending")
+
+
 class IdeaTests(unittest.TestCase):
     def make(self, reply, **kw):
         w, said, llm = make(reply=reply, **{"mail_chance": 1.0, **kw})

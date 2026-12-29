@@ -1,0 +1,305 @@
+"""The Matrix layer, with a stand-in for the server (no connection is made)."""
+import asyncio
+import json
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import ANY, AsyncMock
+from urllib.parse import unquote
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from engine.matrix_api import Matrix, MatrixError  # noqa: E402
+from engine.matrix_bot import MatrixBot, formatted  # noqa: E402
+from engine.scenario import load_scenario  # noqa: E402
+from engine.state import State  # noqa: E402
+from test_world import FakeLLM, run  # noqa: E402
+
+KEYS = {"as_token": "a", "hs_token": "h", "registration": "r", "boss_password": "p", "server_name": "test"}
+BOSS = "@boss:test"
+NOVA = "@ac_space_company.nova:test"
+
+
+class FakeServer(Matrix):
+    """Rooms, members, profiles and what was sent, in memory."""
+
+    def __init__(self):
+        super().__init__("http://nowhere", KEYS)
+        self.members, self.aliases, self.profiles, self.state, self.sent, self.events = {}, {}, {}, {}, [], {}
+
+    async def register(self, localpart):
+        self.profiles.setdefault(self.uid(localpart), {"avatar_url": "mxc://test/x"})
+
+    async def alias(self, alias):
+        return self.aliases.get(alias)
+
+    async def upload(self, sender, filename, data, mime):
+        return "mxc://test/file"
+
+    async def send(self, room, sender, content, kind="m.room.message"):
+        assert sender in self.members[room], f"{sender} is not in {room}"
+        self.sent.append((room, sender, content, kind))
+        return f"$e{len(self.sent)}"
+
+    async def request(self, method, path, body=None, as_user=None, **kw):
+        parts = [unquote(p) for p in path.split("/")][4:]
+        if parts[0] == "createRoom":
+            room = f"!{len(self.members)}:test"
+            self.members[room] = {as_user}
+            if "room_alias_name" in body:
+                self.aliases[f"#{body['room_alias_name']}:test"] = room
+            return {"room_id": room}
+        if parts[0] == "profile":
+            if method == "PUT":
+                self.profiles[parts[1]].update(body)
+            return self.profiles[parts[1]]
+        if parts[0] == "join":
+            self.members[parts[1]].add(as_user)
+        elif parts[0] == "rooms":
+            room, what = parts[1], parts[2]
+            if what == "joined_members":
+                return {"joined": {u: {} for u in self.members[room]}}
+            if what == "leave":
+                self.members[room].discard(as_user)
+            elif what == "event":
+                return self.events[parts[3]]
+            elif what == "state":
+                key = (room, "/".join(parts[3:]))
+                if method == "PUT":
+                    self.state[key] = body
+                elif key not in self.state:
+                    raise MatrixError(404, {"errcode": "M_NOT_FOUND"})
+                return self.state[key]
+        elif parts[0] == "user":
+            if method == "GET" and "direct" not in self.state:
+                raise MatrixError(404, {"errcode": "M_NOT_FOUND"})
+            if method == "PUT":
+                self.state["direct"] = body
+            return self.state["direct"]
+        return {}
+
+
+def bot(keys=("space_company",), opened=True):
+    async def build():
+        mx = FakeServer()
+        b = MatrixBot([(load_scenario(ROOT / "scenarios" / k), State()) for k in keys], FakeLLM(), mx)
+        for o in b.offices:
+            o.world.wait_plan = lambda *a: (0, 0)
+            o.chatter_loop = AsyncMock()
+            o.status_loop = AsyncMock()
+            if opened:
+                await o.open()
+        b._ready.set()
+        return b
+    return run(build())
+
+
+def event(office, channel, body, **content):
+    return {"type": "m.room.message", "sender": BOSS, "room_id": office.rooms[channel], "event_id": "$boss",
+            "origin_server_ts": time.time() * 1000, "content": {"msgtype": "m.text", "body": body, **content}}
+
+
+def deliver(b, *events):
+    async def go():
+        for e in events:
+            b.on_event(e)
+        while b._tasks:
+            await asyncio.gather(*list(b._tasks))
+    run(go())
+
+
+def said(b):
+    return [c["body"] for _, _, c, kind in b.mx.sent if kind == "m.room.message" and c.get("msgtype") == "m.notice"]
+
+
+class RoomTests(unittest.TestCase):
+    def test_every_channel_is_a_room_with_its_people(self):
+        b = bot()
+        o = b.offices[0]
+        self.assertEqual(list(o.rooms), [ch.id for ch in o.scenario.channels])
+        boardroom = b.mx.members[o.rooms["boardroom"]]
+        self.assertLessEqual({BOSS, NOVA, "@agentco:test"}, boardroom)
+        self.assertEqual(b.mx.members[o.rooms["dm-nova"]], {BOSS, NOVA})
+        self.assertEqual(b.mx.profiles[NOVA]["displayname"], "Dr. Nova Reyes · CTO")
+        self.assertEqual(b.mx.state["direct"][NOVA], [o.rooms["dm-nova"]])
+
+    def test_opening_again_makes_nothing_new(self):
+        b = bot()
+        rooms, sent = dict(b.mx.members), len(b.mx.sent)
+        b.offices[0].rooms.clear()
+        run(b.offices[0]._ensure_rooms())
+        self.assertEqual((list(b.mx.members), len(b.mx.sent)), (list(rooms), sent))
+
+    def test_companies_keep_to_themselves(self):
+        b = bot(keys=("space_company", "pirate_radio"))
+        space, pirates = b.offices
+        self.assertFalse(set(space.rooms.values()) & set(pirates.rooms.values()))
+        self.assertNotEqual(space.space, pirates.space)
+
+    def test_who_leaves_the_company_leaves_the_rooms(self):
+        b = bot()
+        o = b.offices[0]
+        o.scenario.agents.remove(o.scenario.agent("nova"))
+        run(o.sync_if_changed())
+        self.assertNotIn(NOVA, b.mx.members[o.rooms["boardroom"]])
+
+    def test_others_come_in_when_they_first_speak(self):
+        b = bot()
+        o = b.offices[0]
+        guest = o.scenario.agent("nova").__class__(id="robin", name="Robin Vale", role="Applicant", personality="")
+        run(o._say("dm-dana", guest, "hello"))
+        self.assertIn("@ac_space_company.robin:test", b.mx.members[o.rooms["dm-dana"]])
+
+
+class OutputTests(unittest.TestCase):
+    def test_threads_mentions_and_files(self):
+        b = bot()
+        o = b.offices[0]
+        nova = o.scenario.agent("nova")
+        run(o._say("boardroom~$root", nova, f"@{o.scenario.player_name} look"))
+        content = b.mx.sent[-1][2]
+        self.assertEqual(content["m.relates_to"]["event_id"], "$root")
+        self.assertEqual(content["m.mentions"], {"user_ids": [BOSS]})
+        run(o._send_file("boardroom", nova, "plan.xlsx", b"x"))
+        self.assertEqual((b.mx.sent[-1][2]["msgtype"], b.mx.sent[-1][2]["url"]), ("m.file", "mxc://test/file"))
+
+    def test_markdown(self):
+        self.assertIsNone(formatted("1 < 2"))
+        self.assertEqual(formatted("**a** <b>\n`c`"), "<strong>a</strong> &lt;b&gt;<br><code>c</code>")
+
+    def test_everyone_reacts_as_themselves(self):
+        b = bot()
+        o = b.offices[0]
+        w = o.world
+        w.sleep = AsyncMock()
+        ch = w.s.channel("boardroom")
+        w.reactions.posted(ch, "$m", w.state.add_message(ch.id, "vera", "Vera", "COO", "done", True), "vera")
+        for who in ("nova", "marcus"):
+            self.assertTrue(run(w.reactions.add(w.s.agent(who), w.reactions.refs["$m"], "🎉")))
+        self.assertEqual([s for _, s, _, kind in b.mx.sent if kind == "m.reaction"], [NOVA, "@ac_space_company.marcus:test"])
+
+
+class InputTests(unittest.TestCase):
+    def setUp(self):
+        self.b = bot()
+        self.o = self.b.offices[0]
+        self.o.world.on_boss_message = AsyncMock()
+        self.heard = self.o.world.on_boss_message
+
+    def test_you_talk(self):
+        deliver(self.b, event(self.o, "boardroom", "morning"))
+        self.heard.assert_awaited_once_with("boardroom", "morning", to=None, quote="", ref="$boss")
+
+    def test_others_edits_and_old_messages_are_ignored(self):
+        other = {**event(self.o, "boardroom", "hi"), "sender": NOVA}
+        old = {**event(self.o, "boardroom", "hi"), "origin_server_ts": 0}
+        edit = event(self.o, "boardroom", "* hi", **{"m.relates_to": {"rel_type": "m.replace", "event_id": "$x"}})
+        deliver(self.b, other, old, edit)
+        self.heard.assert_not_awaited()
+
+    def test_reply(self):
+        self.b.mx.events["$n"] = {"sender": NOVA, "content": {"body": "We are late"}}
+        deliver(self.b, event(self.o, "boardroom", "> <x> We are late\n\nwhy?", **{"m.relates_to": {"m.in_reply_to": {"event_id": "$n"}}}))
+        self.heard.assert_awaited_once_with("boardroom", "why?", to="nova", quote='replying to Dr. Nova Reyes: "We are late"', ref=ANY)
+
+    def test_thread(self):
+        self.b.mx.events["$n"] = {"sender": NOVA, "content": {"body": "We are late"}}
+        deliver(self.b, event(self.o, "boardroom", "why?", **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$n", "is_falling_back": True,
+                                                                              "m.in_reply_to": {"event_id": "$n"}}}))
+        self.heard.assert_awaited_once_with("boardroom~$n", "why?", to="nova", quote="", ref=ANY)
+        self.assertIn("We are late", self.o.world.state.recent("boardroom~$n", 1)[0]["text"])
+
+    def test_your_reaction(self):
+        w = self.o.world
+        w.reactions.posted(w.s.channel("boardroom"), "$m", w.state.add_message("boardroom", "nova", "Nova", "CTO", "done", True), "nova")
+        deliver(self.b, {"type": "m.reaction", "sender": BOSS, "content": {"m.relates_to": {"event_id": "$m", "key": "👍"}}})
+        self.assertIn("👍", w.state.recent("boardroom", 1)[0]["text"])
+
+    def test_commands_are_not_talk(self):
+        deliver(self.b, event(self.o, "boardroom", "!remember Nova: likes tea"), event(self.o, "boardroom", "!aprove"),
+                event(self.o, "boardroom", "!raise nova | lots"), event(self.o, "boardroom", "!promote"))
+        self.heard.assert_not_awaited()
+        self.assertIn("likes tea", self.o.world.memory_text("nova"))
+        answers = " / ".join(said(self.b))
+        for part in ("no !aprove", "I need a number", "Use it like this: !promote"):
+            self.assertIn(part, answers)
+
+    def test_an_exclamation_is_talk(self):
+        deliver(self.b, event(self.o, "boardroom", "!!! great news"))
+        self.heard.assert_awaited_once()
+
+    def test_taking_someone_out_of_a_channel(self):
+        deliver(self.b, event(self.o, "boardroom", "!channel games | topic: new releases | people: nova, vera"))
+        room = self.o.rooms["games"]
+        self.assertIn(NOVA, self.b.mx.members[room])
+        deliver(self.b, event(self.o, "boardroom", "!channel games | remove: nova"))
+        self.assertNotIn(NOVA, self.b.mx.members[room])
+        deliver(self.b, event(self.o, "boardroom", "!closechannel games"))
+        self.assertNotIn("games", self.o.rooms)
+
+
+class StatusTests(unittest.TestCase):
+    def setUp(self):
+        self.b = bot()
+        self.office = self.b.offices[0]
+        self.world, self.mx = self.office.world, self.b.mx
+        self.world.phase = lambda: "work"
+        self.calls = []
+        real = self.mx.request
+
+        async def record(method, path, body=None, as_user=None, **kw):
+            if as_user == NOVA and ("presence" in path or "msc4426" in path):
+                self.calls.append((method, path.split("/")[-1], body))
+            return await real(method, path, body, as_user=as_user, **kw)
+        self.mx.request = record
+
+    def test_work_hours_meetings_and_the_evening(self):
+        self.assertEqual(self.office._status(NOVA), ("online", "", ""))
+        self.world.cal.in_meeting = lambda aid: {"title": "secret"}
+        self.assertEqual(self.office._status(NOVA), ("away", "🗓️", "In a meeting"))
+        self.world.cal.in_meeting = lambda aid: None
+        self.world.phase = lambda: "evening"
+        self.assertEqual(self.office._status(NOVA), ("away", "", ""))
+        self.office.spoke[NOVA] = self.world.now()  # just answered you
+        self.assertEqual(self.office._status(NOVA), ("online", "", ""))
+
+    def test_sick_and_owing_an_answer(self):
+        self.world.answering_later["nova"] += 1
+        self.assertEqual(self.office._status(NOVA)[0], "away")
+        self.world.state.put("absent:nova", json.dumps({"reason": "sick", "since": 0, "until": time.time() + 999}))
+        self.assertEqual(self.office._status(NOVA), ("offline", "🤒", "Off sick"))
+
+    def test_presence_is_repeated_but_the_text_only_sent_when_it_changes(self):
+        run(self.office.show_status(NOVA))
+        run(self.office.show_status(NOVA))
+        self.assertEqual([c[:2] for c in self.calls], [("PUT", "status"), ("DELETE", "org.matrix.msc4426.status"), ("PUT", "status")])
+        self.calls.clear()
+        self.world.cal.in_meeting = lambda aid: {"title": "x"}
+        run(self.office.show_status(NOVA))
+        self.assertEqual(self.calls[1][2], {"org.matrix.msc4426.status": {"emoji": "🗓️", "text": "In a meeting"}})
+        self.calls.clear()
+        run(self.office.clear_statuses())
+        self.assertEqual([c[:2] for c in self.calls], [("PUT", "status"), ("DELETE", "org.matrix.msc4426.status")])
+
+
+class ServerSideTests(unittest.TestCase):
+    def test_only_the_server_may_deliver_and_only_once(self):
+        from aiohttp.test_utils import TestClient, TestServer
+
+        async def go():
+            mx, got = Matrix("http://nowhere", KEYS), []
+            mx.on_event = got.append
+            async with TestClient(TestServer(mx.app())) as c:
+                body = json.dumps({"events": [{"n": 1}]})
+                bad = await c.put("/_matrix/app/v1/transactions/1", data=body, headers={"Authorization": "Bearer wrong"})
+                for _ in range(2):
+                    ok = await c.put("/_matrix/app/v1/transactions/1", data=body, headers={"Authorization": "Bearer h"})
+            return bad.status, ok.status, got
+        self.assertEqual(run(go()), (403, 200, [{"n": 1}]))
+
+
+if __name__ == "__main__":
+    unittest.main()

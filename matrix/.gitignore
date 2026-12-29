@@ -1,0 +1,3 @@
+# keys, passwords, database: never commit
+data/
+.env

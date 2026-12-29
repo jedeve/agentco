@@ -162,8 +162,9 @@ class SharingTests(unittest.TestCase):
     def test_article_and_nothing_found(self):
         _, said, _ = self.ask("[[LINK: Noita]]")
         self.assertEqual(said[0][2], "👀\nhttps://en.wikipedia.org/wiki/Noita")
-        _, said, _ = self.ask("Here. [[LINK: 7]]")  # there are no headlines here
-        self.assertEqual([t for _, _, t in said], ["Here.", "↳ No fitting link found."])
+        _, said, llm = self.ask("Here. [[LINK: 7]]")  # there are no headlines here
+        self.assertFalse(any(a is None for _, a, _ in said))
+        self.assertTrue(any("couldn't find a fitting one" in u for _, _, u in llm.calls))  # said by a person, in their own words
 
     def test_headline_by_number(self):
         w, said, _ = world(answer="This. [[LINK: 2]]")

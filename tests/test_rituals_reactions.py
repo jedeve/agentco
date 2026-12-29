@@ -89,9 +89,9 @@ class RitualTests(unittest.TestCase):
         self.assertIn(f"drew lots: **{pick}**", said[-1][2])
 
     def test_asked_in_chat(self):
-        w, said, _ = make(reply="Sure. [[RITUAL: finance | weekly monday 10:00 | Cash | Marcus gives the cash position | talk]]")
+        w, said, llm = make(reply="Sure. [[RITUAL: finance | weekly monday 10:00 | Cash | Marcus gives the cash position | talk]]")
         go(w, w.on_boss_message("boardroom", "vera, let finance share the cash position every monday"))
-        self.assertIn(("boardroom", None, "↳ #finance, every Monday at 10:00: Cash."), said)
+        self.assertTrue(any('#finance, every Monday at 10:00: Cash.' in u for _, _, u in llm.calls))  # said by a person, in their own words
         self.assertFalse(any("[[" in t for _, _, t in said))
 
     def test_asked_together_with_a_new_channel(self):

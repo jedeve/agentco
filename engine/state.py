@@ -90,12 +90,19 @@ class State:
                 proposals TEXT,                          -- JSON list of proposal ids to decide on
                 file_name TEXT,
                 file_data BLOB,
-                due REAL                                 -- out: when the answer should come; NULL = answered
+                due REAL,                                -- out: when the answer should come; NULL = answered
+                to_ids TEXT,                             -- JSON list: 'player', agent ids, 'group:<id>'
+                cc_ids TEXT,
+                pending TEXT                             -- out: JSON list of who still has to answer ('' = someone outside)
             );
             """
         )
         if "pinned" not in {r["name"] for r in self.db.execute("PRAGMA table_info(memories)")}:  # databases from before pinning
             self.db.execute("ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        have = {r["name"] for r in self.db.execute("PRAGMA table_info(mails)")}
+        for col in ("to_ids", "cc_ids", "pending"):  # databases from before mails to more than one person
+            if col not in have:
+                self.db.execute(f"ALTER TABLE mails ADD COLUMN {col} TEXT")
         self.db.commit()
 
     # --- messages -----------------------------------------------------
@@ -209,13 +216,14 @@ class State:
         return cur.rowcount == 1
 
     # --- mail (engine/mail.py) ------------------------------------------
-    MAIL_COLS = "id,ts,thread,direction,person,name,role,subject,body,seen,deleted,proposals,file_name,due"  # all but the file itself
+    MAIL_COLS = "id,ts,thread,direction,person,name,role,subject,body,seen,deleted,proposals,file_name,due,to_ids,cc_ids,pending"  # all but the file itself
 
     def add_mail(self, ts: float, direction: str, person: str, name: str, role: str, subject: str, body: str, thread: int | None = None,
-                 seen: int = 0, proposals: str | None = None, file_name: str | None = None, file_data: bytes | None = None, due: float | None = None) -> int:
+                 seen: int = 0, proposals: str | None = None, file_name: str | None = None, file_data: bytes | None = None, due: float | None = None,
+                 to_ids: str | None = None, cc_ids: str | None = None, pending: str | None = None) -> int:
         mid = self.db.execute(
-            "INSERT INTO mails(ts,direction,person,name,role,subject,body,thread,seen,proposals,file_name,file_data,due) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (ts, direction, person, name, role, subject, body, thread, seen, proposals, file_name, file_data, due),
+            "INSERT INTO mails(ts,direction,person,name,role,subject,body,thread,seen,proposals,file_name,file_data,due,to_ids,cc_ids,pending) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (ts, direction, person, name, role, subject, body, thread, seen, proposals, file_name, file_data, due, to_ids, cc_ids, pending),
         ).lastrowid
         if thread is None:
             self.db.execute("UPDATE mails SET thread=id WHERE id=?", (mid,))
@@ -244,7 +252,7 @@ class State:
         return {p for r in self.db.execute("SELECT proposals FROM mails WHERE proposals IS NOT NULL") for p in json.loads(r[0])}
 
     def update_mail(self, mid: int, **fields) -> None:
-        bad = set(fields) - {"seen", "deleted", "due"}
+        bad = set(fields) - {"seen", "deleted", "due", "pending"}
         if bad or not fields:
             raise ValueError(f"cannot update {sorted(bad) or 'nothing'}")
         self.db.execute(f"UPDATE mails SET {','.join(f'{k}=?' for k in fields)} WHERE id=?", (*fields.values(), mid))

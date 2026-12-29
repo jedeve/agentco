@@ -1,7 +1,7 @@
 """Emoji reactions, by the characters and by you.
 
 Discord only lets the bot itself react (webhooks, which give everyone their own name, can't), so in Discord a reaction carries the bot's
-name. Who it was from is kept with the message, so the characters do know."""
+name. Who it was from is kept with the message, so the characters do know. In Matrix everyone reacts as themselves."""
 from __future__ import annotations
 
 import logging
@@ -30,11 +30,11 @@ class Reactions:
     def __init__(self, world):
         self.w = world
         self.state = world.state
-        self.refs: OrderedDict[int, dict] = OrderedDict()  # Discord message id -> where it is in the history
+        self.refs: OrderedDict[int | str, dict] = OrderedDict()  # chat message id -> where it is in the history
 
     def posted(self, ch: Channel, ref, mid: int, author: str) -> None:
-        """A message is in Discord (`ref`) and in the history (`mid`)."""
-        if isinstance(ref, int):
+        """A message is in the chat (`ref`) and in the history (`mid`)."""
+        if isinstance(ref, (int, str)):
             self.refs[ref] = {"ref": ref, "channel": ch.id, "mid": mid, "author": author}
             while len(self.refs) > KEEP:
                 self.refs.popitem(last=False)
@@ -75,14 +75,15 @@ class Reactions:
         emoji = emoji_in(raw)
         if not emoji or a.name in self._names(t) or len(self._names(t)) >= MAX_PER_MESSAGE:
             return False
-        if emoji not in [e for n, e in self._notes(t) if n != self.w.s.player_name]:  # the bot can put each emoji there once
+        own = self.w.own_reactions
+        if own or emoji not in [e for n, e in self._notes(t) if n != self.w.s.player_name]:  # the bot can put each emoji there once
             await self.w.sleep(self.w.rng.uniform(1, 4))
-            if not await self.w.put_reaction(t["channel"], t["ref"], emoji):
+            if not await self.w.put_reaction(t["channel"], t["ref"], emoji, *([a] if own else [])):
                 return False
         self._note(t, a.name, emoji)
         return True
 
-    def from_boss(self, ref: int, emoji: str) -> bool:
+    def from_boss(self, ref: int | str, emoji: str) -> bool:
         """You reacted to something: they'll see it the next time they read the chat. Returns whether the message is known here."""
         t = self.refs.get(ref)
         if t is None:

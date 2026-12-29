@@ -109,9 +109,9 @@ class Channels:
             try:
                 await self.w.roster_changed()
             except Exception:
-                log.exception("Could not create #%s in Discord", cid)
+                log.exception("Could not create #%s", cid)
                 self._forget(ch)
-                return f"Discord did not let me create #{cid} (the log says why), so nothing was changed."
+                return f"The chat did not let me create #{cid} (the log says why), so nothing was changed."
         d = self._load()
         d[cid] = {"own": True, "topic": topic, "social": ch.social, "members": [a.id for a in members], "removed": []}
         self._save(d)
@@ -157,11 +157,11 @@ class Channels:
             try:
                 await self.w.roster_changed()
             except Exception:
-                log.exception("Could not update #%s in Discord", ch.id)
+                log.exception("Could not update #%s", ch.id)
         return f"#{ch.id}: {'; '.join(done)}."
 
     def close(self, name: str) -> str:
-        """People stop using the channel. The channel in Discord, with its history, is left for the boss to keep or delete."""
+        """People stop using the channel. The channel in the chat, with its history, is left for the boss to keep or delete."""
         ch, d = self.s.channel(channel_id(name)), self._load()
         if ch is None:
             return "There is no such channel."
@@ -172,7 +172,7 @@ class Channels:
         self._save(d)
         self.w.feeds.drop(ch.id)
         self.w.rituals.drop(ch.id)
-        return f"Closed #{ch.id}: nobody uses it any more. Its history is still in Discord; delete the channel there if you like."
+        return f"Closed #{ch.id}: nobody uses it any more. Its history is kept; delete the channel yourself if you like."
 
     def _join(self, ch: Channel, people: list[Agent]) -> None:
         for a in people:
@@ -214,5 +214,5 @@ class Channels:
             name, topic, kind, who, follow = ([x.strip() for x in raw.split("|")] + [""] * 5)[:5]
             social = {"social": True, "work": False}.get(kind.lower())
             result = await self.make(name, topic, who, social, by=a, follow=follow or None, ritual=ritual)
-            await self.w.say(ch.id, None, f"↳ {result}")
+            self.w.tell(ch, a, result)
             self.state.add_message(ch.id, "system", "Channels", "system", result, False, ts=self.w.now())

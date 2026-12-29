@@ -52,7 +52,7 @@ class FiredSupervisorTests(unittest.TestCase):
         fire(w, "marcus")
         go(w, w.hr.step())
         self.assertEqual(w.hr.vac.get(vid)["status"], "closed")
-        self.assertTrue(any("no longer exists" in t for _, _, t in said))
+        self.assertTrue(any('no longer exists' in u for _, _, u in w.llm.calls))  # said by a person, in their own words
 
     def test_team_moves_and_keeps_its_pay(self):
         w, _, _ = world()
@@ -90,7 +90,7 @@ class ApprovalTests(unittest.TestCase):
             w, said, llm = make()
             self.hr_says(w, llm, "Sure. [[HR: fire | teo | late]] " + marker)
             self.assertIsNotNone(w.s.agent("teo"))
-            self.assertTrue(any("only just been prepared" in t for _, _, t in said))
+            self.assertTrue(any('only just been prepared' in u for _, _, u in llm.calls))  # said by a person, in their own words
             self.hr_says(w, llm, "Done. [[HR: approve]]")  # the boss has seen it now
             self.assertIsNone(w.s.agent("teo"))
 

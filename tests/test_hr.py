@@ -89,12 +89,12 @@ class HiringTests(unittest.TestCase):
         drain(w)
         self.assertEqual(w.state.pending_proposals(), [])  # first a vacancy, not a candidate
         self.assertEqual(len(w.hr.vac.open_ones()), 1)
-        self.assertTrue(any("Vacancy" in (t or "") for _, _, t in said))
         shortlist(w)
         (p,) = w.state.pending_proposals()
         self.assertEqual(p["kind"], "hire")
         self.assertEqual(len(w.s.agents), before)  # nothing happens before /approve
-        self.assertTrue(any(ch == "dm-dana" and "/approve" in (t or "") for ch, _, t in said))
+        self.assertTrue(any('has closed' in u for _, _, u in w.llm.calls))  # said by a person, in their own words
+        self.assertFalse(any("/approve" in (t or "") or "Proposal #" in (t or "") for _, _, t in said))
         spec = json.loads(p["payload"])
         self.assertEqual(spec["id"], "robin")
         self.assertEqual(spec["channels"][:2], ["finance", "boardroom"])  # the invented 'nope' channel is dropped
@@ -133,7 +133,7 @@ class HiringTests(unittest.TestCase):
             shortlist(w)
             self.assertEqual(w.state.pending_proposals(), [])
             self.assertEqual(w.hr.vac.open_ones(), [])
-            self.assertTrue(any("nobody applied" in (t or "") for _, _, t in said))
+            self.assertTrue(any('Nobody applied' in u for _, _, u in w.llm.calls))  # said by a person, in their own words
 
     def test_staff_limit(self):
         w, _, _ = hr_world(max_staff=len(load_scenario(ROOT / "scenarios/space_company").agents))
@@ -251,7 +251,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(w.state.person("teo")["rating"], 5)
         (p,) = w.state.pending_proposals()
         self.assertEqual((p["kind"], json.loads(p["payload"])["pct"]), ("raise", 10))
-        self.assertTrue(any("Review: Teo" in (t or "") for _, _, t in said))
+        self.assertTrue(any('Performance review of Teo' in u for _, _, u in w.llm.calls))  # said by a person, in their own words
         self.assertIn("HR review: 5/5", " ".join(r["text"] for r in w.state.memories("teo")))
 
     def test_rules_override_the_model(self):
@@ -373,7 +373,7 @@ class ChatTests(unittest.TestCase):
         chat(w, "dm-dana", "yes please")
         self.assertEqual(w.s.agent("teo").salary, 121000)
         self.assertEqual(w.state.proposal(1)["status"], "approved")
-        self.assertTrue(any("✅ Approved #1" in (t or "") for _, _, t in said))  # the outcome is stated by code
+        self.assertFalse(any("Approved #1" in (t or "") for _, _, t in said))  # people talk about it; no form in the chat
 
     def test_no_to_a_proposal(self):
         w, said, _ = make(reply=chatty({"no thanks": "Understood. [[HR: decline | 1]]"}))
@@ -390,11 +390,11 @@ class ChatTests(unittest.TestCase):
         self.assertIsNone(w.s.agent("robin"))
 
     def test_approvals_only_count_in_hr_private_channel(self):
-        w, said, _ = make(reply=chatty({"sure": "Done. [[HR: approve | 1]]"}))
+        w, said, llm = make(reply=chatty({"sure": "Done. [[HR: approve | 1]]"}))
         go(w, w.hr.cmd_raise("teo", 5))
         chat(w, "boardroom", "@dana sure")
         self.assertEqual(w.state.proposal(1)["status"], "pending")
-        self.assertTrue(any("Decisions are made in" in (t or "") for _, _, t in said))
+        self.assertTrue(any('Decisions are made in' in u for _, _, u in llm.calls))  # said by a person, in their own words
 
     def test_markers_from_anyone_else_are_ignored_and_hidden(self):
         w, said, _ = make(reply=chatty({"hello": "Hi there. [[HR: fire | juno | because]]"}))
@@ -403,10 +403,10 @@ class ChatTests(unittest.TestCase):
         self.assertIsNotNone(w.s.agent("juno"))
 
     def test_bad_requests_are_reported_not_obeyed(self):
-        w, said, _ = make(reply=chatty({"fire": "Okay. [[HR: fire | nobody | x]] [[HR: raise | teo | lots]]"}))
+        w, said, llm = make(reply=chatty({"fire": "Okay. [[HR: fire | nobody | x]] [[HR: raise | teo | lots]]"}))
         chat(w, "dm-dana", "fire nobody")
         self.assertEqual(w.state.pending_proposals(), [])
-        out = " ".join(t or "" for _, _, t in said)
+        out = " ".join(u for _, _, u in llm.calls)  # what HR was asked to tell you
         self.assertIn("don't know who", out)
         self.assertIn("percentage", out)
 
