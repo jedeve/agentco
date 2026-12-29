@@ -29,6 +29,8 @@ WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", 
 DAY_RE = re.compile(
     r"(?:(?:later|sometime|some time|early|late) )?(today|tomorrow|(?:next )?(?:" + "|".join(WEEKDAYS) + r"))(?: (morning|afternoon|evening|eod))?")
 MAX_ENTRIES = 80
+BUSY_DAYS = 4  # how far ahead people can see when their colleagues are busy
+MOVE_DAYS = 7  # how far a meeting may be moved to find a time that suits everyone
 KEEP_DAYS, KEEP_EVENTS = 90, 600  # past meetings stay, so you can look back at earlier weeks
 CAL_RULE = (
     "SCHEDULE (rarely, only when it really applies): if you commit to being busy at a specific time (a meeting, call, lunch, "
@@ -36,7 +38,7 @@ CAL_RULE = (
     "(\"I'll send it before 4\", \"you'll have it by end of day\", \"tomorrow\"), end with [[PROMISE: deadline | what you will deliver]]. "
     "If you must first ask a colleague for it, add who: [[PROMISE: deadline | what you will deliver | @handle]]; you then really ask them before you deliver. "
     "'when' is one of: 15:00-16:00 | tomorrow 09:30-10:30 | friday 14:00 | in 20 minutes | eod (= today, no exact time) (use the 24-hour clock, local time). "
-    "Name colleagues who attend with their @handle in the second part. Never write a marker you didn't mean, and never explain them."
+    "Name colleagues who attend with their @handle in the second part, and pick a time when none of them is busy (see your schedule, if it lists any). Never write a marker you didn't mean, and never explain them."
 )
 MEETING_LENGTHS = [
     (60, "TINY: 2-6 words, typed from your phone because you are in a meeting (e.g. \"in a meeting, back after\")."),
@@ -218,8 +220,9 @@ class Agenda:
         return None
 
     def add_event(self, a: Agent, ch: Channel | None, when: str, what: str, source: str = "chat",
-                  live: dict | None = None, others: list[str] | None = None) -> dict | None:
-        """`live`: the meeting is really held, in a thread (see meetings.py); `others`: who attends, if not named in `what`."""
+                  live: dict | None = None, others: list[str] | None = None, movable: bool = False) -> dict | None:
+        """`live`: the meeting is really held, in a thread (see meetings.py); `others`: who attends, if not named in `what`.
+        `movable`: the boss did not choose this time, so when somebody is busy it goes to the next time that suits everyone."""
         w, st = self.w, self.s.settings
         parsed = parse_when(when, w.local_now(), st.work_hours)
         title = re.sub(r"\s+", " ", what).strip()[:80]
@@ -233,15 +236,76 @@ class Agenda:
         if not 300 <= e_ts - s_ts <= 4 * 3600:
             e_ts = s_ts + 3600
         others = others if others is not None else [m.id for m in w.mentioned_at([m for m in self.s.agents if m.id != a.id], title)][:3]
-        for e in self.entries():  # the same meeting said twice is one meeting
-            if e["kind"] == "event" and e["status"] != "cancelled" and e["agent"] == a.id and abs(e["start"] - s_ts) < 600 and e["end"] > w.now():
-                return None
+        coming = {a.id, *others} | ({PLAYER} if live and live.get("boss") else set())
+        for e in self.entries():  # the same meeting said twice is one meeting, also when somebody else says it
+            if e["kind"] == "event" and e["status"] != "cancelled" and abs(e["start"] - s_ts) < 600 and e["end"] > w.now():
+                there, own = self.attending(e), e["agent"] == a.id
+                if own and (coming <= there or there <= coming) or source != "boss" and coming <= there:
+                    return None
         entry = {"id": self._new_id(), "kind": "event", "agent": a.id, "title": title, "start": s_ts, "end": e_ts, "with": others,
                  "ch": ch.id if ch else None, "status": "pending", "source": source, "created": w.now()}
         if live:
             entry["live"] = live
+        if movable and (busy := self._busy_names(entry)) and (free := self.next_free(entry)):
+            entry["moved"] = f"{self.when_text(entry)}, because {busy} already had something then"
+            entry["start"], entry["end"] = free, free + e_ts - s_ts
         self.save(self.entries() + [entry])
         return entry
+
+    # --- who is busy when ------------------------------------------------------------------------------
+    @staticmethod
+    def attending(e: dict) -> set[str]:
+        return {e["agent"], *e["with"]} | ({PLAYER} if (e.get("live") or {}).get("boss") else set())
+
+    def clashes(self, e: dict, start: float | None = None) -> list[dict]:
+        """Other meetings of the people in this one, at its time or if it began at `start`."""
+        start = e["start"] if start is None else start
+        end, who = start + e["end"] - e["start"], self.attending(e)
+        return [x for x in self.entries() if x["kind"] == "event" and x["status"] in ("pending", "active") and x["id"] != e["id"]
+                and x["start"] < end and start < x["end"] and who & self.attending(x)]
+
+    def _busy_names(self, e: dict) -> str:
+        ids = set().union(*(self.attending(x) for x in self.clashes(e))) & self.attending(e)
+        return " and ".join([a.name for a in self.s.agents if a.id in ids] + (["the boss"] if PLAYER in ids else []))
+
+    def next_free(self, e: dict) -> float | None:
+        """The first time after the planned one when everybody in this meeting is free: within work hours, unless it was planned outside them."""
+        lo, hi = self.s.settings.work_hours
+        length, start = e["end"] - e["start"], e["start"]
+
+        def fits(ts: float) -> bool:
+            d = datetime.fromtimestamp(ts, self.w.tz)
+            hour = d.hour + d.minute / 60
+            return lo <= hour and hour + length / 3600 <= hi and d.weekday() < 5 and not self.w.holiday_name(d.date())
+        at_work = fits(start)
+        while start <= self.w.now() + MOVE_DAYS * 86400:
+            if at_work and not fits(start):
+                start = self.next_workday_start(start + 86400).timestamp()
+            if not (taken := self.clashes(e, start)):
+                return start
+            start = -(-max(x["end"] for x in taken) // 900) * 900  # on a quarter of an hour
+        return None
+
+    def clash_text(self, e: dict) -> str:
+        """What there is to say about the time of a meeting just planned ("" = everybody is free). Never what the other meeting is about."""
+        title = e["title"].replace("@", "")
+        if e.get("moved"):
+            return f"'{title}' could not be {e['moved']}. It is now {self.when_text(e)}."
+        busy = self._busy_names(e)
+        return f"'{title}' is planned for {self.when_text(e)}, but {busy} already {'have' if ' and ' in busy else 'has'} something then. It stays at that time unless the boss changes it." if busy else ""
+
+    def tell_clash(self, e: dict, ch: Channel, a: Agent) -> None:
+        if (text := self.clash_text(e)):
+            self.w.tell(ch, a, text)
+
+    def _busy_lines(self, a: Agent) -> list[str]:
+        now, times = self.w.now(), {}
+        for e in sorted((e for e in self.entries() if e["kind"] == "event"), key=lambda e: e["start"]):
+            if e["status"] in ("pending", "active") and e["end"] > now and e["start"] < now + BUSY_DAYS * 86400:
+                for i in self.attending(e) - {a.id}:
+                    times.setdefault(i, []).append(f"{self._day_label(e['start'])} {hhmm(e['start'], self.w.tz)}-{hhmm(e['end'], self.w.tz)}")
+        names = {m.id: m.name for m in self.s.agents} | {PLAYER: f"{self.s.player_name} (the boss)"}
+        return [f"- {names[i]}: {', '.join(times[i][:6])}" for i in names if i in times]
 
     # --- invisible layer: promises ----------------------------------------------------------------------
     def promises(self, aid: str | None = None) -> list[dict]:
@@ -471,7 +535,7 @@ class Agenda:
                 f"{a.name} ({a.role}) comes to you in private. They promised {self.s.player_name} this and need your input for it: {e['what']}\n"
                 "Answer them directly in one to three sentences, with what you know. Use only figures and facts that are given above; never make one up. "
                 "If you don't have it, say so and say what is missing.",
-                self.s.settings.max_tokens,
+                self.s.settings.max_tokens, what=f"Is asked something by {a.name}, in private", who=b.name,
             )
             answer = re.sub(r"\s+", " ", re.sub(r"\[\[.*?\]\]", "", w.clean(raw, b), flags=re.S)).strip()[:700]
         except Exception:
@@ -535,11 +599,15 @@ class Agenda:
         w, now = self.w, self.w.now()
         lines = []
         for e in sorted(self.entries(), key=lambda e: e["start"] if e["kind"] == "event" else 0):
-            if e["kind"] == "event" and e["status"] in ("pending",) and e["start"] > now and e["start"] < now + 86400 and (e["agent"] == a.id or a.id in e["with"]):
+            if e["kind"] == "event" and e["status"] in ("pending",) and e["start"] > now and e["start"] < now + BUSY_DAYS * 86400 and (e["agent"] == a.id or a.id in e["with"]):
                 lines.append(f"- {self._day_label(e['start'])} {hhmm(e['start'], w.tz)}-{hhmm(e['end'], w.tz)}: {e['title']}")
         for p in self.promises(a.id):
             lines.append(f"- You promised to get back by {self._day_label(p['deadline'])} {hhmm(p['deadline'], w.tz)} with: {p['what']} (it's on your list; if asked, you're on it{self._still_to_ask(p)})")
-        return ("YOUR SCHEDULE AND PROMISES (mention only when relevant)\n" + "\n".join(lines)) if lines else ""
+        out = ["YOUR SCHEDULE AND PROMISES (mention only when relevant)", *lines] if lines else []
+        if (busy := self._busy_lines(a)):
+            out += [f"WHEN OTHERS ARE BUSY, today and the next {BUSY_DAYS - 1} days (from their calendars; you can't see what it is about. "
+                    "Nothing else is planned for them. Use it when you plan something or are asked who is free)", *busy]
+        return "\n".join(out)
 
     def _still_to_ask(self, p: dict) -> str:
         b = self.s.agent(p["ask"]) if p.get("ask") and not p.get("answer") else None
@@ -610,7 +678,9 @@ class Agenda:
         for kind, body in markers[:2]:
             when, what, *rest = [*body.split("|"), ""]
             if kind.upper() == "EVENT":
-                e = self.add_event(a, ch, when.strip(), what.strip())
+                e = self.add_event(a, ch, when.strip(), what.strip(), movable=True)
+                if e:
+                    self.tell_clash(e, ch, a)
                 if e and e["with"] and self.w.meetings.available:
                     if self.w.meetings.allowed_today() and self.w.rng.random() < self.s.settings.meeting_play_chance:
                         self.w.meetings.allowed_today(count=True)

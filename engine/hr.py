@@ -574,6 +574,9 @@ class HRDesk:
         async with self.w.locks[ch.id]:
             if not self.w.absence(hr.id):
                 await self.w.speak(hr, ch, "hr_post", subject=facts)
+        if person_mode == "welcome":
+            await self.w.settle_in()
+        async with self.w.locks[ch.id]:
             if person and not self.w.absence(person.id):
                 await self.w.speak(person, ch, person_mode, subject=person_subject)
             others = [m for m in self.w.present(self.s.members(ch.id)) if m.id not in (hr.id, person.id if person else "")]
@@ -697,6 +700,8 @@ class HRDesk:
         return self._after_teamhire(m, person)
 
     async def _after_teamhire(self, m: Agent, person: dict) -> None:
+        if self.w.roster_changed:
+            await self.w.roster_changed()
         ch = next((c for c in (self.s.channel(x) for x in m.channels) if c and not c.private), None)
         if not ch or self.w.paused:
             return
@@ -704,7 +709,9 @@ class HRDesk:
         async with self.w.locks[ch.id]:
             if not self.w.absence(m.id):
                 await self.w.speak(m, ch, "teamnews", subject=f"{person['name']} ({person['role']}) has just joined your team. Introduce them to the channel in your own words.")
-            if new:
+        if new:
+            await self.w.settle_in()
+            async with self.w.locks[ch.id]:
                 await self.w.teams.staff_say(new, ch, f"You just joined {m.name}'s team as {person['role']} and {m.name} introduced you. Say hello.", False, "SHORT: one short sentence.")
 
     async def cmd_teamcut(self, manager: str, who: str, reason: str) -> str:
@@ -894,7 +901,7 @@ class HRDesk:
         if self.w.blocked():
             return False
         try:
-            raw = await self.w.complete(self.s.settings.main_model, REVIEW_SYSTEM, self.review_prompt(a), 500)
+            raw = await self.w.complete(self.s.settings.main_model, REVIEW_SYSTEM, self.review_prompt(a), 500, what=f"HR reviews {a.name}")
         except Exception:
             log.exception("Review failed for %s", a.id)
             return False
@@ -1022,7 +1029,7 @@ class HRDesk:
             return False
         self.state.put(key, str(now))
         try:
-            raw = await self.w.complete(self.s.settings.main_model, WELLBEING_SYSTEM, self.wellbeing_prompt(), 500)
+            raw = await self.w.complete(self.s.settings.main_model, WELLBEING_SYSTEM, self.wellbeing_prompt(), 500, what="HR checks how everyone is doing")
         except Exception:
             log.exception("Wellbeing check failed")
             return False

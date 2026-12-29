@@ -1,4 +1,4 @@
-"""The office PC: a small password-protected web page with your mail, files, the employees, the company's figures and the calendar.
+"""The office PC: a small password-protected web page with your mail, files, the employees, the company's figures, the calendar and what goes on behind the scenes.
 
 It runs inside the bot (same event loop, same database), so there is nothing else to start. Without PC_PASSWORD it stays off."""
 from __future__ import annotations
@@ -17,6 +17,7 @@ from aiohttp import web
 
 from .agenda import KEEP_DAYS
 from .policy import clock
+from .scenario import PLAYER
 
 log = logging.getLogger("agentco.web")
 
@@ -89,6 +90,8 @@ class OfficePC:
         app.router.add_post("/api/mail/{id:[0-9]{1,15}}/{what:seen|delete}", self._mark)
         app.router.add_get("/api/mail/{id:[0-9]{1,15}}/file", self._file)
         app.router.add_get("/api/files/{place:chat|mail}/{id:[0-9]{1,15}}", self._any_file)
+        app.router.add_get("/api/debug", self._calls)
+        app.router.add_get("/api/debug/{id:[0-9]{1,15}}", self._call)
         app.router.add_post("/api/pause", self._pause)
         return app
 
@@ -229,10 +232,10 @@ class OfficePC:
         for e in sorted(w.cal.entries(), key=lambda e: e.get("start", 0)):
             if e["kind"] != "event" or e["status"] == "cancelled":
                 continue
-            who = [a.name for a in (w.s.agent(i) for i in [e["agent"], *e["with"]]) if a]
+            people = [a for a in (w.s.agent(i) for i in [e["agent"], *e["with"]]) if a]
             mine = bool((e.get("live") or {}).get("boss"))
             out.append({"id": e["id"], "title": e["title"].replace("@", ""), "start": e["start"], "end": e["end"], "mine": mine,
-                        "who": (["You"] if mine else []) + who})
+                        "ids": ([PLAYER] if mine else []) + [a.id for a in people], "who": (["You"] if mine else []) + [a.name for a in people]})
         return out
 
     @staticmethod
@@ -240,6 +243,18 @@ class OfficePC:
         today = w.local_now().date()
         days = (today + timedelta(days=i) for i in range(-KEEP_DAYS, 370))
         return {d.isoformat(): name for d in days if (name := w.holiday_name(d))}
+
+    # --- behind the scenes: what the model was asked and what it said -------------------
+    async def _calls(self, request: web.Request) -> web.Response:
+        """`hidden`: you never saw it, or it held a note to the app that was taken out before you did."""
+        return web.json_response({"calls": [
+            {**{k: r[k] for k in ("id", "ts", "what", "who", "place", "error", "answer")}, "shown": bool(r["shown"]), "hidden": bool(not r["shown"] or r["notes"])}
+            for r in self._world(request).state.calls()]})
+
+    async def _call(self, request: web.Request) -> web.Response:
+        if (r := self._world(request).state.call(int(request.match_info["id"]))) is None:
+            raise web.HTTPNotFound()
+        return web.json_response(dict(r))
 
     # --- what you can do ---------------------------------------------------------------
     async def _write(self, request: web.Request) -> web.Response:

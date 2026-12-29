@@ -75,7 +75,7 @@ them all, each in its own Discord category with its own people, memories, money 
 
 ## The office PC
 
-A web page that looks like a PC: your mail, the chat (with Matrix), your files, the employees, the company's figures and projects, and the calendar. It is part of the bot, so there is nothing extra to run.
+A web page that looks like a PC: your mail, the chat (with Matrix), your files, the employees, the company's figures and projects, the calendar and a debug window. It is part of the bot, so there is nothing extra to run.
 
 1. Set a password in `.env`: `PC_PASSWORD=...` (empty = the PC is off).
 2. `make start` (or `python main.py`), then open http://localhost:8765.
@@ -90,13 +90,18 @@ is the boss: they can answer mail and so decide on proposals.
   password; logging out of the PC does not log you out of the chat. To get notifications, use *Open in its own tab* and switch them on
   there. Element works in one tab at a time, so it asks which one you want when it is open twice. If you open the PC from another device,
   Element needs an address that device can reach (see [Matrix](#matrix-instead-of-discord)).
-- **Calendar:** a week with days and times. Step through the weeks with the arrows; click a meeting to see who is in it. Meetings you
-  are in are red, public holidays are named above their day. Past meetings stay for 90 days.
+- **Calendar:** a week with days and times. Step through the weeks with the arrows; click a meeting to see who is in it. You see
+  your own meetings; tick colleagues in the list on the left to lay their calendars over yours, each in their own colour, or tick *Everyone*.
+  The browser remembers your choice. On a phone the list is behind the *Calendars* button. Your meetings are red, public holidays are named above their day. Past meetings stay for 90 days.
 - **Employees:** everyone on the payroll, with role, manager, status, salary, team and performance reviews. People who have left are not listed.
 - **Files:** every document, spreadsheet and outside letter you were given, in the chat or by mail. It works like the file
   explorer on a PC: folders by kind and by person, back, forward and up, a list you can sort or large icons, a right-click menu and arrow keys.
   Double-click opens a folder or downloads a file. A file
   stays here when you delete its mail. Files posted in the chat before this app existed are only in the chat.
+- **Debug:** what goes on behind the scenes. Every time the AI is asked something it is listed here, with who it was, what for, the
+  exact answer, and the full question and instructions. *Behind the scenes* leaves out what you already saw in the chat or the mail (it keeps
+  messages that held a hidden `[[note]]`, such as a promise); *Everything* shows it all. The last 500 are kept, starting from this version. It contains spoilers, such as storylines
+  and what people really think.
 - **What arrives in your mail:** HR proposals and meeting notes (the others who were there are in CC). These also still appear in Discord,
   and cost no extra model calls.
 - **Applicants:** you can ask HR for a talk with someone who applied before the vacancy closes; others can still apply.
@@ -377,6 +382,10 @@ shows in the chat). Turn it off with `calendar_enabled: false`.
   until when, and if you address them anyway they answer in a few words from their phone ("in a meeting, back after"). When it ends they
   sometimes say something about it (`meeting_recap_chance`). `/calendar [person]` lists what is on; `/meeting person when title` books
   one yourself ("now", "15:00-16:00", "tomorrow 09:30-10:30", "in 20 minutes"), and that one is really held (see below).
+- **Everyone's calendar counts.** People see when their colleagues and you are busy in the coming days (the times, not what it is about), so
+  they can plan around it or tell you who is free. When they pick a time that clashes anyway, code moves the meeting to the next time that
+  suits everyone, within work hours and at most a week ahead, and they say so. A time **you** set stays as it is; you are only told who
+  already has something then.
 - **Invisible: promises.** "I'll get back to you before 4" becomes a hidden entry. `/calendar` doesn't list it (add `hidden: true` if you
   want to peek), but the character has it in their own prompt and memory and **must deliver somewhere before the deadline**, saying
   the real answer in their own words. A promise to send a sheet or document can carry the file with it.

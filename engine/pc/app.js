@@ -8,6 +8,7 @@ const APPS = {
   calendar: { name: "Calendar", color: "#b5432a", icon: "M4 6h16v14H4zM4 11h16M8 3v5M16 3v5" },
   files: { name: "Files", color: "#8a5a12", icon: "M3 6h7l2 2h9v11H3z" },
   company: { name: "Company", color: "#23744a", icon: "M4 20V10M10 20V4M16 20v-7M22 20H2" },
+  debug: { name: "Debug", color: "#52606f", icon: "M4 5h16v14H4zM7 9l3 3-3 3M12 15h5" },
   write: { name: "Write mail", icon: "M4 20l4-1L20 7l-3-3L5 16zM14 7l3 3", hidden: true },
 };
 const memory = { // this browser only: which company, which windows
@@ -18,7 +19,7 @@ const memory = { // this browser only: which company, which windows
 let data = null;
 let company = memory.get("company", null);
 let open = memory.get("open", { mail: true, company: true });
-let order = ["chat", "company", "calendar", "mail", "employees", "files", "write"]; // back to front
+let order = ["chat", "company", "calendar", "mail", "employees", "files", "debug", "write"]; // back to front
 let folder = "in";
 let current = null; // the mail being read
 let person = null; // the employee being looked at
@@ -28,6 +29,10 @@ let trail = ["all"], step = 0; // the folders you went through, and where you ar
 let chosenFile = null;
 let fileView = memory.get("file-view", "details");
 let fileSort = memory.get("file-sort", { by: "ts", down: true });
+let calls = null; // what the model was asked, newest first; only fetched while the Debug window is open
+let chosenCall = null, callText = null; // the one being looked at, and its full text
+let callSearch = "";
+let callsHidden = memory.get("calls-hidden", true); // only what you never saw
 let draft = null; // { reply_to, to, subject, body }
 let newest = 0;
 const drawn = {}; // what each part last showed, so typing, focus and scrolling survive a refresh
@@ -95,9 +100,10 @@ function refresh() { // one at a time; a request during a refresh makes it run o
 }
 async function load() {
   const asked = company;
-  let got;
+  let got, gotCalls = null;
   try {
     got = await call("/api/state");
+    if (open.debug) gotCalls = (await call("/api/debug")).calls;
   } catch (e) {
     if (e.status === 404 && company) { company = null; memory.set("company", null); again = true; return; } // that company is gone
     throw e;
@@ -110,12 +116,13 @@ async function load() {
   }
   newest = top;
   data = got;
+  calls = gotCalls;
   $("login").hidden = true;
   $("desktop").hidden = false;
   draw();
 }
 function showLogin() {
-  data = null;
+  data = calls = chosenCall = callText = null;
   draft = null;
   open.write = false;
   $("desktop").hidden = true;
@@ -143,6 +150,7 @@ function setOpen(id, value) {
   memory.set("open", { ...open, write: false });
   if (value) front(id);
   draw();
+  if (id === "debug" && value && data) attempt(refresh);
 }
 function front(id) {
   order = [...order.filter((x) => x !== id), id];
@@ -256,7 +264,7 @@ function draw() {
     if (!open[id]) { $("w-" + id)?.remove(); delete drawn[id]; delete drawn[id + "-read"]; continue; }
     if (!$("w-" + id)) { $("windows").append(makeWindow(id)); front(order.at(-1)); }
     const body = $("w-" + id).querySelector(".content");
-    ({ chat: drawChat, mail: drawMail, employees: drawEmployees, company: drawCompany, calendar: drawCalendar, files: drawFiles, write: drawWrite })[id](body);
+    ({ chat: drawChat, mail: drawMail, employees: drawEmployees, company: drawCompany, calendar: drawCalendar, files: drawFiles, debug: drawDebug, write: drawWrite })[id](body);
   }
   if (open.mail) $("w-mail").querySelector("h2").textContent = unread ? `Mail, ${unread} unread` : "Mail";
   if (changed("tasks", [open, unread, data.chat])) {
@@ -296,6 +304,7 @@ function switchTo(key) {
   memory.set("company", key);
   current = null;
   person = null;
+  calls = chosenCall = callText = null;
   draft = null;
   open.write = false;
   goTo("all", true);
@@ -690,6 +699,69 @@ function drawFileInfo() { // the bar at the bottom: what is selected, or how muc
   ].filter(Boolean) : [el("span", {}, `${count} ${count === 1 ? "item" : "items"}`)]));
 }
 
+// --- debug: everything the model was asked and what it said, also what never reached you
+function drawDebug(body) {
+  if (!body.firstChild) {
+    const which = el("select", { id: "call-which", "aria-label": "What to show", onchange: () => { callsHidden = which.value === "hidden"; memory.set("calls-hidden", callsHidden); draw(); } },
+      el("option", { value: "hidden" }, "Behind the scenes"), el("option", { value: "all" }, "Everything"));
+    which.value = callsHidden ? "hidden" : "all";
+    body.append(
+      el("div", { class: "tools" },
+        el("button", { class: "plain back", onclick: () => pickCall(null) }, "Back"),
+        el("input", { id: "call-search", type: "search", placeholder: "Search person, channel or answer", "aria-label": "Search", value: callSearch, oninput: (e) => { callSearch = e.target.value; draw(); } }),
+        which),
+      el("div", { class: "split", id: "calls" },
+        el("div", { class: "side" }, el("p", { class: "count", id: "call-count" }), el("div", { class: "list", id: "call-list" })),
+        el("article", { class: "read", id: "call-read" })));
+    delete drawn.debug;
+    delete drawn["debug-read"];
+  }
+  const words = callSearch.trim().toLowerCase();
+  const found = (calls || []).filter((c) => (!callsHidden || c.hidden) && `${c.who} ${c.what} ${c.place} ${c.answer} ${c.error}`.toLowerCase().includes(words));
+  $("calls").classList.toggle("reading", !!chosenCall);
+  if (changed("debug", [calls === null, chosenCall, day(data.now), found])) {
+    const focused = document.activeElement?.dataset?.call;
+    const list = $("call-list"), scroll = list.scrollTop;
+    $("call-count").textContent = calls ? `${found.length} ${found.length === 1 ? "item" : "items"}` : "";
+    list.replaceChildren(...(found.length ? found.map((c) => el("button", { class: "item", "data-call": c.id, "aria-current": String(c.id === chosenCall), onclick: () => pickCall(c.id) },
+      el("div", {}, el("div", { class: "top" }, el("span", {}, c.who || "The office"), el("time", {}, shortTime(c.ts))),
+        el("div", { class: "sub" }, [c.what, c.place].filter(Boolean).join(", ")),
+        el("div", { class: "sub said" + (c.error ? " failed" : "") }, c.error || c.answer)))) :
+      [el("p", { class: "empty" }, !calls ? "Loading" : calls.length ? "Nothing matches." : "Nothing yet. Everything the AI is asked from now on appears here.")]));
+    list.scrollTop = scroll;
+    if (focused) list.querySelector(`[data-call="${focused}"]`)?.focus();
+  }
+  const row = (calls || []).find((c) => c.id === chosenCall);
+  if (changed("debug-read", [chosenCall, callText?.id, row?.shown])) {
+    $("call-read").replaceChildren(...(callText ? readCall(callText, row?.shown ?? callText.shown) : [el("p", { class: "hint" }, chosenCall ? "Loading" : "Choose something to see what was asked and what came back.")]));
+    $("call-read").scrollTop = 0;
+  }
+}
+function readCall(c, shown) {
+  let answer = c.answer;
+  try { answer = JSON.stringify(JSON.parse(answer.replace(/^\s*```(?:json)?|```\s*$/g, "")), null, 2); } catch { /* ordinary text */ }
+  const seen = shown ? (c.answer.includes("[[") ? "You saw this, without the notes between [[ ]]." : "You saw this.") : "You did not see this.";
+  return [
+    el("h3", {}, c.what),
+    el("p", { class: "hint" }, [c.who, c.place, longTime(c.ts), `${c.seconds.toFixed(1)} seconds`, c.model].filter(Boolean).join(", ") + ". " + seen),
+    c.error && el("p", { class: "failed" }, c.error),
+    answer && el("h4", {}, "What the AI answered"),
+    answer && el("div", { class: "raw" }, answer),
+    el("details", {}, el("summary", {}, "What it was asked"), el("div", { class: "raw" }, c.prompt)),
+    el("details", {}, el("summary", {}, "Who it had to be, and the rules"), el("div", { class: "raw" }, c.system)),
+  ].filter(Boolean);
+}
+async function pickCall(id) {
+  chosenCall = id;
+  callText = null;
+  draw();
+  if (!id) return;
+  const got = await attempt(() => call(`/api/debug/${id}`));
+  if (chosenCall !== id) return; // you chose another one meanwhile
+  if (got) callText = got; else chosenCall = null;
+  if (data) draw();
+}
+
 // --- writing
 function mayDiscard() {
   const typed = draft && $("write-body") && $("write-body").value.trim() && $("write-body").value !== draft.body;
@@ -784,6 +856,35 @@ function drawCompany(body) {
 const HOUR = 48; // pixels
 let week = 0; // weeks from the current one
 let chosenEvent = null;
+// Whose calendars are shown, for each company: a list of ids ("player" is you), or "all".
+const whose = memory.get("calendars", {});
+const shownCalendars = () => whose[data.key] ?? ["player"];
+const isShown = (id) => shownCalendars() === "all" || shownCalendars().includes(id);
+const shownMeetings = () => (shownCalendars() === "all" ? data.calendar : data.calendar.filter((e) => e.ids.some(isShown)));
+const PERSON_COLORS = ["#1c56bd", "#23744a", "#5b4a9c", "#8a5a12", "#1f6f86", "#a03a7a", "#52606f", "#5d7318", "#7a4a35", "#3d3fa8"]; // red is yours
+const calendarColor = (id) => (id === "player" ? "#b5432a" : PERSON_COLORS[Math.max(0, data.people.findIndex((p) => p.id === id)) % PERSON_COLORS.length]);
+function showCalendar(id, on) {
+  const everyone = ["player", ...data.people.map((p) => p.id)];
+  if (id === "all") whose[data.key] = on ? "all" : ["player"];
+  else {
+    const now = everyone.filter((x) => (x === id ? on : isShown(x)));
+    whose[data.key] = now.length === everyone.length ? "all" : now;
+  }
+  memory.set("calendars", whose);
+  draw();
+}
+function drawCalendars() { // the list of people beside the week
+  if (changed("calendar-people", [data.key, data.people])) {
+    const line = (id, name, role) => {
+      const box = el("input", { type: "checkbox", "data-calendar": id, onchange: () => showCalendar(id, box.checked) });
+      if (id !== "all") box.style.accentColor = calendarColor(id);
+      return el("label", { title: role }, box, el("span", {}, name));
+    };
+    $("calendar-people").replaceChildren(line("player", "You"), line("all", "Everyone"), el("h4", {}, "Colleagues"),
+      ...[...data.people].sort((a, b) => a.name.localeCompare(b.name)).map((p) => line(p.id, p.name, p.role)));
+  }
+  for (const box of $("calendar-people").querySelectorAll("input")) box.checked = box.dataset.calendar === "all" ? shownCalendars() === "all" : isShown(box.dataset.calendar);
+}
 const isoDay = (ts) => day(ts).split("/").reverse().join("-");
 const addDays = (date, n) => new Date(Date.parse(date + "T00:00Z") + n * 86400000).toISOString().slice(0, 10);
 const dateText = (date, options) => new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", ...options }).format(new Date(date + "T00:00Z"));
@@ -792,7 +893,7 @@ const weekNumber = (monday) => { const thursday = addDays(monday, 3); return 1 +
 
 // What falls on one day, with meetings at the same time next to each other.
 function onDay(date) {
-  const list = data.calendar.filter((e) => isoDay(e.start) <= date && date <= isoDay(e.end - 1)).map((e) => {
+  const list = shownMeetings().filter((e) => isoDay(e.start) <= date && date <= isoDay(e.end - 1)).map((e) => {
     const from = isoDay(e.start) < date ? 0 : minutes(e.start);
     const to = isoDay(e.end - 1) > date ? 1440 : minutes(e.end) || 1440;
     return { e, from, to: Math.max(to, from + 30) }; // a very short one still has to be readable
@@ -824,24 +925,30 @@ function drawCalendar(body) {
         el("button", { class: "plain", "aria-label": "Previous week", onclick: () => turnWeek(-1) }, icon("M15 5l-7 7 7 7", 18)),
         el("button", { class: "plain", onclick: () => turnWeek(0) }, "Today"),
         el("button", { class: "plain", "aria-label": "Next week", onclick: () => turnWeek(1) }, icon("M9 5l7 7-7 7", 18)),
-        el("h3", { id: "week-name", "aria-live": "polite" })),
-      el("div", { class: "weekview", id: "weekview" }),
+        el("h3", { id: "week-name", "aria-live": "polite" }),
+        el("button", { class: "plain", id: "calendar-pick", "aria-expanded": "false", onclick: () => $("calendar-pick").setAttribute("aria-expanded", String($("calendar-split").classList.toggle("picking"))) }, "Calendars")),
+      el("div", { class: "split", id: "calendar-split" },
+        el("div", { class: "calendars", id: "calendar-people", role: "group", "aria-label": "Whose calendars to show" }),
+        el("div", { class: "weekview", id: "weekview" })),
       el("p", { class: "picked", id: "picked", hidden: "" }));
     delete drawn.calendar;
+    delete drawn["calendar-people"];
   }
+  drawCalendars();
   const today = isoDay(data.now);
   const monday = addDays(today, -((new Date(today).getUTCDay() + 6) % 7) + 7 * week);
   const days = Array.from({ length: 7 }, (_, i) => addDays(monday, i));
-  if (!changed("calendar", [monday, today, clock(data.now), data.calendar, data.holidays, chosenEvent])) return;
+  if (!changed("calendar", [monday, today, clock(data.now), data.calendar, data.holidays, chosenEvent, shownCalendars(), data.people])) return;
 
   const year = dateText(days[6], { year: "numeric" });
   $("week-name").textContent = `${dateText(monday, { day: "numeric", month: "short" })} – ${dateText(days[6], { day: "numeric", month: "short" })} ${year}, week ${weekNumber(monday)}`;
   const columns = days.map((date) => {
     const column = el("div", { class: "daycol" + (date === today ? " today" : "") + (data.holidays[date] || new Date(date).getUTCDay() % 6 === 0 ? " free" : "") });
     for (const x of onDay(date)) {
-      const block = el("button", { class: "meet" + (x.e.mine ? " mine" : "") + (x.e.end <= data.now ? " past" : ""), "data-event": x.e.id, "aria-current": String(x.e.id === chosenEvent),
+      const block = el("button", { class: "meet" + (x.e.end <= data.now ? " past" : ""), "data-event": x.e.id, "aria-current": String(x.e.id === chosenEvent),
         title: `${clock(x.e.start)}–${clock(x.e.end)} ${x.e.title}\n${x.e.who.join(", ")}`, onclick: () => { chosenEvent = chosenEvent === x.e.id ? null : x.e.id; draw(); } },
         el("b", {}, x.e.title), el("span", {}, `${clock(x.e.start)}–${clock(x.e.end)}`), el("span", {}, x.e.who.join(", ")));
+      block.style.setProperty("--whose", calendarColor(x.e.ids.find(isShown) ?? x.e.ids[0]));
       Object.assign(block.style, { top: x.from / 60 * HOUR + "px", height: (x.to - x.from) / 60 * HOUR - 2 + "px", left: x.lane / x.lanes * 100 + "%", width: `calc(${100 / x.lanes}% - 3px)` });
       column.append(block);
     }
@@ -864,7 +971,7 @@ function drawCalendar(body) {
   view.scrollTop = first ? Math.max(0, Math.min(8, ...days.flatMap((d) => onDay(d).map((x) => Math.floor(x.from / 60)))) * HOUR - 8) : scroll;
   if (focused) view.querySelector(`[data-event="${focused}"]`)?.focus();
 
-  const picked = data.calendar.find((e) => e.id === chosenEvent);
+  const picked = shownMeetings().find((e) => e.id === chosenEvent);
   $("picked").hidden = !picked;
   if (picked) $("picked").replaceChildren(el("strong", {}, picked.title), ` ${longTime(picked.start)} – ${clock(picked.end)}. With ${picked.who.join(", ")}.`);
 }

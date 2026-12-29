@@ -102,7 +102,7 @@ class Vacancies:
                 if vac["kind"] == "agent":
                     note = "; ".join(f"{a['name']} ({a['role']})" for a in have)
                     prompt = hr.hire_prompt(vac["role"]) + (f"\nOther applicants for this job so far (this one must be clearly different): {note}" if note else "")
-                    d = parse_json(await self.w.complete(st.main_model, hr_system(), prompt, 700))
+                    d = parse_json(await self.w.complete(st.main_model, hr_system(), prompt, 700, what=f"Makes up an applicant for {vac['role']}"))
                     spec = hr.sanitize_candidate(d, vac["role"])
                     if spec and any(spec["id"] == a["id"] or spec["name"].lower() == a["name"].lower() for a in have):
                         spec = None
@@ -114,7 +114,8 @@ class Vacancies:
                         return None
                     t = self.w.teams
                     avoid = {first_name(a["name"]).lower() for a in have}
-                    d = parse_json(await self.w.complete(st.chatter_model, TEAM_SYSTEM, t.applicant_prompt(m, vac["role"], [f"{a['name']} ({a['role']})" for a in have]), 600))
+                    d = parse_json(await self.w.complete(st.chatter_model, TEAM_SYSTEM, t.applicant_prompt(m, vac["role"], [f"{a['name']} ({a['role']})" for a in have]), 600,
+                                                            what=f"Makes up an applicant for {vac['role']}"))
                     people = t.sanitize_people(d, m, 1, avoid)
                     spec = people[0] if people else None
                     if spec:

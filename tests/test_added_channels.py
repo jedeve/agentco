@@ -112,6 +112,31 @@ class AskTests(unittest.TestCase):
         self.assertFalse(w.s.channel("engineering").social)
         self.assertIn("vera", ids(w, "engineering"))
 
+    def test_a_character_adds_people_to_a_channel_that_exists(self):
+        for marker in ("finance | add | teo, juno", "finance | teo, juno", "#finance | Teo Lindqvist and @juno", "finance | Money | work | teo, juno"):
+            w, _ = self.ask(f"[[CHANNEL: {marker}]]")
+            self.assertLessEqual({"teo", "juno", "marcus"}, ids(w, "finance"), marker)
+            self.assertTrue(any("added Teo" in u for _, _, u in w.llm.calls), marker)
+        w, _ = self.ask("[[CHANNEL: finance | add | marcus]]")
+        self.assertTrue(any("already in #finance" in u for _, _, u in w.llm.calls))
+        w, _ = self.ask("[[CHANNEL: finance | add | Zed]]")
+        self.assertTrue(any("don't know who Zed" in u for _, _, u in w.llm.calls))
+        before = ids(make()[0], "finance")
+        w, _ = self.ask("[[CHANNEL: finance | Everything the CTO wants to know about money]]")
+        self.assertEqual(ids(w, "finance"), before)
+
+    def test_new_people_are_let_in_at_once(self):
+        w, _, _ = make()
+        w.roster_changed = AsyncMock()
+        go(w, w.chans.make("finance", people="teo"))
+        w.roster_changed.assert_awaited_once()
+
+    def test_a_new_channel_is_quiet_at_first(self):
+        w, said, _ = make(human_latency=True)
+        go(w, w.chans.make("books", "Books"))
+        self.assertGreaterEqual(w.sleeps[0], 45)
+        self.assertTrue(said)
+
     def test_only_when_answering_the_boss(self):
         w, said, llm = make(reply="Hm. [[CHANNEL: books | Books | social | all]]")
         go(w, w.speak(w.s.agent("vera"), w.s.channel("boardroom"), "chatter"))

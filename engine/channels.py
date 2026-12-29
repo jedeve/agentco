@@ -75,6 +75,11 @@ class Channels:
                 unknown.append(part)
         return found, unknown
 
+    def _only_names(self, text: str) -> bool:
+        """A list of people, and not a topic in which somebody happens to be named."""
+        found, unknown = self.people(text)
+        return bool(found) and not unknown and all(len(x.split()) <= 4 for x in re.split(r"[,;&]|\band\b", text))
+
     # --- making, changing, closing ------------------------------------------------------------------------
     async def make(self, name: str, topic: str = "", people: str = "", social: bool | None = None, remove: str = "",
                    by: Agent | None = None, follow: str | None = None, ritual: bool = True) -> str:
@@ -152,9 +157,13 @@ class Channels:
             done.append("removed " + ", ".join(a.name for a in gone))
         if not done:
             fixed = " Its topic and type are set in the scenario file." if (topic or social is not None) and not e["own"] and by is None else ""
+            if add:
+                return f"Nothing changed: {', '.join(a.name for a in add)} {'was' if len(add) == 1 else 'were'} already in #{ch.id}.{fixed}"
+            if by:
+                return f"#{ch.id} is there already, and it was not clear who should be added. Ask the boss who."
             return f"#{ch.id} already exists; nothing to change.{fixed}"
         self._save(d)
-        if "new topic" in done and self.w.roster_changed:
+        if (new or gone or "new topic" in done) and self.w.roster_changed:  # they walk in now, not at the next look
             try:
                 await self.w.roster_changed()
             except Exception:
@@ -189,6 +198,9 @@ class Channels:
     async def _opening(self, ch: Channel, first: Agent | None) -> None:
         """A silent new channel would stay silent (people rarely start in a cold one), so somebody opens it."""
         w = self.w
+        await w.settle_in()
+        if w.paused or self.s.channel(ch.id) is not ch:  # closed again in the meantime
+            return
         here = w.present(self.s.members(ch.id))
         if not here:
             return
@@ -201,18 +213,23 @@ class Channels:
     # --- asked in chat ----------------------------------------------------------------------------------------
     def rule(self) -> str:
         return (
-            "CHANNELS: only if the boss's LAST message clearly asks to create a channel, or to add people to one: write your normal short reply "
+            "CHANNELS: only if the boss's LAST message clearly asks to create a channel, or to add people to one. For a NEW channel: write your normal short reply "
             "and end it with [[CHANNEL: short-name | what it is for, one sentence | social or work | all, or the people's ids separated by "
             "commas | what news to keep up with there, a few words]]. 'social' means fun or an interest outside work. For news write none if it "
-            "makes no sense there, and for a channel that already exists write none unless the boss asks to follow something. "
-            f" If the boss didn't say who, use all. Ids: {', '.join(a.id for a in self.s.agents)}. "
+            "makes no sense there. If the boss didn't say who, use all. "
+            "To add people to a channel that EXISTS (you can do that for every channel listed here, also one you are not in): end your reply with "
+            "[[CHANNEL: its-name | add | the people's ids separated by commas]]. "
+            f"Existing channels: {', '.join(c.id for c in self.s.channels if not c.private)}. Ids of people: {', '.join(a.id for a in self.s.agents)}. "
             "Say you're setting it up, not that it is done. An idea or a question about channels is not a request. Never mention the marker."
         )
 
     async def run(self, a: Agent, ch: Channel, requests: list[str], ritual: bool = True) -> None:
         """Markers from a reply to the boss. The outcome line is written by code."""
         for raw in requests[:2]:
-            name, topic, kind, who, follow = ([x.strip() for x in raw.split("|")] + [""] * 5)[:5]
+            parts = [x.strip() for x in raw.split("|")]
+            if self.s.channel(channel_id(parts[0])) and len(parts) <= 3:  # the short form, for a channel that exists
+                parts = [parts[0], "", "", next((x for x in parts[1:] if self._only_names(x)), parts[-1] if parts[1:2] == ["add"] else "")]
+            name, topic, kind, who, follow = (parts + [""] * 5)[:5]
             social = {"social": True, "work": False}.get(kind.lower())
             result = await self.make(name, topic, who, social, by=a, follow=follow or None, ritual=ritual)
             self.w.tell(ch, a, result)

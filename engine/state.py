@@ -6,6 +6,8 @@ import json
 import sqlite3
 import time
 
+KEEP_CALLS = 500  # each holds a whole prompt, so this is a few megabytes
+
 
 class State:
     def __init__(self, path: str = ":memory:"):
@@ -85,6 +87,20 @@ class State:
                 status TEXT NOT NULL DEFAULT 'pending',  -- pending | approved | declined
                 decided_ts REAL
             );
+            CREATE TABLE IF NOT EXISTS calls (               -- the last things the model was asked, for the Debug window
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                seconds REAL NOT NULL,
+                what TEXT NOT NULL,
+                who TEXT NOT NULL,                       -- a name, or '' when it is nobody in particular
+                place TEXT NOT NULL,
+                model TEXT NOT NULL,
+                system TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                answer TEXT NOT NULL,
+                error TEXT NOT NULL,
+                shown INTEGER NOT NULL DEFAULT 0         -- the answer was posted or mailed, so the boss could see it
+            );
             CREATE TABLE IF NOT EXISTS mails (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts REAL NOT NULL,
@@ -114,6 +130,24 @@ class State:
             if col not in have:
                 self.db.execute(f"ALTER TABLE mails ADD COLUMN {col} TEXT")
         self.db.commit()
+
+    # --- what the model was asked ---------------------------------------
+    def add_call(self, **fields) -> None:
+        cur = self.db.execute(f"INSERT INTO calls({','.join(fields)}) VALUES({','.join('?' * len(fields))})", tuple(fields.values()))
+        self.db.execute("DELETE FROM calls WHERE id <= ?", (cur.lastrowid - KEEP_CALLS,))
+        self.db.commit()
+
+    def call_shown(self, answer: str) -> None:
+        self.db.execute("UPDATE calls SET shown=1 WHERE id=(SELECT MAX(id) FROM calls WHERE answer=? AND shown=0)", (answer,))
+        self.db.commit()
+
+    def calls(self) -> list[sqlite3.Row]:
+        """Newest first, without the long texts."""
+        return self.db.execute("SELECT id, ts, what, who, place, error, shown, substr(answer, 1, 200) AS answer, instr(answer, '[[') > 0 AS notes "
+                               "FROM calls ORDER BY id DESC").fetchall()
+
+    def call(self, cid: int) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM calls WHERE id=?", (cid,)).fetchone()
 
     # --- messages -----------------------------------------------------
     def add_message(self, channel, author_id, author_name, author_role, text, is_agent, ts=None) -> int:

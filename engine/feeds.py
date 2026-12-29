@@ -91,7 +91,7 @@ class Feeds:
             return ""
         nothing = follow is not None and follow.strip(" .").lower() in NOTHING
         try:
-            d = _json(await self.w.complete(st.main_model, self.SETUP_SYSTEM, self.setup_prompt(ch, "" if nothing else (follow or "")[:200]), 1500))
+            d = _json(await self.w.complete(st.main_model, self.SETUP_SYSTEM, self.setup_prompt(ch, "" if nothing else (follow or "")[:200]), 1500, what="Finds sources for a channel", place=f"#{ch.label}"))
         except Exception:
             log.warning("Could not set up #%s", ch.id, exc_info=True)
             d = {}
@@ -268,7 +268,7 @@ class Feeds:
             'worth sharing is a fine answer: then pick null.\nOutput: {"pick": <number or null>, "person": "<person id>"}'
         )
         try:
-            d = _json(await w.complete(self.s.settings.chatter_model, self.PICK_SYSTEM, prompt, 150))
+            d = _json(await w.complete(self.s.settings.chatter_model, self.PICK_SYSTEM, prompt, 150, what="Picks something to share", place=f"#{ch.label}"))
         except Exception:
             log.warning("Picking a headline failed", exc_info=True)
             return False

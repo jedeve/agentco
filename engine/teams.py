@@ -200,7 +200,7 @@ class Teams:
         if n <= 0:
             return False
         try:
-            d = _json(await self.w.complete(self.s.settings.chatter_model, TEAM_SYSTEM, self.generate_prompt(m, n), 900))
+            d = _json(await self.w.complete(self.s.settings.chatter_model, TEAM_SYSTEM, self.generate_prompt(m, n), 900, what="Makes up a team", who=m.name))
         except Exception:
             log.exception("Could not invent the team of %s", m.id)
             return False
@@ -433,7 +433,9 @@ class Teams:
             w.state.put("team_ts", str(w.now()))
             started = w.now()
             try:
-                d = _json(await w.complete(st.chatter_model, TEAM_SYSTEM, self.huddle_prompt(m, team, ch, scene), 700))
+                raw = await w.complete(st.chatter_model, TEAM_SYSTEM, self.huddle_prompt(m, team, ch, scene), 700, what="A team talks among themselves",
+                                       who=", ".join(x.name for x in [m, *team]), place=f"#{ch.label}")
+                d = _json(raw)
             except Exception:
                 log.exception("Huddle of %s failed", m.id)
                 return False
@@ -459,6 +461,8 @@ class Teams:
                 finally:
                     w._interruptible.pop(ch.id, None)
                 w.reactions.posted(ch, ref, w.state.add_message(ch.id, a.id, a.name, a.role, text, True, ts=w.now()), a.id)
+                if i == 0:
+                    w.state.call_shown(raw)
         return True
 
     # --- talking to the boss, and to their manager ----------------------------------------------
@@ -482,7 +486,8 @@ class Teams:
             + (" You must answer; do not reply PASS." if must else " If you have nothing real to add, reply exactly PASS.")
         )
         try:
-            raw = await w.complete(st.main_model if must else st.chatter_model, self.staff_system(p, ch.social), user, st.max_tokens)
+            raw = await w.complete(st.main_model if must else st.chatter_model, self.staff_system(p, ch.social), user, st.max_tokens,
+                                   what="Answers you" if must else "Joins in", who=p.name, place=f"#{ch.label}")
         except Exception:
             log.exception("LLM call failed for %s", p.id)
             return None
@@ -494,6 +499,7 @@ class Teams:
             return None
         ref = await w.say(ch.id, p, text, waited=max(0.0, w.now() - started))
         w.reactions.posted(ch, ref, w.state.add_message(ch.id, p.id, p.name, p.role, text, True, ts=w.now()), p.id)
+        w.state.call_shown(raw)
         return text
 
     async def answer_boss(self, p: Agent, ch: Channel, boss_text: str) -> bool:

@@ -97,6 +97,7 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({s["name"]: (s["value"], s["max"]) for s in d["stats"]}, {"cash": (5000000, None), "morale": (70, 100), "reputation": (40, 100)})
         [e] = d["calendar"]
         self.assertEqual((e["title"], e["mine"], e["who"]), ("Design review with Teo", False, ["Dr. Nova Reyes", "Teo Lindqvist"]))
+        self.assertEqual(e["ids"], ["nova", "teo"])
         d = await (await self.c.get("/api/state?c=pirate_radio")).json()
         self.assertEqual(d["key"], "pirate_radio")
         self.assertEqual((await self.c.get("/api/state?c=nope")).status, 404)
@@ -110,6 +111,44 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         titles = [e["title"] for e in (await (await self.c.get("/api/state")).json())["calendar"]]
         self.assertEqual(len(titles), 59)
         self.assertIn("Meeting 1", titles)
+
+    async def test_calendar_says_which_meetings_are_yours(self):
+        await self.login()
+        self.w.cal.add_event(self.w.s.agent("nova"), None, "15:00-16:00", "Budget talk", live={"kind": "meeting", "boss": True, "agenda": []})
+        [e] = (await (await self.c.get("/api/state")).json())["calendar"]
+        self.assertEqual((e["ids"], e["who"]), (["player", "nova"], ["You", "Dr. Nova Reyes"]))
+
+    async def test_debug_shows_what_you_did_not_see(self):
+        self.assertEqual((await self.c.get("/api/debug")).status, 401)
+        self.assertEqual((await self.c.get("/api/debug/1")).status, 401)
+        await self.login()
+        s, ch = self.w.s, self.w.s.channel("engineering")
+        for reply in ("All good.", "PASS", "Before four. [[PROMISE: 16:00 | the test report]]"):
+            self.llm.reply = reply
+            await self.w.speak(s.agent("teo"), ch, "chatter")
+
+        async def broken(*_, **__):
+            raise RuntimeError("no connection")
+        self.llm.complete = broken
+        with self.assertLogs("agentco", "ERROR"):
+            await self.w.speak(s.agent("teo"), ch, "chatter")
+        calls = (await (await self.c.get("/api/debug")).json())["calls"]
+        self.assertEqual([(c["shown"], c["hidden"]) for c in calls], [(False, True), (True, True), (False, True), (True, False)])
+        self.assertIn("no connection", calls[0]["error"])
+        self.assertEqual((calls[1]["who"], calls[1]["place"]), ("Teo Lindqvist", "#engineering"))
+        full = await (await self.c.get(f"/api/debug/{calls[1]['id']}")).json()
+        self.assertIn("[[PROMISE", full["answer"])
+        self.assertIn("Teo", full["system"])
+        self.assertTrue(full["prompt"])
+        self.assertEqual((await self.c.get("/api/debug/999")).status, 404)
+        self.assertEqual((await (await self.c.get("/api/debug?c=pirate_radio")).json())["calls"], [])
+
+    def test_only_the_last_calls_are_kept(self):
+        from engine.state import KEEP_CALLS
+        for i in range(KEEP_CALLS + 5):
+            self.w.state.add_call(ts=i, seconds=0, what="x", who="", place="", model="m", system="s", prompt="p", answer=str(i), error="")
+        rows = self.w.state.calls()
+        self.assertEqual((len(rows), rows[0]["answer"]), (KEEP_CALLS, str(KEEP_CALLS + 4)))
 
     async def test_employees(self):
         await self.login()

@@ -30,6 +30,7 @@ PRESENCE = {"online": "online", "away": "unavailable", "offline": "offline"}
 MEETING_CHECK = 10  # seconds between two looks at which meetings should start
 HEARTBEAT = 20  # seconds; the server drops someone to offline after about 30 without a sign of life
 JUST_SPOKE = 180  # seconds someone shows as online after saying something, whatever the hour
+SETTLE = (8, 20)  # seconds someone looks around after walking into a room, before they start typing
 STATUS = "org.matrix.msc4426.status"  # the profile field for the status text (MSC4426, not final yet)
 
 
@@ -218,8 +219,13 @@ class Office:
                 self.keys_by_room.pop(self.rooms.pop(cid), None)
             self._synced = roster
 
+    def _people(self, ch: Channel) -> list[Agent]:
+        """Who belongs in the room of a channel. Team members too, long before they say something there."""
+        teams = self.world.teams
+        return [*self.scenario.members(ch.id), *(teams.in_channel(ch) if teams.enabled else [])]
+
     def _roster(self) -> list:
-        channels = [(ch.id, ch.topic, [(a.id, a.name, a.role) for a in self.scenario.members(ch.id)]) for ch in self.scenario.channels]
+        channels = [(ch.id, ch.topic, [(a.id, a.name, a.role) for a in self._people(ch)]) for ch in self.scenario.channels]
         visitors = [m["guest"]["id"] for m in self.world.meetings.all() if m["status"] == "active" and m["guest"]]
         return [*channels, visitors]
 
@@ -263,7 +269,7 @@ class Office:
         agent = self.scenario.agent(ch.agent) if ch.agent else None
         boss = self.mx.uid(BOSS)
         owner = await self._user(agent) if agent else self.mx.uid(BOT)  # a DM holds only the two of you
-        people = [await self._user(a) for a in self.scenario.members(ch.id)]
+        people = [await self._user(a) for a in self._people(ch)]
         name = localpart(ch.id)
         room, is_new = self.rooms.get(ch.id), False
         if room is None:
@@ -429,7 +435,7 @@ class Office:
         inviter = self.mx.uid(BOT)  # in a DM the office is not there: then whoever of ours is (an interview in the HR chat)
         if inviter not in here:
             inviter = next((u for u in sorted(here) if u != self.mx.uid(BOSS)), uid)
-        await self._join(room, uid, inviter)  # team members and applicants come in when they first speak
+        await self._join(room, uid, inviter)  # visitors come in when they first speak
         return uid
 
     async def _typing(self, room: str, uid: str, on: bool) -> None:
@@ -444,8 +450,11 @@ class Office:
             await self.notice(channel_id, text)
             return None
         room, thread = self._place(channel_id)
+        came_in = self.uid(agent.id) not in (self.members.get(room) or ())
         uid = await self._as(room, agent)
         read, typing = self.world.wait_plan(text, waited)  # time spent generating already counts
+        if came_in:  # nobody walks in typing
+            read = max(read, random.uniform(*SETTLE))
         if read:
             await asyncio.sleep(read)  # "reading" the chat first
         if (seen := self.last_from_boss.get(room)):

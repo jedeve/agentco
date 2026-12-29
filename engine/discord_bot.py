@@ -607,10 +607,11 @@ class CompanyBot(discord.Client):
             held = w.meetings.available and (join or others)  # one person without you has nobody to talk to: they are just away
             entry = w.cal.add_event(a, None, when, title, source="boss", others=others or None,
                                     live={"kind": "meeting", "boss": join, "agenda": points} if held else None)
+            clash = w.cal.clash_text(entry) if entry else ""
             if entry and held:
                 w.meetings.soon(entry)
             await interaction.response.send_message(
-                f"Scheduled: {w.cal.when_text(entry)}." + (" A thread opens when it starts" + (", and you will be called in." if join else ".") if held else "") if entry else "I couldn't read that time (try 15:00-16:00, 'tomorrow 09:30' or 'in 20 minutes'), or it is already booked.",
+                f"Scheduled: {w.cal.when_text(entry)}." + (" A thread opens when it starts" + (", and you will be called in." if join else ".") if held else "") + (f"\n{clash}" if clash else "") if entry else "I couldn't read that time (try 15:00-16:00, 'tomorrow 09:30' or 'in 20 minutes'), or it is already booked.",
                 ephemeral=True,
             )
 

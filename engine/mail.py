@@ -353,8 +353,13 @@ class Mail:
                 f"its boss, {boss}. ABOUT THE COMPANY\n{self.s.setting}\n\nStay in the tone of your earlier mails and stick to what they said: same facts, same amounts. "
                 "Plain text, 30 to 120 words, signed with a name. Never name a real company or person, and never write a web address."
             )
-        raw = await w.complete(st.main_model, system, task, 900)
-        return HEADER_RE.sub("", w.clean(raw, a) if a else raw).strip()[:MAX_BODY]
+        raw = await w.complete(st.main_model, system, task, 900, what="Answers your mail", who=a.name if a else row["name"], place="mail")
+        text = HEADER_RE.sub("", w.clean(raw, a) if a else raw).strip()[:MAX_BODY]
+        from .world import is_pass
+
+        if text and not is_pass(text):
+            self.state.call_shown(raw)
+        return text
 
     def _address_book(self, a: Agent) -> str:
         people = ", ".join(f"{x.id} ({x.name}, {x.role})" for x in self.s.agents if x.id != a.id)
@@ -420,7 +425,8 @@ class Mail:
             'If so, output ONLY {"subject": "...", "body": "...", "to": [], "cc": []}. If not, output ONLY {}.'
         )
         try:
-            d = self._json(await w.complete(st.main_model, w.system_prompt(a, None, "mail"), task, 900))
+            raw = await w.complete(st.main_model, w.system_prompt(a, None, "mail"), task, 900, what="Considers mailing you", who=a.name, place="mail")
+            d = self._json(raw)
         except Exception:
             log.warning("Could not write a mail", exc_info=True)
             return False
@@ -430,6 +436,7 @@ class Mail:
         self.state.put(day, str(sent + 1))
         to, cc = self.addresses(d.get("to")), self.addresses(d.get("cc"))
         self.deliver(a, subject, body, to=to, cc=cc)
+        self.state.call_shown(raw)
         if st.memory_enabled:
             for x in self.members(to + cc):
                 if x.id != a.id:

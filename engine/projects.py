@@ -14,6 +14,7 @@ import re
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from .debug import mode_name
 from .scenario import Agent, Channel
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -232,7 +233,7 @@ class Projects:
     async def start(self, request: str = "") -> dict | None:
         """`request`: what the boss asked for. Without it the model comes up with something, or with nothing."""
         try:
-            p = self._clean_new(_json(await self.w.complete(self.s.settings.main_model, SYSTEM, self._new_prompt(request), 900)))
+            p = self._clean_new(_json(await self.w.complete(self.s.settings.main_model, SYSTEM, self._new_prompt(request), 900, what="Thinks of a project")))
         except Exception:
             log.warning("Could not set up a project", exc_info=True)
             return None
@@ -309,7 +310,7 @@ class Projects:
         may_ask = not p["ask"] and p["asks"] < MAX_ASKS and p["progress"] < 85 and not p["trouble"]
         was = p["ask"]
         try:
-            d = _json(await w.complete(st.main_model, SYSTEM, self._update_prompt(p, a, may_ask), 700))
+            d = _json(await w.complete(st.main_model, SYSTEM, self._update_prompt(p, a, may_ask), 700, what=f"Works on the project {p['title']}", who=a.name))
         except Exception:
             log.warning("Could not update the project %s", p["title"], exc_info=True)
             return False
@@ -391,13 +392,15 @@ class Projects:
         task = (f"Write a mail to the boss about this, because you need their decision: {facts}\nExplain briefly what is going on, name the choices in your own words with what they "
                 "lead to, say which one you would pick if you have a preference, and ask what it should be. No option numbers. Output only the text of the mail, without a subject line.")
         try:
-            body = PROJECT_RE.sub("", w.clean(await w.complete(self.s.settings.main_model, w.system_prompt(a, None, "mail"), task, 700), a)).strip()
+            raw = await w.complete(self.s.settings.main_model, w.system_prompt(a, None, "mail"), task, 700, what=mode_name("project_ask"), who=a.name, place="mail")
+            body = PROJECT_RE.sub("", w.clean(raw, a)).strip()
         except Exception:
             log.warning("Could not mail about the project %s", p["title"], exc_info=True)
             return False
         if not body:
             return False
         w.mail.deliver(a, f"{p['title']}: your decision", body)
+        self.state.call_shown(raw)
         return True
 
     def task_text(self, subject: str | None) -> str:

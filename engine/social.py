@@ -187,7 +187,7 @@ class Social:
             'Output {"relations": [{"a": "<id>", "b": "<id>", "delta": <-2..2>, "note": "..."}], "gag": null or "<at most 15 words>"}.'
         )
         try:
-            d = _json(await w.complete(st.chatter_model, SOCIAL_SYSTEM, user, 500))
+            d = _json(await w.complete(st.chatter_model, SOCIAL_SYSTEM, user, 500, what="Keeps track of who gets on with whom"))
             if not isinstance(d, dict):
                 raise ValueError("no JSON object")
         except Exception:
@@ -279,7 +279,7 @@ class Social:
 
     async def generate_arc(self, a: Agent) -> dict | None:
         try:
-            d = _json(await self.w.complete(self.s.settings.main_model, ARC_SYSTEM, self.arc_prompt(a), 900))
+            d = _json(await self.w.complete(self.s.settings.main_model, ARC_SYSTEM, self.arc_prompt(a), 900, what="Makes up a personal storyline", who=a.name))
             arc = self.sanitize_arc(d, a) if isinstance(d, dict) else None
         except Exception:
             log.warning("Arc generation failed", exc_info=True)
@@ -436,7 +436,7 @@ class Social:
         if len(voters) < 2:
             return "Not enough people are around in that channel for a poll."
         try:
-            d = _json(await w.complete(st.main_model, POLL_SYSTEM, self.poll_prompt(question, options, voters, ch, caller), 900))
+            d = _json(await w.complete(st.main_model, POLL_SYSTEM, self.poll_prompt(question, options, voters, ch, caller), 900, what="Votes in a poll", place=f"#{ch.label}"))
             raw_votes = d["votes"]
         except Exception:
             log.warning("Poll failed", exc_info=True)

@@ -89,7 +89,7 @@ async def labels(world) -> Translate:
                 "You translate short labels for office documents. Output ONLY a JSON object, no prose.",
                 f"Translate each value into {language}. Keep every {{placeholder}} exactly as it is, and keep the keys. Weekdays and "
                 f"months: as written in the middle of a date. Translate REAL and ESTIMATE too (keep the capitals, and use the same two words everywhere).\n{json.dumps({str(i): s for i, s in enumerate(LABELS)}, ensure_ascii=False)}",
-                4000,
+                4000, what="Translates words for documents",
             )
             table = clean_labels(raw)
             world.state.put(key, json.dumps(table, ensure_ascii=False))

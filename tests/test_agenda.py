@@ -9,6 +9,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from engine.agenda import hhmm, parse_when  # noqa: E402
+from test_hr import go  # noqa: E402
 from test_world import TUESDAY_11, make, run  # noqa: E402
 
 
@@ -44,6 +45,81 @@ class ParseTests(unittest.TestCase):
         for junk in ("", "soon", "whenever", "25:00", "15:70", "tomorrow", "next week"):
             self.assertIsNone(self.p(junk), junk)
         self.assertEqual(self.p("tomorrow", day_only_ok=True), ("Wed 11:00", None))
+
+
+class ClashTests(unittest.TestCase):
+    """Two meetings at the same time. TUESDAY_11 is a Tuesday, 11:00."""
+
+    def setUp(self):
+        self.w, self.said, self.llm = world()
+        self.cal, self.ch = self.w.cal, self.w.s.channel("engineering")
+        self.add("nova", "15:00-16:00", "Budget talk", ["vera"])
+
+    def add(self, who, when, title, others=(), **kw):
+        return self.cal.add_event(self.w.s.agent(who), self.ch, when, title, others=list(others), **kw)
+
+    def at(self, e):
+        return self.cal.when_text(e), e["end"] - e["start"]
+
+    def chat(self, text, agent="teo"):
+        self.llm.reply = lambda m, s, u: text if "Let the boss (or the channel) know" not in u else "It moved."
+        go(self.w, self.w.speak(self.w.s.agent(agent), self.ch, "chatter"))
+
+    def told(self):
+        return [u for _, _, u in self.llm.calls if "Let the boss (or the channel) know" in u]
+
+    def test_a_clash_moves_to_when_everybody_is_free_and_is_told(self):
+        self.add("teo", "16:00-16:40", "Test run")
+        self.chat("Let's meet. [[EVENT: 15:30-16:30 | engine review with @nova]]")
+        e = self.cal.entries()[-1]
+        self.assertEqual(self.at(e), ("today 16:45", 3600))
+        [u] = self.told()
+        self.assertIn("could not be today 15:30, because Dr. Nova Reyes and Teo Lindqvist already had something then. It is now today 16:45", u)
+        self.assertNotIn("Budget talk", u.split("know the following")[1])
+        self.assertEqual(self.cal.clashes(e), [])
+
+    def test_no_clash_changes_nothing(self):
+        self.chat("Ok. [[EVENT: 16:00-17:00 | engine review with @nova]]")  # right after the other one
+        self.assertEqual(self.at(self.cal.entries()[-1]), ("today 16:00", 3600))
+        self.assertEqual(self.told(), [])
+
+    def test_the_same_meeting_said_by_the_other_person_is_not_a_second_one(self):
+        self.chat("See you then! [[EVENT: 15:00 | budget talk with @nova]]", "vera")
+        self.assertEqual(len(self.cal.entries()), 1)
+        self.assertEqual(self.told(), [])
+
+    def test_a_bigger_meeting_at_the_same_time_is_another_one(self):
+        e = self.add("teo", "15:00-16:00", "Engine review", ["nova", "vera"], movable=True)
+        self.assertEqual(self.cal.when_text(e), "today 16:00")
+        self.assertIsNotNone(self.add("priya", "15:00-16:00", "Launch", ["nova"], source="boss"))
+        self.assertIsNone(self.add("nova", "15:00-16:00", "Budget talk", ["vera"], source="boss"))
+
+    def test_a_full_day_goes_to_the_next_work_day(self):
+        self.add("nova", "16:00-18:00", "Long review")
+        self.assertEqual(self.at(self.add("teo", "15:30-16:30", "Engine review", ["nova"], movable=True)), ("tomorrow 09:00", 3600))
+        self.add("nova", "friday 14:00-18:00", "Demo")
+        e = self.add("teo", "friday 17:00", "Drawings", ["nova"], movable=True)
+        self.assertEqual(datetime.fromtimestamp(e["start"], self.w.tz).strftime("%a %H:%M"), "Mon 09:00")
+
+    def test_your_time_stays_and_you_hear_who_is_busy(self):
+        live = {"kind": "meeting", "boss": True, "agenda": []}
+        e = self.add("teo", "15:30-16:30", "Engine review", ["nova"], source="boss", live=live)
+        self.assertEqual(self.at(e), ("today 15:30", 3600))
+        self.assertIn("Dr. Nova Reyes already has something then", self.cal.clash_text(e))
+        later = self.add("marcus", "15:30-16:30", "Invoices", live=live, movable=True)  # you are busy yourself now
+        self.assertIn("because the boss already had something then", later["moved"])
+        self.assertEqual(self.cal.when_text(later), "today 16:30")
+
+    def test_colleagues_see_when_somebody_is_busy_but_not_with_what(self):
+        self.add("marcus", "friday 10:00-11:00", "Secret plan")
+        s = self.cal.prompt_section(self.w.s.agent("teo"))
+        self.assertIn("- Dr. Nova Reyes: today 15:00-16:00", s)
+        self.assertIn("- Marcus Hale: Friday 10:00-11:00", s)
+        self.assertNotIn("Budget", s)
+        self.assertNotIn("Secret", s)
+        self.assertIn("Budget talk", self.cal.prompt_section(self.w.s.agent("nova")))
+        self.w.clock[0] += 6 * 3600
+        self.assertNotIn("Nova", self.cal.prompt_section(self.w.s.agent("teo")))  # over
 
 
 class LoosePromiseTests(unittest.TestCase):

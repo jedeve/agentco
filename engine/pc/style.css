@@ -47,7 +47,9 @@ input, select, textarea { width: 100%; min-height: 44px; padding: 10px 12px; bor
 
 #w-files { left: 180px; top: 64px; width: min(980px, calc(100vw - 204px)); height: min(640px, calc(100vh - 144px)); }
 
-#w-calendar .content, #w-mail .content, #w-employees .content, #w-files .content { display: flex; flex-direction: column; overflow: hidden; container-type: inline-size; }
+#w-debug { left: 190px; top: 52px; width: min(1080px, calc(100vw - 214px)); height: calc(100vh - 140px); }
+
+#w-debug .content, #w-calendar .content, #w-mail .content, #w-employees .content, #w-files .content { display: flex; flex-direction: column; overflow: hidden; container-type: inline-size; }
 /* after the windows' own sizes, which it overrules */
 .window.max { left: 0 !important; top: 0 !important; right: 0 !important; bottom: 60px !important; width: auto !important; height: auto !important;
   max-width: none !important; max-height: none !important; border-radius: 0; }
@@ -98,6 +100,11 @@ input, select, textarea { width: 100%; min-height: 44px; padding: 10px 12px; bor
 .empty { padding: 20px; color: var(--muted); }
 
 .tools input[type=search] { max-width: 360px; }
+.tools select { width: auto; }
+.said { color: var(--muted) !important; }
+.failed { color: #a5301b !important; }
+.raw { white-space: pre-wrap; padding: 14px 16px; margin-bottom: 20px; border-radius: 10px; background: var(--list); font-size: 14px; line-height: 1.55; }
+.read summary { min-height: 44px; display: list-item; align-content: center; font-weight: 600; cursor: pointer; }
 .count { flex: none; padding: 12px 18px 0; font-size: 14px; color: var(--muted); }
 .from h3 { margin: 0; }
 .read dl { display: grid; grid-template-columns: max-content 1fr; gap: 8px 22px; margin: 20px 0 24px; }
@@ -166,7 +173,14 @@ progress::-moz-progress-bar { background: var(--blue); border-radius: 5px; }
 .waits { background: #fff0cc; border-radius: 10px; padding: 8px 12px; font-size: 14px; }
 .small { font-size: 14px; color: var(--muted); }
 .tools h3 { align-self: center; margin-left: 6px; font-size: 17px; }
-.weekview { flex: 1; min-height: 0; overflow: auto; }
+.calendars { flex: none; width: 200px; padding: 10px 8px; overflow-y: auto; background: var(--list); border-right: 1px solid var(--line); }
+.calendars label { min-height: 36px; padding: 0 8px; display: flex; align-items: center; gap: 10px; border-radius: 6px; font-size: 14px; cursor: pointer; }
+.calendars label:hover { background: var(--soft); }
+.calendars input { flex: none; width: 18px; height: 18px; min-height: 0; margin: 0; padding: 0; cursor: pointer; }
+.calendars span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.calendars h4 { margin: 12px 8px 4px; font-size: 13px; color: var(--muted); }
+#calendar-pick { display: none; }
+.weekview { flex: 1; min-width: 0; min-height: 0; overflow: auto; }
 .weekhead, .weekgrid { display: grid; grid-template-columns: 56px repeat(7, minmax(0, 1fr)); min-width: 700px; }
 .weekhead { position: sticky; top: 0; z-index: 1; background: #fff; border-bottom: 1px solid var(--line); }
 .dayhead { min-width: 0; padding: 6px 4px; text-align: center; border-left: 1px solid var(--line); line-height: 1.3; }
@@ -177,10 +191,9 @@ progress::-moz-progress-bar { background: var(--blue); border-radius: 5px; }
 .hours span { display: block; height: 48px; padding-right: 8px; text-align: right; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); }
 .daycol { position: relative; height: 1152px; border-left: 1px solid var(--line); background: repeating-linear-gradient(var(--line) 0 1px, transparent 1px 48px); }
 .daycol.free { background-color: var(--list); }
-.meet { position: absolute; margin-left: 1px; min-height: 22px; padding: 3px 6px; overflow: hidden; text-align: left; border-radius: 6px; border-left: 4px solid var(--blue);
-  background: var(--pale); font-size: 12px; line-height: 1.3; display: flex; flex-direction: column; }
+.meet { position: absolute; margin-left: 1px; min-height: 22px; padding: 3px 6px; overflow: hidden; text-align: left; border-radius: 6px; border-left: 4px solid var(--whose);
+  background: color-mix(in srgb, var(--whose) 17%, #fff); font-size: 12px; line-height: 1.3; display: flex; flex-direction: column; }
 .meet > * { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.meet.mine { background: #fbe0d8; border-left-color: #b5432a; }
 .meet.past { opacity: .65; }
 .meet[aria-current=true] { outline: 2px solid var(--ink); opacity: 1; }
 .nowline { position: absolute; left: 0; right: 0; height: 2px; background: #d0321a; pointer-events: none; }
@@ -233,6 +246,10 @@ progress::-moz-progress-bar { background: var(--blue); border-radius: 5px; }
   .details .c-type { display: none; }
 }
 @container (max-width: 640px) {
+  #calendar-pick { display: block; }
+  #calendar-split { flex-direction: column; }
+  .calendars { display: none; width: 100%; max-height: 45%; border-right: 0; border-bottom: 1px solid var(--line); }
+  .picking .calendars { display: block; }
   .places, .details .c-from, .details .c-size { display: none; }
   .details .cols { grid-template-columns: minmax(0, 1fr) 142px; }
   .details .entry { grid-template-columns: 22px minmax(0, 1fr) 142px; min-height: 48px; }

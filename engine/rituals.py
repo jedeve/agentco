@@ -221,7 +221,7 @@ class Rituals:
             'people.\nOutput: {"question": "...", "options": ["...", "..."]}'
         )
         try:
-            d = _json(await w.complete(self.s.settings.main_model, self.IDEA_SYSTEM, prompt, 400))
+            d = _json(await w.complete(self.s.settings.main_model, self.IDEA_SYSTEM, prompt, 400, what="Thinks of options for a vote", place=f"#{ch.label}"))
             done = {p.lower() for p in r["past"]}
             options = list(dict.fromkeys(o.strip()[:80] for o in d["options"] if isinstance(o, str) and o.strip() and o.strip().lower() not in done))[:5]
             question = str(d["question"]).strip()[:200]

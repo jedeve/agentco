@@ -5,7 +5,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import ANY, AsyncMock
+from unittest.mock import ANY, AsyncMock, patch
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -163,8 +163,25 @@ class RoomTests(unittest.TestCase):
         b = bot()
         o = b.offices[0]
         guest = o.scenario.agent("nova").__class__(id="robin", name="Robin Vale", role="Applicant", personality="")
-        run(o._say("dm-dana", guest, "hello"))
+        with patch("engine.matrix_bot.asyncio.sleep", AsyncMock()) as sleep:
+            run(o._say("dm-dana", guest, "hello"))
+            self.assertGreaterEqual(sleep.await_args_list[0].args[0], 8)  # nobody walks in typing
+            sleep.reset_mock()
+            run(o._say("dm-dana", guest, "hello again"))
+            sleep.assert_not_awaited()
         self.assertIn("@ac_space_company.robin:test", b.mx.members[o.rooms["dm-dana"]])
+
+    def test_team_members_are_there_before_they_speak(self):
+        b = bot()
+        o = b.offices[0]
+        o.world.s.settings.teams_enabled = True
+        o.world.teams._save_named(o.scenario.agent("nova"), [{"id": "nova-sam", "name": "Sam Field", "role": "Technician", "personality": "x"}])
+        run(o.sync_if_changed())
+        sam = "@ac_space_company.nova-sam:test"
+        self.assertIn(sam, b.mx.members[o.rooms["engineering"]])
+        self.assertNotIn(sam, b.mx.members[o.rooms["boardroom"]])
+        self.assertNotIn(sam, b.mx.members[o.rooms["dm-nova"]])
+        self.assertEqual(b.mx.sent, [])
 
 
 class MeetingRoomTests(unittest.TestCase):
