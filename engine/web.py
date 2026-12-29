@@ -1,4 +1,4 @@
-"""The office PC: a small password-protected web page with your mail, the employees, the company's figures and today's calendar.
+"""The office PC: a small password-protected web page with your mail, files, the employees, the company's figures and the calendar.
 
 It runs inside the bot (same event loop, same database), so there is nothing else to start. Without PC_PASSWORD it stays off."""
 from __future__ import annotations
@@ -88,6 +88,7 @@ class OfficePC:
         app.router.add_post("/api/mail", self._write)
         app.router.add_post("/api/mail/{id:[0-9]{1,15}}/{what:seen|delete}", self._mark)
         app.router.add_get("/api/mail/{id:[0-9]{1,15}}/file", self._file)
+        app.router.add_get("/api/files/{place:chat|mail}/{id:[0-9]{1,15}}", self._any_file)
         app.router.add_post("/api/pause", self._pause)
         return app
 
@@ -173,10 +174,12 @@ class OfficePC:
             "chat": self.chat, "key": w.s.key, "company": w.s.company, "boss": w.s.player_full_name, "tz": getattr(w.tz, "key", "UTC"), "now": w.now(),
             "paused": w.paused, "notice": self._notice(w), "holiday": w.holiday_name(w.local_now().date()) or "",
             "stats": [{"name": k, "value": v, "max": limits[k][1] if k in limits and limits[k][0] == 0 and limits[k][1] <= 1000 else None} for k, v in w.state.stats().items()],
-            "ongoing": w.ongoing(), "holidays": self._holidays(w),
+            "ongoing": w.story_lines(), "projects": w.projects.view(), "holidays": self._holidays(w),
             "out": [{"name": w.s.agent(i).name, "back": f"{datetime.fromtimestamp(w.absence(i)['until'], w.tz):%A}"} for i in sorted(w.absent_ids())],
             "people": [{"id": a.id, "name": a.name, "role": a.role} for a in w.s.agents],
             "calendar": self._calendar(w), "mails": w.mail.view(), "employees": self._employees(w),
+            "files": [{"place": f["place"], "id": f["id"], "ts": f["ts"], "from": f["author"], "title": f["title"], "name": f["name"], "size": f["size"],
+                       "outside": bool(f["outside"])} for f in w.state.files()],
             "groups": [{"id": f"group:{g}", "name": f"{g}@", "size": len(m)} for g, m in w.mail.groups().items()],
         })
 
@@ -264,7 +267,13 @@ class OfficePC:
         return web.json_response({"ok": True})
 
     async def _file(self, request: web.Request) -> web.Response:
-        found = self._world(request).state.mail_file(int(request.match_info["id"]))
+        return self._download(self._world(request).state.mail_file(int(request.match_info["id"])))
+
+    async def _any_file(self, request: web.Request) -> web.Response:
+        return self._download(self._world(request).state.file(request.match_info["place"], int(request.match_info["id"])))
+
+    @staticmethod
+    def _download(found: tuple[str, bytes] | None) -> web.Response:
         if found is None:
             raise web.HTTPNotFound()
         return web.Response(body=found[1], content_type="application/octet-stream", headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(found[0], safe='')}"})

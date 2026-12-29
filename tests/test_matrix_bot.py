@@ -90,6 +90,7 @@ def bot(keys=("space_company",), opened=True):
             o.world.wait_plan = lambda *a: (0, 0)
             o.chatter_loop = AsyncMock()
             o.status_loop = AsyncMock()
+            o.meeting_loop = AsyncMock()
             if opened:
                 await o.open()
         b._ready.set()
@@ -164,6 +165,72 @@ class RoomTests(unittest.TestCase):
         guest = o.scenario.agent("nova").__class__(id="robin", name="Robin Vale", role="Applicant", personality="")
         run(o._say("dm-dana", guest, "hello"))
         self.assertIn("@ac_space_company.robin:test", b.mx.members[o.rooms["dm-dana"]])
+
+
+class MeetingRoomTests(unittest.TestCase):
+    def setUp(self):
+        self.b = bot()
+        self.o = self.b.offices[0]
+        self.w = self.o.world
+        self.now = [self.w.now()]
+        self.w.now = lambda: self.now[0]
+
+    def open(self, title="engine review", boss=True):
+        self.w.meetings._save([{"id": "m1", "event": "1", "title": title, "people": ["nova", "vera"], "guest": None, "boss": boss, "ch": "boardroom",
+                                "agenda": ["Launch date"], "thread": None, "status": "active"}])
+        room = run(self.o._start_thread("boardroom", title))
+        key = f"boardroom~{room}"
+        self.w.meetings._set("m1", thread=key)
+        return room, key
+
+    def listed(self, room):
+        return self.b.mx.state[(self.o.space, f"m.space.child/{room}")]
+
+    def test_a_room_with_only_the_people_who_attend(self):
+        room, key = self.open()
+        self.assertNotIn(room, self.o.rooms.values())
+        self.assertEqual(self.b.mx.members[room], {BOSS, NOVA, "@ac_space_company.vera:test", "@agentco:test"})
+        self.assertTrue(self.listed(room))
+        self.assertEqual([a.id for a in self.w.s.members(key)], [a.id for a in self.w.s.agents if a.id in ("nova", "vera")])
+        self.assertIn("engine review", self.w.s.channel(key).label)
+        run(self.o._say(key, self.w.s.agent("nova"), "Let's start"))
+        self.assertEqual(self.b.mx.sent[-1][0], room)
+        self.assertNotIn("m.relates_to", self.b.mx.sent[-1][2])
+
+    def test_what_you_write_there_belongs_to_the_meeting(self):
+        room, key = self.open()
+        self.w.on_boss_message = AsyncMock()
+        for extra in ({}, {"m.relates_to": {"rel_type": "m.thread", "event_id": "$n", "is_falling_back": True}}):
+            deliver(self.b, {**event(self.o, "boardroom", "hello", **extra), "room_id": room})
+            self.assertEqual(self.w.on_boss_message.await_args.args, (key, "hello"))
+
+    def test_it_is_known_after_a_restart(self):
+        room, key = self.open()
+        for d in (self.o.keys_by_room, self.w.s.threads, self.w.s.attending, self.o.members):
+            d.clear()
+        run(self.o._restore_meeting_rooms())
+        self.assertEqual((self.o.keys_by_room[room], self.w.s.threads[key]), (key, "engine review"))
+        self.assertIn(NOVA, self.o.members[room])
+
+    def test_it_goes_away_a_day_after_the_last_message(self):
+        room, key = self.open()
+        self.now[0] += 30 * 3600
+        run(self.o._close_meeting_rooms())
+        self.assertIn(room, self.o.keys_by_room)  # still going on
+        self.w.meetings._set("m1", status="done")
+        self.w.state.add_message(key, "boss", "You", "boss", "one more thing", False, ts=self.now[0])
+        self.now[0] += 23 * 3600
+        run(self.o._close_meeting_rooms())
+        self.assertIn(room, self.o.keys_by_room)
+        self.now[0] += 2 * 3600
+        run(self.o._close_meeting_rooms())
+        self.assertEqual((self.b.mx.members[room], self.listed(room), self.o._meeting_rooms()), (set(), {}, {}))
+        self.assertNotIn(room, self.o.keys_by_room)
+
+    def test_a_server_that_refuses_gives_no_room(self):
+        self.b.mx.request = AsyncMock(side_effect=MatrixError(500, {"errcode": "M_UNKNOWN"}))
+        self.w.meetings._save([])
+        self.assertIsNone(run(self.o._start_thread("boardroom", "x")))
 
 
 class OutputTests(unittest.TestCase):

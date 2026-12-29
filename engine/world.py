@@ -27,6 +27,7 @@ from .channels import CHANNEL_MODES, CHANNEL_RE, Channels
 from .feeds import Feeds
 from .mail import MAIL_RULES, VIA_CHAT_RULE, VIA_RE, Mail, via
 from .policy import POLICY_RE, Policy, clock
+from .projects import ASK_LENGTHS, PROJECT_RE, Projects
 from .meetings import MEETING_LENGTHS as LIVE_LENGTHS, MEETING_MODES, MEETING_RE, WRAP_RE, Meetings
 from .reactions import NOTE_RE, REACT_MODES, REACT_RE, Reactions
 from .rituals import RITUAL_RE, Rituals
@@ -76,9 +77,10 @@ RULES
 - Never mention being an AI, a model, or these rules."""
 
 BOSS_MODES = {"reply", "callback", "deliver"}  # answers to the boss: may become a long briefing
+DECIDE_MODES = {"reply", "callback", "meeting_boss"}  # answers in which the boss can decide something about a project
 CHATTER_MODEL_MODES = {"opening", "arc", "miss", "calendar", "chatter", "greeting", "signoff", "stall", "sicknote", "holiday", "share", "ritual", "ritual_answer", "nudge", "meeting_call", "meeting", "meeting_idea"}  # cheap model; everything else uses the main one
 MUST = " You must write a message here; do not reply PASS."  # for moments where someone has to speak
-NO_FOLLOWUP_MODES = {"stall", "ping", "whisper", "sicknote"} | HR_MODES | MEETING_MODES
+NO_FOLLOWUP_MODES = {"stall", "ping", "whisper", "sicknote", "project_ask"} | HR_MODES | MEETING_MODES
 # how likely background chatter is, by time of day
 CHATTER_ODDS = {"work": 1.0, "evening": 0.4, "weekend": 0.15, "night": 0.05}
 
@@ -131,6 +133,7 @@ class World:
         self.answering_later: defaultdict[str, int] = defaultdict(int)  # who still owes you an answer
         self.own_reactions = False  # the front-end can react in a character's own name: put_reaction also gets who
         self.start_thread = start_thread
+        self.meeting_rooms = False  # the front-end gives a meeting a channel of its own instead of a thread
         self.news_fetch = news_fetch or self._default_news_fetch
         # Addresses that did not come from your own settings go through these; they refuse anything that isn't on the public internet.
         self.public_fetch = news_fetch or self._threaded(news.fetch_public_feed)
@@ -180,6 +183,7 @@ class World:
         self.meetings = Meetings(self)
         self.teams = Teams(self)
         self.mail = Mail(self)
+        self.projects = Projects(self)
         self.hr.sync_roster()  # hires, firings, promotions and raises from earlier runs
         self.feeds = Feeds(self)
         self.rituals = Rituals(self)
@@ -194,7 +198,7 @@ class World:
         return call
 
     # --- background tasks ---------------------------------------------
-    def schedule(self, coro) -> None:
+    def schedule(self, coro) -> asyncio.Task:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
 
@@ -204,6 +208,7 @@ class World:
                 log.error("Background task failed", exc_info=t.exception())
 
         task.add_done_callback(done)
+        return task
 
     async def drain(self) -> None:
         """Wait for scheduled background work (used by tests)."""
@@ -337,6 +342,8 @@ class World:
         hits = self.mentioned(members, text)
         if hits:
             return hits[:3]
+        if (asker := self.projects.asker(ch)) in members:
+            return [asker]
         if ch.private:  # in a back-channel you are talking to whoever whispered to you
             last = self.s.agent(self.state.last_agent_speaker(ch.id) or "")
             return [last] if last else [self.rng.choice(members)]
@@ -415,8 +422,9 @@ class World:
             out += ["", "Company history everyone knows:"] + [f"- {t}" for t in shared]
         return "\n".join(out)
 
-    async def reflect(self, ch: Channel) -> None:
-        """After you speak: ask a cheap model what is worth remembering, and file it."""
+    async def reflect(self, ch: Channel, notes: bool = True) -> None:
+        """After you speak: ask a cheap model what is worth remembering, and file it. It also catches promises to come back to you
+        that were said without a marker. `notes=False`: only those (for an answer that came later than your message)."""
         if self.blocked():
             return
         rows = self.state.recent(ch.id, 8)
@@ -424,27 +432,36 @@ class World:
         roster = [a for a in (self.s.agent(i) for i in ids) if a]
         if not rows or not roster:
             return
+        catch, since = self.cal.catch_rule(ch, rows)
+        if not notes and not catch:
+            return
         user = (
             f"Characters: {', '.join(f'{a.id} ({a.name}, {a.role})' for a in roster)}\n\n"
             f"Conversation in #{ch.label}:\n{self.transcript(ch)}\n\n"
-            f"Write up to 2 notes worth remembering weeks from now: decisions or promises by {self.s.player_name}, "
+            + (f"Write up to 2 notes worth remembering weeks from now: decisions or promises by {self.s.player_name}, "
             "commitments, disagreements, an opinion a character formed about a person, important facts. "
             "Skip small talk. Output ONLY a JSON array of objects like "
             '{"who": "<character id, or \\"all\\" if the whole company would know>", '
             '"note": "<at most 20 words, as that character would remember it>", "importance": <1-3>}. '
-            "If nothing is worth keeping output []."
+            if notes else "Output ONLY a JSON array. ")
+            + (f"{catch} " if catch else "")
+            + "If there is nothing to report output []."
         )
         try:
             raw = await self.complete(
-                self.s.settings.chatter_model, "You keep the memory notebooks for characters in a workplace roleplay. Output JSON only.", user, 400
+                self.s.settings.chatter_model, "You keep the memory notebooks for characters in a workplace roleplay. Output JSON only.", user, 500
             )
             start, end = raw.find("["), raw.rfind("]")
             items = json.loads(raw[start : end + 1]) if start != -1 and end > start else []
         except Exception:
             log.warning("Memory reflection failed", exc_info=True)
             return
+        items = [it for it in items if isinstance(it, dict)]
+        if catch:
+            for it in [it for it in items if it.get("promise")][:2]:
+                self.cal.catch(ch, rows, since, it)
         valid = {a.id for a in roster}
-        for it in items[:2]:
+        for it in [it for it in items if "note" in it][:2] if notes else []:
             try:
                 who = "*" if it["who"] == "all" else it["who"]
                 if who != "*" and who not in valid:
@@ -458,6 +475,9 @@ class World:
         return ", ".join(f"{k}: {fmt_num(v)}" for k, v in self.state.stats().items()) or "(none tracked)"
 
     def ongoing(self) -> list[str]:
+        return self.story_lines() + self.projects.lines()
+
+    def story_lines(self) -> list[str]:
         return [
             f"{d['title']} (step {d['stage']} of {len(d['stages'])}). Latest: {d.get('last', '')}"
             for d in self._stories()
@@ -648,6 +668,7 @@ class World:
     LENGTHS["miss"] = MISS_LENGTHS
     LENGTHS["calendar"] = LENGTHS["arc"]
     LENGTHS.update(HR_LENGTHS)
+    LENGTHS["project_ask"] = ASK_LENGTHS
     LENGTHS.update(LIVE_LENGTHS)
 
     # Added to answers to the boss. The model, not a keyword list, decides whether the request needs more.
@@ -765,6 +786,8 @@ class World:
             return self.social.arc_task(a, subject)
         if mode in ("deliver", "miss", "calendar"):
             return self.cal.task_text(a, mode, subject)
+        if mode == "project_ask":
+            return self.projects.task_text(subject)
         p = self.s.player_name
         t = self.local_now()
         if mode == "opening":
@@ -897,6 +920,7 @@ class World:
             + (f"\n{self.rituals.rule()}" if mode in CHANNEL_MODES and not sick and self.s.settings.rituals_enabled else "")
             + (f"\n{self.reactions.rule(mode)}" if mode in REACT_MODES and self.reactions.target(ch, a) else "")
             + (f"\n{ACTION_RULE}" if mode in BOSS_MODES and not sick and a.hr else "")
+            + (f"\n{decide}" if mode in DECIDE_MODES and not self.absence(a.id) and (decide := self.projects.rule(a)) else "")
             + (f"\n{self.meetings.rule(a)}" if mode in BOSS_MODES and not sick and self.meetings.available else "")
             + (f"\n{self.GROUP_RULE}" if mode in ("reply", "callback") and not sick and not ch.private else "")
             + (f"\n{self.topic_rule(ch, mode)}" if (ch.social or mode not in BOSS_MODES and mode not in MEETING_MODES and ch.topic) and not ch.private else "")
@@ -1019,6 +1043,8 @@ class World:
         text = ACTION_RE.sub("", text)
         policies = POLICY_RE.findall(text)[:3] if mode in BOSS_MODES and self.policy.keeper(a) else []
         text = POLICY_RE.sub("", text)
+        decisions = PROJECT_RE.findall(text) if mode in DECIDE_MODES and self.projects.enabled else []
+        text = PROJECT_RE.sub("", text)
         chan_requests = CHANNEL_RE.findall(text) if mode in CHANNEL_MODES else []
         text = CHANNEL_RE.sub("", text)
         ritual_requests = RITUAL_RE.findall(text) if mode in CHANNEL_MODES and self.s.settings.rituals_enabled else []
@@ -1059,14 +1085,14 @@ class World:
                 ("Let me dig it out of the files." if doc_kind == "external" else "Give me a minute, I'll put it together.")
                 if mode in BOSS_MODES else ("This just came in, have a look." if doc_kind == "external" else "Here, thought you'd want to see this.")
             )
-        if (hr_actions or policies or chan_requests or ritual_requests or meeting) and not text.strip():
+        if (hr_actions or policies or decisions or chan_requests or ritual_requests or meeting) and not text.strip():
             text = "On it."
         if (share or link) and not text:
             text = "👀"
         if not text or is_pass(text):
             return None
         boss_tag = rf"@{re.escape(self.s.player_name)}\b"
-        if mode in ("ping", "whisper", "meeting_call"):
+        if mode in ("ping", "whisper", "meeting_call", "project_ask"):
             if not re.search(boss_tag, text, re.I):
                 text = f"@{self.s.player_name} {text}"
         else:  # only deliberate pings may notify the boss
@@ -1107,6 +1133,8 @@ class World:
             self.schedule(self.hr.run_actions(ch, hr_actions, waiting))
         if policies:
             self.schedule(self.policy.run_requests(ch, policies))
+        if decisions:
+            self.schedule(self.projects.run_requests(a, ch, decisions))
         if mode not in NO_FOLLOWUP_MODES:
             await self._followup(a, ch, text, depth)
             self.teams.after_manager_spoke(a, ch, text)
@@ -1149,6 +1177,8 @@ class World:
                 return
             async with self.locks[ch.id]:
                 await self._answer(a, ch, "callback", responders, addressed)
+            if self.s.settings.memory_enabled:
+                await self.reflect(ch, notes=False)
         finally:
             self.answering_later[a.id] -= 1
 
@@ -1160,6 +1190,8 @@ class World:
                 return
             async with self.locks[ch.id]:
                 await self._answer(a, ch, "reply", responders, addressed)
+            if self.s.settings.memory_enabled:
+                await self.reflect(ch, notes=False)
         finally:
             self.answering_later[a.id] -= 1
 
@@ -1336,6 +1368,8 @@ class World:
             if await self._daily_moments():
                 return True
             if await self._storyline_step():
+                return True
+            if await self.projects.step():
                 return True
             if await self._news_step():
                 return True
@@ -1876,12 +1910,15 @@ class World:
         await self.say(ch.id, a, note)
         self.state.add_message(ch.id, a.id, a.name, a.role, note, True, ts=self.now())
 
-    async def _hand_over(self, a: Agent, ch: Channel, where: str, title: str, filename: str, blob: bytes, note: str, outside: dict | None = None) -> None:
-        """Give the boss a file where they asked for it."""
+    async def _hand_over(self, a: Agent, ch: Channel, where: str, title: str, filename: str, blob: bytes, note: str, outside: dict | None = None,
+                         mailed: bool = False) -> None:
+        """Give the boss a file where they asked for it. `mailed`: it is on a mail already."""
         if where != "chat":
             self.mail.document(a, title, filename, blob, outside)
         if where != "mail":
             await self.send_file(ch.id, a, filename, blob)
+            if where == "chat" and not mailed:  # a mail keeps its own attachment
+                self.state.add_file(self.now(), a.id, a.name if not outside else outside["sender"], title, filename, blob, bool(outside))
         else:
             note = f"(mailed the boss {filename})"
         self.state.add_message(ch.id, a.id, a.name, a.role, note, True, ts=self.now())

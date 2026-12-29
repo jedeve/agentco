@@ -19,6 +19,7 @@ from .world import World
 log = logging.getLogger("agentco.discord")
 PICTURES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 MAX_PICTURE = 3_500_000  # bytes; what Claude accepts
+MEETING_CHECK = 10  # seconds between two looks at which meetings should start
 
 
 def split_message(text: str, limit: int = 1900) -> list[str]:
@@ -59,12 +60,14 @@ class Office:
         self.chan_key_by_discord_id: dict[int, str] = {}
         self.webhooks: dict[str, discord.Webhook] = {}
         self._chatter_task: asyncio.Task | None = None
+        self._meeting_task: asyncio.Task | None = None
         self._ensure_lock = asyncio.Lock()
 
     async def open(self, guild: discord.Guild) -> None:
         await self._ensure_channels(guild)
         if self._chatter_task is None:
             self._chatter_task = asyncio.create_task(self.chatter_loop())
+            self._meeting_task = asyncio.create_task(self.meeting_loop())
         log.info("%s is open for business in %s", self.scenario.company, guild.name)
 
     async def _on_roster_change(self):
@@ -288,6 +291,14 @@ class Office:
             base = self.scenario.settings.chatter_interval_seconds * len(self.bot.offices)
             await asyncio.sleep(base * random.uniform(0.7, 1.3))
             await self._guarded(self.world.chatter_tick())
+
+    async def meeting_loop(self):
+        while not self.bot.is_closed():
+            await asyncio.sleep(MEETING_CHECK)
+            try:
+                self.world.meetings.on_time()
+            except Exception:
+                log.exception("Could not start a meeting in %s", self.scenario.company)
 
 
 class CompanyBot(discord.Client):

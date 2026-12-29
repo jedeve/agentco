@@ -46,6 +46,92 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(self.p("tomorrow", day_only_ok=True), ("Wed 11:00", None))
 
 
+class LoosePromiseTests(unittest.TestCase):
+    """Promises with a loose time, without a marker, or that need a colleague first."""
+    NOW = datetime.fromisoformat("2026-12-29T11:00:00+00:00")  # a Tuesday
+
+    def test_days_without_a_clock_time(self):
+        def p(text, now=self.NOW):
+            r = parse_when(text, now, day_only_ok=True)
+            return r and r[0].strftime("%a %H:%M")
+
+        for text in ("today", "later today", "end of today", "by the end of the day", "today eod", "sometime today", "tonight"):
+            self.assertEqual(p(text), "Tue 18:00", text)
+        self.assertEqual(p("this afternoon"), "Tue 17:00")
+        self.assertEqual(p("tomorrow morning"), "Wed 12:00")
+        self.assertEqual(p("end of tomorrow"), "Wed 18:00")
+        self.assertEqual(p("friday"), "Fri 11:00")
+        self.assertEqual(p("today", self.NOW.replace(hour=17, minute=50)), "Tue 18:50")
+        self.assertEqual(p("today", self.NOW.replace(hour=22)), "Wed 11:00")
+        self.assertIsNone(p("soon"))
+        self.assertIsNone(parse_when("this afternoon", self.NOW))  # a meeting needs a real time
+
+    def dm(self, found, says="I'll catch Vera today and come back to you with the number.", **kw):
+        def reply(model, system, user):
+            if "memory notebooks" in system:
+                return json.dumps(found)
+            if "comes to you in private" in user:
+                return "Vera Okonkwo: We have 120,000 of headroom. [[PROMISE: 15:00 | x]]"
+            return says
+
+        w, said, llm = world(reply, memory_enabled=True, **kw)
+
+        async def go():
+            await w.on_boss_message("dm-dana", "Can you ask what is left in the budget?")
+            await w.drain()
+        run(go())
+        return w, said, llm
+
+    FOUND = {"promise": "the budget headroom", "who": "dana", "when": "later today", "ask": "vera"}
+
+    def test_a_promise_without_a_marker_is_caught_and_the_colleague_is_really_asked(self):
+        w, said, llm = self.dm([self.FOUND, {"who": "dana", "note": "Boss wants the headroom", "importance": 2}])
+        [p] = w.cal.promises("dana")
+        self.assertEqual((p["ask"], hhmm(p["deadline"], w.tz)), ("vera", "18:00"))
+        self.assertTrue(any("wants the headroom" in x for x in w.memory_lines("dana")))
+        self.assertIn("you don't have the answer", w.system_prompt(w.s.agent("dana")))
+        w.clock[0] = int(p["deliver_at"]) + 1
+        said.clear()
+        self.assertTrue(run(w.cal.step()))
+        self.assertEqual([x[:2] for x in said], [("dm-dana", "dana")])  # the talk with Vera stays out of sight
+        ask, deliver = llm.calls[-2:]
+        self.assertIn("You are Vera", ask[1])
+        self.assertIn('who answered: "We have 120,000 of headroom."', deliver[2])
+        self.assertEqual(w.cal.promises(), [])
+
+    def test_a_marker_is_not_counted_twice(self):
+        w, _, llm = self.dm([self.FOUND], says="Will do. [[PROMISE: today | the headroom number | @Vera]]")
+        [p] = w.cal.promises("dana")
+        self.assertEqual((p["what"], p["ask"]), ("the headroom number", "vera"))
+
+    def test_nonsense_from_the_model_is_ignored(self):
+        for bad in ({"promise": "x y z", "who": "teo"}, {"promise": "x y z", "who": ["dana"]}, {"promise": "the forecast", "who": "dana", "when": "next month"}, "text"):
+            w, _, _ = self.dm([bad])
+            self.assertEqual(w.cal.promises(), [], bad)
+
+    def test_a_late_answer_is_looked_at_too(self):
+        w, _, _ = self.dm([])
+        ch = w.s.channel("dm-dana")
+        w.llm.reply = lambda m, s, u: json.dumps([self.FOUND]) if "memory notebooks" in s else "I'll ask Vera and report back."
+        run(w._late_reply(w.s.agent("dana"), ch, 60, [w.s.agent("dana")], False))
+        self.assertEqual(len(w.cal.promises("dana")), 1)
+
+    def test_a_colleague_who_is_away_or_does_not_answer(self):
+        w, said, llm = self.dm([self.FOUND])
+        [p] = w.cal.promises("dana")
+        good, w.llm.reply = w.llm.reply, ""
+        w.clock[0] = int(p["deliver_at"]) + 1
+        said.clear()
+        self.assertFalse(run(w.cal.step()))
+        self.assertEqual(said, [])
+        self.assertGreater(w.cal.promises("dana")[0]["deliver_at"], w.clock[0])  # asks again later
+        w.llm.reply = good
+        w.absence = lambda aid: {"until": w.clock[0] + 86400, "reason": "sick"} if aid == "vera" else None
+        w.clock[0] += 601
+        self.assertTrue(run(w.cal.step()))
+        self.assertIn("You could not ask Vera", llm.calls[-1][2])
+
+
 class EventTests(unittest.TestCase):
     def test_event_marker_creates_entry_with_attendees_and_never_leaks(self):
         w, said, _ = world()

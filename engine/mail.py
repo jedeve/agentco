@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 from . import language
 from .hr import ACTION_RE, ACTION_RULE
+from .projects import PROJECT_RE
 from .scenario import PLAYER, Agent
 
 if TYPE_CHECKING:
@@ -272,7 +273,7 @@ class Mail:
         waiting = {p["id"] for p in self.state.pending_proposals() if p["ts"] <= row["ts"]}  # only what you could have read about
         to, cc = recipients(row)
         acts = hr and (bool(self._about(row["thread"])) or a.id in to + cc)
-        actions, attached = [], {}
+        actions, decisions, attached = [], [], {}
         try:
             text = await self._write_answer(a, row, may_pass=answered, acts=acts)
             if answered and PASS_RE.match(text):
@@ -281,6 +282,7 @@ class Mail:
                 return False
             if a and text:
                 actions = ACTION_RE.findall(text) if acts else []
+                decisions = PROJECT_RE.findall(text) if self.w.projects.enabled else []
                 text, attached = await self._attach(a, row, text)
         except Exception:
             log.warning("Could not answer mail %d", row["id"], exc_info=True)
@@ -297,6 +299,8 @@ class Mail:
         # reply to all: whoever was on your mail stays on it
         copies = [x for x in dict.fromkeys([*to, *cc, *added]) if x not in (sender, PLAYER, "")]
         self.deliver(a, subject, body, name="" if a else row["name"], role="" if a else row["role"], cc=copies, thread=row["thread"], **attached)
+        if decisions:
+            await self.w.projects.run_requests(a, None, decisions, asof=row["ts"])
         if a and self.s.settings.memory_enabled:
             self.state.add_memory(a.id, f"{self.s.player_name} mailed me ('{row['subject']}'): {_one_line(row['body'], 180)} I mailed back: {_one_line(body, 180)}", 2, self.w.now())
         return True
@@ -341,6 +345,8 @@ class Mail:
                 task += " Nothing is decided in this conversation; for a decision the boss should answer your mail about it."
             if w.send_file and (st.docs_enabled or st.sheets_enabled):
                 task += f"\n{FILE_RULE}"
+            if (rule := w.projects.rule(a)):
+                task += f"\n{rule}"
         else:
             system = (
                 f"You are {row['name']}, an invented organization or person outside the company {self.s.company}, in a workplace roleplay. You correspond by e-mail with "
@@ -373,7 +379,8 @@ class Mail:
         if kind != "sheet":
             w.remember_doc(a, data, kind)
         if where != "mail":
-            w.schedule(w._hand_over(a, ch, "chat", data["title"], filename, blob, f"(shared the file {filename}: {data['title']})"))
+            w.schedule(w._hand_over(a, ch, "chat", data["title"], filename, blob, f"(shared the file {filename}: {data['title']})",
+                                       data if kind == "external" else None, mailed=where == "both"))
         return text, {} if where == "chat" else {"file_name": filename, "file_data": blob}
 
     # --- the scheduler --------------------------------------------------------

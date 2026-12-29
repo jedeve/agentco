@@ -7,6 +7,8 @@ INVISIBLE entries are promises ("PROMISE"): "I'll get back to you before 4". Not
 the hidden view, but the character must then deliver before the deadline. Code decides in advance whether they will keep it
 (`promise_keep_chance`; meetings and absences can also get in the way). If they miss it they say so honestly and that
 creates a NEW entry for the next work day. After `max_promise_carry` misses they apologise and drop it.
+A promise can need a colleague first ("I'll ask Vera"): that colleague is then really asked, out of sight, before it is delivered.
+A promise said without a marker is picked up afterwards by World.reflect().
 
 The model only proposes entries through markers in its own messages; code parses the times, bounds everything and does the timing."""
 from __future__ import annotations
@@ -16,7 +18,7 @@ import logging
 import re
 from datetime import datetime, timedelta
 
-from .scenario import Agent, Channel
+from .scenario import PLAYER, Agent, Channel
 
 log = logging.getLogger("agentco.agenda")
 
@@ -24,13 +26,16 @@ CAL_RE = re.compile(r"\[\[\s*(EVENT|PROMISE)\s*:\s*(.*?)\]\]", re.I | re.S)
 CAL_MODES = {"reply", "callback", "react", "group", "chatter"}  # moments where someone may commit to a time
 LEAD_RE = re.compile(r"^(?:at|by|before|around|on) ")  # "tomorrow at 15:00", "by friday"
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+DAY_RE = re.compile(
+    r"(?:(?:later|sometime|some time|early|late) )?(today|tomorrow|(?:next )?(?:" + "|".join(WEEKDAYS) + r"))(?: (morning|afternoon|evening|eod))?")
 MAX_ENTRIES = 80
 KEEP_DAYS, KEEP_EVENTS = 90, 600  # past meetings stay, so you can look back at earlier weeks
 CAL_RULE = (
     "SCHEDULE (rarely, only when it really applies): if you commit to being busy at a specific time (a meeting, call, lunch, "
     "appointment), end your message with [[EVENT: when | what]]. If you promise to get back to someone with something by a time "
     "(\"I'll send it before 4\", \"you'll have it by end of day\", \"tomorrow\"), end with [[PROMISE: deadline | what you will deliver]]. "
-    "'when' is one of: 15:00-16:00 | tomorrow 09:30-10:30 | friday 14:00 | in 20 minutes | eod (use the 24-hour clock, local time). "
+    "If you must first ask a colleague for it, add who: [[PROMISE: deadline | what you will deliver | @handle]]; you then really ask them before you deliver. "
+    "'when' is one of: 15:00-16:00 | tomorrow 09:30-10:30 | friday 14:00 | in 20 minutes | eod (= today, no exact time) (use the 24-hour clock, local time). "
     "Name colleagues who attend with their @handle in the second part. Never write a marker you didn't mean, and never explain them."
 )
 MEETING_LENGTHS = [
@@ -66,6 +71,30 @@ def _minutes(n: str, unit: str) -> float:
     return float(n) * (60 if unit.startswith("h") else 1)
 
 
+def _day_deadline(t: str, now: datetime, work_hours: tuple[float, float]) -> datetime | None:
+    """A deadline without a clock time: 'today', 'later today', 'this afternoon', 'end of tomorrow', 'friday morning'."""
+    t = re.sub(r"\b(?:the )?end of (?:the |business )?day\b|\bclose of business\b|\bcob\b", "eod", t)
+    t = re.sub(r"\bthis (?=morning|afternoon|evening)", "today ", t.replace("tonight", "today evening"))
+    t = re.sub(r"^(?:the )?end of (\w+)$", r"\1 eod", re.sub(r"^eod (today|tomorrow)$", r"\1 eod", t))
+    m = DAY_RE.fullmatch("today eod" if t == "eod" else t)
+    if not m:
+        return None
+    day, part = m.groups()
+    if day == "today":
+        days = 0
+    elif day == "tomorrow":
+        days = 1
+    else:
+        days = (WEEKDAYS.index(day.split()[-1]) - now.weekday()) % 7 or (7 if day.startswith("next ") else 0)
+    hour = {"morning": 12.0, "afternoon": min(17.0, work_hours[1]), None: work_hours[1] if days == 0 else int(work_hours[0]) + 2}.get(part, work_hours[1])
+    due = (now + timedelta(days=days)).replace(hour=int(hour), minute=int((hour - int(hour)) * 60), second=0, microsecond=0)
+    if days == 0 and due < now + timedelta(minutes=30):  # said at the very end of the day, or after it
+        due = now + timedelta(hours=1)
+        if due.date() != now.date() or due.hour >= 21:
+            due = (now + timedelta(days=1)).replace(hour=int(work_hours[0]) + 2, minute=0, second=0, microsecond=0)
+    return due
+
+
 def parse_when(text: str, now: datetime, work_hours: tuple[float, float] = (9.0, 18.0), day_only_ok: bool = False):
     """Returns (start, end_or_None) as aware datetimes in now's timezone, or None. Understands '15:00-16:00',
     '3pm', 'tomorrow 09:30-10:30', 'friday 14:00', 'in 20 minutes', 'in 2 hours for 30 minutes', 'eod'."""
@@ -82,6 +111,8 @@ def parse_when(text: str, now: datetime, work_hours: tuple[float, float] = (9.0,
         h = int(work_hours[1])
         start = now.replace(hour=h, minute=int((work_hours[1] - h) * 60), second=0, microsecond=0)
         return (start if start > now else start + timedelta(days=1)), None
+    if day_only_ok and (due := _day_deadline(t, now, work_hours)):
+        return due, None
     day_offset: int | None = None
     weekday: int | None = None
     m = re.match(r"(today|tomorrow|(?:next )?(monday|tuesday|wednesday|thursday|friday|saturday|sunday))(?: (.*))?$", t)
@@ -216,7 +247,8 @@ class Agenda:
     def promises(self, aid: str | None = None) -> list[dict]:
         return [e for e in self.entries() if e["kind"] == "promise" and e["status"] == "pending" and (aid is None or e["agent"] == aid)]
 
-    def add_promise(self, a: Agent, ch: Channel, when: str, what: str) -> dict | None:
+    def add_promise(self, a: Agent, ch: Channel, when: str, what: str, ask: Agent | None = None) -> dict | None:
+        """`ask`: the colleague they have to ask before they can deliver."""
         w, st = self.w, self.s.settings
         parsed = parse_when(when, w.local_now(), st.work_hours, day_only_ok=True)
         what = re.sub(r"\s+", " ", what).strip()[:140]
@@ -229,20 +261,56 @@ class Agenda:
         mine = self.promises(a.id)
         if len(mine) >= st.max_pending_promises or any(p["ch"] == ch.id and (p["what"].lower() in what.lower() or what.lower() in p["what"].lower()) for p in mine):
             return None
-        entry = self._promise_entry(a, ch.id, what, deadline, now, 0, st.promise_keep_chance)
+        entry = self._promise_entry(a, ch.id, what, deadline, now, 0, st.promise_keep_chance, ask=ask.id if ask else None)
         self.save(self.entries() + [entry])
         if st.memory_enabled:
             self.state.add_memory(a.id, f"I promised to get back by {hhmm(deadline, w.tz)}: {what}", 2, now)
         return entry
 
     def _promise_entry(self, a: Agent, ch_id: str, what: str, deadline: float, now: float, carried: int, keep_chance: float,
-                       deliver_at: float | None = None) -> dict:
+                       deliver_at: float | None = None, ask: str | None = None) -> dict:
         w = self.w
         if deliver_at is None:  # they deliver somewhere in the window before the deadline, not exactly on it
             deliver_at = now + (deadline - now) * w.rng.uniform(0.35, 0.9)
         return {"id": self._new_id(), "kind": "promise", "agent": a.id, "what": what, "ch": ch_id, "deadline": deadline,
                 "deliver_at": deliver_at, "keeps": w.rng.random() < keep_chance, "carried": carried, "tries": 0,
-                "status": "pending", "created": now}
+                "status": "pending", "created": now, "ask": ask}
+
+    def catch_rule(self, ch: Channel, rows: list) -> tuple[str, float]:
+        """For World.reflect(): how to report promises that were said without a marker, and since when to look.
+        Empty if everybody who spoke since then already has a promise from it on their list."""
+        since = max((r["ts"] for r in rows if r["author_id"] == PLAYER), default=0.0)
+        if not self.enabled or not self._catchable(ch, rows, since):
+            return "", since
+        have = [f"{p['agent']}: {p['what']}" for p in self.promises() if p["ch"] == ch.id]
+        return (
+            f"Did a character, AFTER the last message of {self.s.player_name}, clearly promise {self.s.player_name} to come back later with something "
+            "(an answer, a number, a file)? Then add an object "
+            '{"promise": "<what they will deliver, at most 20 words>", "who": "<character id>", "when": "<the time they named: 15:00 | today | tomorrow | '
+            'friday 14:00 | in 20 minutes; today if they named none>", "ask": "<id of the colleague they said they would ask for it first, or null>"}. '
+            "Not for vague intentions, for something already delivered, or for what is on their list already"
+            + (f" ({'; '.join(have)})" if have else "") + ". The colleague's id is one of: " + ", ".join(f"{m.id} ({m.name})" for m in self.s.agents) + "."
+        ), since
+
+    def _catchable(self, ch: Channel, rows: list, since: float) -> set[str]:
+        made = {p["agent"] for p in self.entries() if p["kind"] == "promise" and p["ch"] == ch.id and p["created"] >= since}
+        return {r["author_id"] for r in rows if r["ts"] >= since and self.s.agent(r["author_id"]) and not self.w.absence(r["author_id"])} - made
+
+    def catch(self, ch: Channel, rows: list, since: float, item: dict) -> dict | None:
+        """A promise that reflect() found in what was said."""
+        who, what, when = item.get("who"), str(item.get("promise") or ""), str(item.get("when") or "today")
+        a = self.s.agent(who) if isinstance(who, str) else None
+        if not self.enabled or a is None or a.id not in self._catchable(ch, rows, since):
+            return None
+        ask = self.s.agent(item["ask"]) if isinstance(item.get("ask"), str) else None
+        ask = ask if ask and ask.id != a.id else None
+        if ask and any(p["ch"] == ch.id and p.get("ask") == ask.id for p in self.promises(a.id)):
+            return None  # the same errand, said again in other words
+        if parse_when(when, self.w.local_now(), self.s.settings.work_hours, day_only_ok=True) is None and not re.search(r"week|month|year", when, re.I):
+            when = "today"
+        p = self.add_promise(a, ch, when, what, ask)
+        log.info("Promise without a marker from %s (%s): %s", a.id, when, "stored" if p else "not stored")
+        return p
 
     def next_workday_start(self, after: float) -> datetime:
         """Start of the first work day, on or after the day of `after`, that has not begun yet (skips weekends and holidays)."""
@@ -284,7 +352,7 @@ class Agenda:
         w, now = self.w, self.w.now()
         if e["status"] == "pending" and now >= e["start"]:
             self.start(e)
-        if w.meetings.live(f"m{e['id']}"):  # held in a thread: it ends when they are done
+        if w.meetings.live(f"m{e['id']}"):  # really held: it ends when they are done
             return False
         if (e := self.entry(e["id"])) is None:
             return False
@@ -346,9 +414,16 @@ class Agenda:
                 e["deliver_at"] = now + 600
                 self._update(e)
                 return False
+            told = ""
+            if e.get("ask") and (told := await self._consult(e, a)) is None:
+                return False
             e["tries"] += 1
-            async with w.locks[ch.id]:
-                said = await w.speak(a, ch, "deliver", subject=e["what"])
+            self._ctx[a.id] = {"told": told}
+            try:
+                async with w.locks[ch.id]:
+                    said = await w.speak(a, ch, "deliver", subject=e["what"])
+            finally:
+                self._ctx.pop(a.id, None)
             if said is not None or e["tries"] >= 2:  # a PASS means the boss no longer needs it
                 e["status"] = "done"
             self._update(e)
@@ -374,6 +449,44 @@ class Agenda:
         self._ctx.pop(a.id, None)
         return said is not None
 
+    async def _consult(self, e: dict, a: Agent) -> str | None:
+        """Really ask the colleague this promise depends on, out of sight. Returns what `a` now knows, or None: not yet."""
+        w, now = self.w, self.w.now()
+        b = self.s.agent(e["ask"])
+        if e.get("answer") and b:
+            return f"You asked {b.name}, who answered: \"{e['answer']}\""
+        if b is None:
+            return "The colleague you wanted to ask no longer works here, so you have no answer."
+        if w.absence(b.id):
+            return f"You could not ask {b.name}, who is out, so you have no answer yet."
+        if (meet := self.in_meeting(b.id)):
+            if meet["end"] + 60 < e["deadline"]:
+                e["deliver_at"] = meet["end"] + 60
+                self._update(e)
+                return None
+            return f"You could not reach {b.name}, who is in a meeting, so you have no answer yet."
+        try:
+            raw = await w.complete(
+                self.s.settings.main_model, w.system_prompt(b),
+                f"{a.name} ({a.role}) comes to you in private. They promised {self.s.player_name} this and need your input for it: {e['what']}\n"
+                "Answer them directly in one to three sentences, with what you know. Use only figures and facts that are given above; never make one up. "
+                "If you don't have it, say so and say what is missing.",
+                self.s.settings.max_tokens,
+            )
+            answer = re.sub(r"\s+", " ", re.sub(r"\[\[.*?\]\]", "", w.clean(raw, b), flags=re.S)).strip()[:700]
+        except Exception:
+            log.exception("%s could not ask %s", a.id, b.id)
+            answer = ""
+        if not answer:  # no answer came: try again in a while (past the deadline it is simply missed)
+            e["deliver_at"] = now + 600
+            self._update(e)
+            return None
+        e["answer"] = answer
+        self._update(e)
+        if self.s.settings.memory_enabled:
+            self.state.add_memory(b.id, f"{a.name} asked me about: {e['what']}. I said: {answer}"[:300], 2, now)
+        return f"You asked {b.name}, who answered: \"{answer}\""
+
     def _day_phrase(self, ts: float) -> str:
         d = datetime.fromtimestamp(ts, self.w.tz).date()
         today = self.w.local_now().date()
@@ -394,7 +507,7 @@ class Agenda:
         deadline = start + timedelta(hours=3)
         deliver_at = start + timedelta(hours=w.rng.uniform(0.3, 2.5))
         new = self._promise_entry(a, e["ch"], e["what"], deadline.timestamp(), w.now(), e["carried"] + 1,
-                                  min(0.95, st.promise_keep_chance + 0.15), deliver_at=deliver_at.timestamp())
+                                  min(0.95, st.promise_keep_chance + 0.15), deliver_at=deliver_at.timestamp(), ask=e.get("ask"))
         self.save(self.entries() + [new])
         return new
 
@@ -425,8 +538,12 @@ class Agenda:
             if e["kind"] == "event" and e["status"] in ("pending",) and e["start"] > now and e["start"] < now + 86400 and (e["agent"] == a.id or a.id in e["with"]):
                 lines.append(f"- {self._day_label(e['start'])} {hhmm(e['start'], w.tz)}-{hhmm(e['end'], w.tz)}: {e['title']}")
         for p in self.promises(a.id):
-            lines.append(f"- You promised to get back by {self._day_label(p['deadline'])} {hhmm(p['deadline'], w.tz)} with: {p['what']} (it's on your list; if asked, you're on it)")
+            lines.append(f"- You promised to get back by {self._day_label(p['deadline'])} {hhmm(p['deadline'], w.tz)} with: {p['what']} (it's on your list; if asked, you're on it{self._still_to_ask(p)})")
         return ("YOUR SCHEDULE AND PROMISES (mention only when relevant)\n" + "\n".join(lines)) if lines else ""
+
+    def _still_to_ask(self, p: dict) -> str:
+        b = self.s.agent(p["ask"]) if p.get("ask") and not p.get("answer") else None
+        return f"; you have not been able to ask {b.name} yet, so you don't have the answer" if b else ""
 
     def _day_label(self, ts: float) -> str:
         d = datetime.fromtimestamp(ts, self.w.tz).date()
@@ -437,10 +554,13 @@ class Agenda:
         from .world import MUST
 
         if mode == "deliver":
+            told = self._ctx.get(a.id, {}).get("told")
             return (
                 f"Earlier you promised to get back in this chat with: {subject}. The moment has come: deliver it now, in your own words, as "
                 "the real answer or update (see the chat for what was asked and what you know). Don't apologise for timing; you are on time. "
                 "If the chat shows nobody needs it any more, reply PASS."
+                + (f"\nWHAT YOU FOUND OUT: {told}\nPass on what this says and who it came from, and add no figures of your own. If there is no "
+                   "answer, say so plainly." if told else "")
             )
         if mode == "miss":
             ctx = self._ctx.get(a.id, {})
@@ -488,7 +608,7 @@ class Agenda:
         if not self.enabled or self.w.absence(a.id):
             return
         for kind, body in markers[:2]:
-            when, _, what = body.partition("|")
+            when, what, *rest = [*body.split("|"), ""]
             if kind.upper() == "EVENT":
                 e = self.add_event(a, ch, when.strip(), what.strip())
                 if e and e["with"] and self.w.meetings.available:
@@ -497,4 +617,6 @@ class Agenda:
                         e["live"] = {"kind": "meeting", "boss": False, "agenda": []}
                         self._update(e)
             else:
-                self.add_promise(a, ch, when.strip(), what.strip())
+                ask = self.w.mentioned_at([m for m in self.s.agents if m.id != a.id], " ".join(rest))
+                if self.add_promise(a, ch, when.strip(), what.strip(), ask[0] if ask else None) is None:
+                    log.info("Promise from %s not stored (unreadable or too far away, a duplicate, or too many open): %s", a.id, body.strip())

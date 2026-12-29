@@ -220,6 +220,59 @@ class MeetingTests(unittest.TestCase):
         self.assertIn("Create Public Threads", said[0][2])
         self.assertIsNotNone(w.cal.in_meeting("nova"))  # still an ordinary entry in the calendar
 
+    def test_no_channel_possible_is_told_by_the_chair(self):
+        w, said, llm = world(thread=None)
+        w.meeting_rooms = True
+        book(w)
+        hold(w)
+        self.assertEqual({a for _, a, _ in said}, {"nova"})
+        self.assertTrue(any("couldn't start" in u for _, _, u in llm.calls))
+
+    def test_prepared_beforehand_and_on_time(self):
+        w, said, llm = world()
+        e = book(w)
+        prepared = lambda: sum(1 for c in llm.calls if c[1] == PREP_SYSTEM)
+
+        async def look():
+            w.meetings.on_time()
+        go(w, look())
+        self.assertEqual(prepared(), 0)  # ten minutes to go
+        w.clock[0] = e["start"] - 200
+        for _ in range(2):
+            go(w, look())
+        self.assertEqual((prepared(), said), (1, []))
+        w.clock[0] = e["start"]
+        go(w, look())  # no chatter tick needed
+        self.assertEqual(prepared(), 1)
+        self.assertEqual(w.cal.entry(e["id"])["status"], "done")
+        self.assertIn("Notes", said[-1][2])
+        go(w, look())
+        self.assertEqual(w.meetings._ready, {})
+
+    def test_cancelled_after_the_preparation(self):
+        w, said, _ = world()
+        e = book(w)
+        w.clock[0] = e["start"] - 100
+
+        async def look():
+            w.meetings.on_time()
+        go(w, look())
+        w.cal._update({**e, "status": "cancelled"})
+        w.clock[0] = e["start"]
+        go(w, look())
+        self.assertEqual((said, w.meetings._ready), ([], {}))
+
+    def test_nothing_starts_while_paused(self):
+        w, said, _ = world()
+        e = book(w)
+        w.set_paused(True)
+        w.clock[0] = e["start"]
+
+        async def look():
+            w.meetings.on_time()
+        go(w, look())
+        self.assertEqual((said, w.cal.entry(e["id"])["status"]), ([], "pending"))
+
     def test_unusable_model_output_still_ends_the_meeting(self):
         w, said, _ = world(prep="no json", notes="no json")
         book(w)

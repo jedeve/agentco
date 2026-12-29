@@ -6,6 +6,7 @@ const APPS = {
   mail: { name: "Mail", color: "#1c56bd", icon: "M3 6h18v13H3zM3 7l9 7 9-7" },
   employees: { name: "Employees", color: "#5b4a9c", icon: "M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM2 21v-1a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v1M16 3.5a4 4 0 0 1 0 7M18.500 14.500a6 6 0 0 1 3.500 5.500v1" },
   calendar: { name: "Calendar", color: "#b5432a", icon: "M4 6h16v14H4zM4 11h16M8 3v5M16 3v5" },
+  files: { name: "Files", color: "#8a5a12", icon: "M3 6h7l2 2h9v11H3z" },
   company: { name: "Company", color: "#23744a", icon: "M4 20V10M10 20V4M16 20v-7M22 20H2" },
   write: { name: "Write mail", icon: "M4 20l4-1L20 7l-3-3L5 16zM14 7l3 3", hidden: true },
 };
@@ -17,11 +18,16 @@ const memory = { // this browser only: which company, which windows
 let data = null;
 let company = memory.get("company", null);
 let open = memory.get("open", { mail: true, company: true });
-let order = ["chat", "company", "calendar", "mail", "employees", "write"]; // back to front
+let order = ["chat", "company", "calendar", "mail", "employees", "files", "write"]; // back to front
 let folder = "in";
 let current = null; // the mail being read
 let person = null; // the employee being looked at
 let search = "";
+let fileSearch = "";
+let trail = ["all"], step = 0; // the folders you went through, and where you are in them
+let chosenFile = null;
+let fileView = memory.get("file-view", "details");
+let fileSort = memory.get("file-sort", { by: "ts", down: true });
 let draft = null; // { reply_to, to, subject, body }
 let newest = 0;
 const drawn = {}; // what each part last showed, so typing, focus and scrolling survive a refresh
@@ -250,7 +256,7 @@ function draw() {
     if (!open[id]) { $("w-" + id)?.remove(); delete drawn[id]; delete drawn[id + "-read"]; continue; }
     if (!$("w-" + id)) { $("windows").append(makeWindow(id)); front(order.at(-1)); }
     const body = $("w-" + id).querySelector(".content");
-    ({ chat: drawChat, mail: drawMail, employees: drawEmployees, company: drawCompany, calendar: drawCalendar, write: drawWrite })[id](body);
+    ({ chat: drawChat, mail: drawMail, employees: drawEmployees, company: drawCompany, calendar: drawCalendar, files: drawFiles, write: drawWrite })[id](body);
   }
   if (open.mail) $("w-mail").querySelector("h2").textContent = unread ? `Mail, ${unread} unread` : "Mail";
   if (changed("tasks", [open, unread, data.chat])) {
@@ -292,6 +298,7 @@ function switchTo(key) {
   person = null;
   draft = null;
   open.write = false;
+  goTo("all", true);
   attempt(refresh);
 }
 
@@ -468,6 +475,221 @@ function show(id) {
   draw();
 }
 
+// --- files: everything you were given, in the chat or by mail, as folders to walk through
+// A folder is "" (the company), "all", "doc", "sheet", "outside", "people" or "people/<name>".
+const FOLDERS = { all: "Recent files", doc: "Documents", sheet: "Spreadsheets", outside: "From outside", people: "People" };
+const TYPES = { doc: "Word document", sheet: "Excel workbook", outside: "Outside letter" };
+const COLUMNS = { name: "Name", from: "From", ts: "Date", type: "Type", size: "Size" };
+const kindOf = (f) => (f.outside ? "outside" : /\.xlsx$/i.test(f.name) ? "sheet" : "doc");
+const fileKey = (f) => f.place + f.id;
+const size = (n) => (n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
+const fileDate = (ts) => format(ts, { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+const ART = {
+  folder: [["M2 6a2 2 0 0 1 2-2h5l2.500 2.500H20a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z", "#d9981e"], ["M2 10h20v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z", "#f6c657"]],
+  doc: [["M5 1.500h10l5 5v16H5z", "#fff", "#1c56bd"], ["M15 1.500l5 5h-5z", "#1c56bd"], ["M8 10.500h9v1.500H8zM8 14h9v1.500H8zM8 17.500h6V19H8z", "#1c56bd"]],
+  sheet: [["M5 1.500h10l5 5v16H5z", "#fff", "#23744a"], ["M15 1.500l5 5h-5z", "#23744a"], ["M8 10h9v9H8zM9.200 11.200v2.200h2.700v-2.200zM13.100 11.200v2.200h2.700v-2.200zM9.200 15v2.800h2.700V15zM13.100 15v2.800h2.700V15z", "#23744a"]],
+  outside: [["M2 5h20v14H2z", "#fff", "#a34a22"], ["M2 5h20l-10 8z", "#a34a22"]],
+};
+function art(kind, px) {
+  const svg = icon("", px);
+  svg.setAttribute("stroke", "none");
+  svg.replaceChildren(...ART[kind].map(([d, fill, stroke]) => {
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    for (const [k, v] of Object.entries({ d, fill, "fill-rule": "evenodd", ...(stroke ? { stroke, "stroke-width": 1.2 } : {}) })) path.setAttribute(k, v);
+    return path;
+  }));
+  return svg;
+}
+
+const here = () => trail[step];
+const folderName = (at) => (at === "" ? data.company : at.startsWith("people/") ? at.slice(7) : FOLDERS[at]);
+const above = (at) => (at === "" ? null : at.startsWith("people/") ? "people" : "");
+const authors = () => [...new Set(data.files.filter((f) => !f.outside).map((f) => f.from))].sort((a, b) => a.localeCompare(b));
+const insideFolder = (f, at) => ["", "all", "people"].includes(at) || (at.startsWith("people/") ? !f.outside && f.from === at.slice(7) : kindOf(f) === at);
+function foldersIn(at) {
+  if (at === "") return Object.keys(FOLDERS);
+  return at === "people" ? authors().map((name) => "people/" + name) : [];
+}
+function goTo(at, afresh) {
+  trail = afresh ? [at] : [...trail.slice(0, step + 1), at];
+  step = trail.length - 1;
+  arrived();
+}
+function walk(n) { // back and forward
+  if (trail[step + n] === undefined) return;
+  step += n;
+  arrived();
+}
+function arrived() {
+  chosenFile = null;
+  fileSearch = "";
+  if ($("file-search")) $("file-search").value = "";
+  draw();
+}
+function sorted(files) {
+  const value = { name: (f) => f.name, from: (f) => f.from, ts: (f) => f.ts, type: (f) => TYPES[kindOf(f)], size: (f) => f.size }[fileSort.by] ?? ((f) => f.ts);
+  const compare = (a, b) => (typeof a === "string" ? a.localeCompare(b, "en", { numeric: true, sensitivity: "base" }) : a - b);
+  return [...files].sort((a, b) => (fileSort.down ? -1 : 1) * compare(value(a), value(b)) || b.ts - a.ts);
+}
+function sortBy(by) {
+  fileSort = { by, down: fileSort.by === by ? !fileSort.down : by === "ts" || by === "size" };
+  memory.set("file-sort", fileSort);
+  draw();
+}
+function setView(view) {
+  memory.set("file-view", fileView = view);
+  draw();
+}
+function openEntry(key) { // a folder opens; a file is downloaded, because a browser can't show it
+  if (key.startsWith("folder:")) { goTo(key.slice(7)); $("file-list").querySelector(".entry")?.focus(); return; }
+  const f = data.files.find((x) => fileKey(x) === key);
+  if (f) el("a", { href: `/api/files/${f.place}/${f.id}?c=${encodeURIComponent(data.key)}`, download: f.name }).click();
+}
+const mailOf = (f) => (f?.place === "mail" ? data.mails.find((m) => m.id === f.id) : null);
+function showMail(m) {
+  folder = "in";
+  setOpen("mail", true);
+  pick(m.id);
+}
+function choose(key, focus) {
+  chosenFile = key;
+  const entries = [...$("file-list").querySelectorAll(".entry")];
+  const at = entries.find((x) => x.dataset.key === key);
+  for (const x of entries) {
+    x.setAttribute("aria-current", String(x === at));
+    x.tabIndex = x === (at ?? entries[0]) ? 0 : -1;
+  }
+  if (focus) at?.focus();
+  drawFileInfo();
+}
+function fileKeys(e) {
+  if (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) { e.preventDefault(); walk(e.key === "ArrowLeft" ? -1 : 1); return; }
+  if (e.altKey || e.ctrlKey || e.metaKey) return;
+  const entries = [...$("file-list").querySelectorAll(".entry")];
+  const now = entries.indexOf(e.target.closest(".entry"));
+  if (now < 0) return;
+  if (e.key === "Enter") { e.preventDefault(); openEntry(entries[now].dataset.key); return; }
+  if (e.key === "Backspace") { e.preventDefault(); walk(-1); return; }
+  const icons = fileView === "icons";
+  const across = icons ? entries.filter((x) => x.offsetTop === entries[0].offsetTop).length : 1;
+  const next = { ArrowDown: now + across, ArrowUp: now - across, ArrowRight: icons ? now + 1 : now, ArrowLeft: icons ? now - 1 : now, Home: 0, End: entries.length - 1 }[e.key];
+  if (next === undefined) return;
+  e.preventDefault();
+  if (entries[next]) choose(entries[next].dataset.key, true);
+}
+function closeFileMenu() { $("file-menu")?.remove(); }
+function fileMenu(e) {
+  const entry = e.target.closest(".entry");
+  if (!entry) return;
+  e.preventDefault();
+  closeFileMenu();
+  const key = entry.dataset.key;
+  choose(key, true);
+  const f = data.files.find((x) => fileKey(x) === key);
+  const m = mailOf(f);
+  const item = (name, action) => el("button", { role: "menuitem", onclick: () => { closeFileMenu(); action(); } }, name);
+  const box = el("div", { id: "file-menu", role: "menu" },
+    item(f ? "Download" : "Open", () => openEntry(key)),
+    m && item("Show the mail", () => showMail(m)),
+    f && !f.outside && here() !== "people/" + f.from && item(`More from ${f.from}`, () => goTo("people/" + f.from)));
+  box.addEventListener("keydown", (k) => {
+    const items = [...box.children], now = items.indexOf(document.activeElement);
+    if (k.key === "ArrowDown" || k.key === "ArrowUp") { k.preventDefault(); items.at((now + (k.key === "ArrowDown" ? 1 : -1)) % items.length).focus(); }
+    if (k.key === "Escape" || k.key === "Tab") { k.preventDefault(); closeFileMenu(); choose(key, true); }
+  });
+  document.body.append(box);
+  const from = entry.getBoundingClientRect(); // the menu key gives no useful position
+  const x = e.clientX || from.left + 40, y = e.clientY || from.top + 20;
+  box.style.left = Math.max(4, Math.min(x, innerWidth - box.offsetWidth - 4)) + "px";
+  box.style.top = Math.max(4, Math.min(y, innerHeight - box.offsetHeight - 4)) + "px";
+  box.firstChild.focus();
+}
+document.addEventListener("pointerdown", (e) => { if (!e.target.closest("#file-menu")) closeFileMenu(); });
+
+function drawFiles(body) {
+  if (!body.firstChild) {
+    const move = (id, label, path, action) => el("button", { class: "nav", id, "aria-label": label, title: label, onclick: action }, icon(path));
+    const view = (id, label, path) => el("button", { class: "nav", "data-view": id, "aria-label": label, title: label, onclick: () => setView(id) }, icon(path));
+    const list = el("div", { class: "entries", id: "file-list" });
+    list.addEventListener("click", (e) => {
+      const key = e.target.closest(".entry")?.dataset.key;
+      if (!key && e.target.closest(".cols")) return;
+      if (key?.startsWith("folder:") && e.pointerType === "touch") openEntry(key); // there is no double click with a finger
+      else choose(key ?? null);
+    });
+    list.addEventListener("dblclick", (e) => { const entry = e.target.closest(".entry"); if (entry) openEntry(entry.dataset.key); });
+    list.addEventListener("contextmenu", fileMenu);
+    list.addEventListener("keydown", fileKeys);
+    body.append(
+      el("div", { class: "tools explorer" },
+        move("file-back", "Back", "M20 12H4M11 5l-7 7 7 7", () => walk(-1)),
+        move("file-forward", "Forward", "M4 12h16M13 5l7 7-7 7", () => walk(1)),
+        move("file-up", "Up one folder", "M12 20V4M5 11l7-7 7 7", () => { if (above(here()) !== null) goTo(above(here())); }),
+        el("nav", { class: "path", id: "file-path", "aria-label": "Folder" }),
+        el("input", { type: "search", id: "file-search", "aria-label": "Search in this folder", value: fileSearch, oninput: (e) => { fileSearch = e.target.value; chosenFile = null; draw(); } }),
+        el("div", { class: "views", id: "file-views" }, view("details", "Details", "M4 6h16M4 12h16M4 18h16"), view("icons", "Large icons", "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"))),
+      el("div", { class: "split" }, el("nav", { class: "places", id: "file-places", "aria-label": "Folders" }), list),
+      el("div", { class: "fileinfo", id: "file-info" }));
+    delete drawn.files;
+    delete drawn["files-read"];
+  }
+  const at = here(), words = fileSearch.trim().toLowerCase();
+  const folders = words ? [] : foldersIn(at);
+  const listed = words || (at !== "" && at !== "people");
+  const files = sorted(listed ? data.files.filter((f) => insideFolder(f, at) && `${f.name} ${f.title} ${f.from}`.toLowerCase().includes(words)) : []);
+  if (chosenFile && ![...folders.map((x) => "folder:" + x), ...files.map(fileKey)].includes(chosenFile)) chosenFile = null;
+  if (changed("files", [data.key, data.company, trail, step, words, day(data.now), files, folders, authors(), data.files.length, fileView, fileSort])) {
+    $("file-back").disabled = step === 0;
+    $("file-forward").disabled = step === trail.length - 1;
+    $("file-up").disabled = above(at) === null;
+    $("file-search").placeholder = `Search ${folderName(at)}`;
+    for (const b of $("file-views").children) b.setAttribute("aria-pressed", String(b.dataset.view === fileView));
+
+    const path = [];
+    for (let x = at; x !== null; x = above(x)) path.unshift(x);
+    $("file-path").replaceChildren(...path.flatMap((x, i) => [i > 0 && el("span", { "aria-hidden": "true" }, "›"), el("button", { "aria-current": x === at ? "page" : null, onclick: () => { if (x !== here()) goTo(x); } }, folderName(x))]).filter(Boolean));
+    const focusedPlace = document.activeElement?.dataset?.place;
+    $("file-places").replaceChildren(...["", ...Object.keys(FOLDERS), ...authors().map((name) => "people/" + name)].map((x) =>
+      el("button", { "data-place": x, class: x === "" ? "" : x.startsWith("people/") ? "deeper" : "deep", "aria-current": String(x === at), onclick: () => { if (x !== here()) goTo(x); } }, art("folder", 18), el("span", {}, folderName(x)))));
+    if (focusedPlace !== undefined) [...$("file-places").children].find((x) => x.dataset.place === focusedPlace)?.focus();
+
+    const list = $("file-list"), scroll = list.dataset.at === at ? list.scrollTop : 0;
+    const focused = document.activeElement?.closest?.("#file-list .entry")?.dataset.key, focusedSort = document.activeElement?.dataset?.sort;
+    const icons = fileView === "icons", px = icons ? 56 : 22;
+    const count = (x) => data.files.filter((f) => insideFolder(f, x)).length;
+    const entry = (key, picture, name, ...cells) => el("button", { class: "entry", "data-key": key, title: name }, picture, el("span", { class: "called" }, name), ...(icons ? [] : cells));
+    const cell = (name, text) => el("span", { class: "c-" + name }, text);
+    const rows = [
+      ...folders.map((x) => entry("folder:" + x, art("folder", px), folderName(x), cell("from", ""), cell("ts", ""), cell("type", "Folder"), cell("size", x === "people" ? "" : `${count(x)} ${count(x) === 1 ? "file" : "files"}`))),
+      ...files.map((f) => entry(fileKey(f), art(kindOf(f), px), f.name, cell("from", f.from), cell("ts", fileDate(f.ts)), cell("type", TYPES[kindOf(f)]), cell("size", size(f.size)))),
+    ];
+    const heads = !icons && rows.length && el("div", { class: "cols" }, ...Object.entries(COLUMNS).map(([id, name]) => {
+      const on = fileSort.by === id;
+      return el("button", { class: "c-" + id, "data-sort": id, "aria-label": `Sort by ${name.toLowerCase()}${on ? (fileSort.down ? ", now descending" : ", now ascending") : ""}`, onclick: () => sortBy(id) }, name, on && icon(fileSort.down ? "M6 9l6 6 6-6" : "M6 15l6-6 6 6", 14));
+    }));
+    const nothing = words ? "Nothing in this folder matches your search." : data.files.length ? "This folder is empty." : "No files yet. Ask someone for a document or a spreadsheet, in the chat or by mail, and it will be kept here.";
+    list.className = "entries " + fileView;
+    list.dataset.at = at;
+    list.replaceChildren(...(rows.length ? [heads, ...rows].filter(Boolean) : [el("p", { class: "empty" }, nothing)]));
+    list.scrollTop = scroll;
+    choose(chosenFile);
+    if (focused) [...list.querySelectorAll(".entry")].find((x) => x.dataset.key === focused)?.focus();
+    if (focusedSort) list.querySelector(`[data-sort="${focusedSort}"]`)?.focus();
+  }
+  drawFileInfo();
+}
+function drawFileInfo() { // the bar at the bottom: what is selected, or how much there is
+  const f = data.files.find((x) => fileKey(x) === chosenFile), m = mailOf(f);
+  const count = $("file-list").querySelectorAll(".entry").length;
+  if (!changed("files-read", [data.key, f, !!m, count])) return;
+  $("file-info").replaceChildren(...(f ? [
+    art(kindOf(f), 40),
+    el("div", {}, el("strong", {}, f.title || f.name), el("span", {}, `From ${f.from}, ${f.place === "mail" ? "by mail" : "in the chat"}, ${fileDate(f.ts)}. ${TYPES[kindOf(f)]}, ${size(f.size)}`)),
+    m && el("button", { class: "plain", onclick: () => showMail(m) }, "Show the mail"),
+    el("button", { class: "primary", onclick: () => openEntry(fileKey(f)) }, "Download"),
+  ].filter(Boolean) : [el("span", {}, `${count} ${count === 1 ? "item" : "items"}`)]));
+}
+
 // --- writing
 function mayDiscard() {
   const typed = draft && $("write-body") && $("write-body").value.trim() && $("write-body").value !== draft.body;
@@ -540,7 +762,7 @@ async function send(event) {
 // --- the small windows
 const number = (v) => new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(v);
 function drawCompany(body) {
-  if (!changed("company", [data.stats, data.out, data.ongoing, data.holiday, data.paused])) return;
+  if (!changed("company", [data.stats, data.out, data.ongoing, data.projects, data.projects.map((p) => p.deadline < data.now), data.holiday, data.paused])) return;
   body.replaceChildren(el("div", { class: "pad" },
     data.paused && el("p", {}, "The company is paused."),
     data.holiday && el("p", {}, `Today is ${data.holiday}. The office is closed.`),
@@ -548,6 +770,13 @@ function drawCompany(body) {
       ? el("div", { class: "stat" }, el("span", { class: "name" }, s.name), el("b", {}, number(s.value)))
       : el("div", {}, el("div", { class: "stat" }, el("span", { class: "name" }, s.name), el("span", {}, `${number(s.value)} of ${number(s.max)}`)), el("progress", { max: s.max, value: s.value, "aria-label": s.name }))),
     data.out.length > 0 && el("p", { class: "small" }, "Out: " + data.out.map((p) => `${p.name} (back ${p.back})`).join(", ")),
+    data.projects.length > 0 && el("h3", {}, "Projects"),
+    ...data.projects.map((p) => el("div", { class: "project" },
+      el("div", { class: "stat" }, el("strong", {}, p.title), el("span", {}, `${p.progress}%`)),
+      el("progress", { max: 100, value: p.progress, "aria-label": p.title }),
+      el("p", { class: "small" }, `${p.owner}${p.customer ? `, for ${p.customer}` : ""}. ${p.deadline < data.now ? "Was due" : "Due"} ${format(p.deadline, { weekday: "short", day: "numeric", month: "short" })}.`),
+      el("p", { class: "small" }, p.last),
+      p.ask && el("p", { class: "waits" }, "Waiting for you: " + p.ask))),
     data.ongoing.length > 0 && el("h3", {}, "Going on now"),
     ...data.ongoing.map((x) => el("p", { class: "small" }, x))));
 }
@@ -647,7 +876,7 @@ document.addEventListener("pointerdown", (e) => { if (!e.target.closest("#start-
 addEventListener("blur", () => {
   if (document.activeElement?.closest("#w-chat")) { front("chat"); menu(false); }
 });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") menu(false); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") { menu(false); closeFileMenu(); } });
 $("login").addEventListener("submit", async (e) => {
   e.preventDefault();
   try {

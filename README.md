@@ -75,7 +75,7 @@ them all, each in its own Discord category with its own people, memories, money 
 
 ## The office PC
 
-A web page that looks like a PC: your mail, the chat (with Matrix), the employees, the company's figures and the calendar. It is part of the bot, so there is nothing extra to run.
+A web page that looks like a PC: your mail, the chat (with Matrix), your files, the employees, the company's figures and projects, and the calendar. It is part of the bot, so there is nothing extra to run.
 
 1. Set a password in `.env`: `PC_PASSWORD=...` (empty = the PC is off).
 2. `make start` (or `python main.py`), then open http://localhost:8765.
@@ -93,6 +93,10 @@ is the boss: they can answer mail and so decide on proposals.
 - **Calendar:** a week with days and times. Step through the weeks with the arrows; click a meeting to see who is in it. Meetings you
   are in are red, public holidays are named above their day. Past meetings stay for 90 days.
 - **Employees:** everyone on the payroll, with role, manager, status, salary, team and performance reviews. People who have left are not listed.
+- **Files:** every document, spreadsheet and outside letter you were given, in the chat or by mail. It works like the file
+  explorer on a PC: folders by kind and by person, back, forward and up, a list you can sort or large icons, a right-click menu and arrow keys.
+  Double-click opens a folder or downloads a file. A file
+  stays here when you delete its mail. Files posted in the chat before this app existed are only in the chat.
 - **What arrives in your mail:** HR proposals and meeting notes (the others who were there are in CC). These also still appear in Discord,
   and cost no extra model calls.
 - **Applicants:** you can ask HR for a talk with someone who applied before the vacancy closes; others can still apply.
@@ -155,7 +159,7 @@ it to your own devices. `tailscale funnel` would open it to the whole internet: 
 - Everyone has a status: a green dot at work, grey when away (in a meeting, in the evening, or still owing you an answer), a ring when
   offline (sick, on leave, night, weekend). Element web also shows a reason next to the name, such as 🗓️ *In a meeting*. That part is new
   in Matrix, so other apps may show only the dot. Set up before this existed? `make start`, then `make restart`.
-- A reply or a thread works as in Discord. A meeting's thread hangs on a message the office posts.
+- A reply or a thread works as in Discord. A meeting gets a channel of its own instead of a thread (see below).
 - A second device may be asked to "confirm your digital identity": choose *Use another device* and confirm on the first one.
 - Nothing is encrypted end to end (it is your own server). Element says so in each room.
 - `matrix/data` holds the keys, the passwords and the chat itself. It is not in git; back it up if you want to keep it.
@@ -301,6 +305,16 @@ words come from the conversation; Claude is told to keep the company's and peopl
   A storyline has 3-4 steps over hours or a day or two. Each step is announced by one character, can succeed or
   fail, changes stats silently, and everyone keeps it in mind. The code checks everything the model invents
   (real channels, people and stats only, small stat changes). `/storyline` starts a new one right now.
+- **Projects.** Now and then somebody starts a project that follows from what people talked about; nothing is written in advance. Ask for one
+  yourself in any chat or mail ("let's build a cheaper engine for small customers, Nova runs it"). It has an owner, a deadline, a budget and
+  sometimes a paying customer, and moves along every few work hours: the model decides what happened from the chat, the meetings and the promises kept or missed.
+  - **Your decisions count.** Now and then the owner asks you to choose, in the chat or by mail. Answer in your own words: code carries out the extra
+    days, the money and the risk, which may backfire later. No answer within `project_decide_hours` (24): they choose themselves.
+    You can also give it more time or money, change the plan or stop it, by telling someone who works on it or a manager above them.
+  - **Money is real.** Costs leave the company's cash as the work progresses, and a customer pays at the end: 10% less per day late, at least half. Far
+    past its deadline a project fails. It all shows in the *Changes* sheet; running projects are in the Company window of the office PC.
+  - Tune with `project_chance`, `project_gap_hours` and `max_projects`, or turn it off with `projects_enabled: false`. A project costs about two or three model
+    calls per work day, plus the messages about it.
 - **Excel files.** Ask for a spreadsheet ("@marcus send me a budget sheet") and that character replies, then posts a
   real `.xlsx` a bit later. The model decides from your message when a file is wanted. Honesty rule: the *Summary*
   sheet (real stats, ongoing situations) and *Changes* sheet (a ledger of every stat change and why) are written by
@@ -372,25 +386,32 @@ shows in the chat). Turn it off with `calendar_enabled: false`.
     that creates a **new entry** for the next work day (skips weekends and holidays, never before they are back from sick leave) with a
     better chance of being kept. After `max_promise_carry` misses (default 2) they apologise plainly and drop it. Someone out sick when
     the deadline passes just rolls it over quietly.
+  - **"I'll ask Vera"** is really done: just before delivering, that colleague is asked out of sight (one extra call to the main model) and
+    answers from what they know and the company's figures; the answer is passed on. If they are out or unreachable, you are told so.
+  - A promise said **without the marker** is picked up afterwards by the cheap model that also files memories (needs `memory_enabled`);
+    with no time named it is due at the end of the day. After an answer that came late this takes one extra cheap call.
   - Nothing happens at night, and a delivery that is no longer needed (the chat moved on) can simply pass.
-- Times are read by code, not the model: `15:00-16:00`, `3pm`, `friday 14:00`, `in 2 hours for 30 minutes`, `eod`; unreadable or absurd
-  ones are ignored. Settings: `promise_keep_chance`, `max_promise_carry`, `max_pending_promises`, `meeting_recap_chance`.
+- Times are read by code, not the model: `15:00-16:00`, `3pm`, `friday 14:00`, `in 2 hours for 30 minutes`, `eod`, and for promises also
+  `today`, `later today`, `this afternoon`, `friday morning`; unreadable or absurd ones are ignored (dropped promises are in the log). Settings: `promise_keep_chance`, `max_promise_carry`, `max_pending_promises`, `meeting_recap_chance`.
 
 ### Meetings that are really held
 
-Meetings come out of the conversation, no command needed, and are held in a **thread** in a work channel (a one-to-one agreed in a DM stays there).
+Meetings come out of the conversation, no command needed, and open at their start time (checked every 10 seconds; people
+prepare in the five minutes before). On Matrix each one gets **a channel of its own**, 🗓️ and the title, with only the people who attend in it. On
+Discord it is a **thread** in a work channel (a one-to-one agreed in a DM stays there).
 
 - **You want one:** say so. "Nova, let's sit down with Vera at 3 about the budget", "can we talk now?", "Marcus and Teo, sort this out together,
   without me". No time named: they pick one. "I can't make it", "move it to 4" and "cancel that" work too.
 - **They want one:** when something needs a proper talk, someone calls a meeting in a work channel (`meeting_chance`, at most `max_own_meetings` a
   day), sometimes with you invited (`meeting_invite_chance`). A meeting mentioned in passing may be held as well (`meeting_play_chance`).
-- If you are expected you are called into the thread. They wait `meeting_wait_minutes` (default 5) and then start without you. You can walk into any
-  other meeting too: just write in its thread.
+- If you are expected you are called in with a mention. They wait `meeting_wait_minutes` (default 5) and then start without you. You can walk into any
+  other meeting too: just write there.
 - Everyone comes with their own interest. Whoever you name (or reply to) answers, otherwise the last speaker. The others hold back while you talk.
 - It ends when the agenda is done or when you say so ("let's wrap up").
 - Then there are **notes**: decisions go into the company's memory, action items become promises (see above), so people deliver or miss them.
 - Length: `meeting_max_messages` (default 12), plus answers to you. It all counts toward the daily limits; a pause or restart picks the meeting up again.
-- Turn it off with `meetings_enabled: false`. If you invited the bot earlier, check that it may create public threads and write in them.
+- On Matrix a meeting's channel leaves your list `meeting_room_hours` (default 24) after the last message in it. Set it to 0 to keep them all.
+- Turn it off with `meetings_enabled: false`. If you invited the Discord bot earlier, check that it may create public threads and write in them.
 
 ## HR: hiring, firing, reviews, pay and work-life balance
 
@@ -451,8 +472,8 @@ vacancies count toward `max_staff` and `max_team_size`. People hired onto a team
 
 With the shortlist HR says who they would like to talk to first. Just answer: "let me talk to Robin tomorrow at 10", "you two interview Robin, I
 don't need to be there". If you haven't decided after `interview_after_hours` (default 2), HR arranges interviews themselves, at most two per
-vacancy: for a new colleague you are invited, people for a team they see without you. HR and the future manager do the interview, in a thread in
-HR's private channel. Write there at any time and the applicant answers you directly.
+vacancy: for a new colleague you are invited, people for a team they see without you. HR and the future manager do the interview, in
+a channel of its own (on Discord: a thread in HR's private channel). Write there at any time and the applicant answers you directly.
 
 - Applicants are outsiders: they only know what is said in the room, never the company's memories, figures or chat. Each has something they'd rather
   not bring up. Vague questions get dodged, direct ones get answered.

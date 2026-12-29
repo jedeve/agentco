@@ -152,6 +152,16 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await r.read(), r.headers["Content-Disposition"]), (b"PK1", "attachment; filename*=UTF-8''bud%22get%20%C3%A9.xlsx"))
         self.assertEqual((await self.c.get(f"/api/mail/{mid}/file?c=pirate_radio")).status, 404)
 
+    async def test_files_window(self):
+        fid = self.w.state.add_file(1.0, "vera", "Vera Okonkwo", "Memo", "memo.docx", b"PK2")
+        self.assertEqual((await self.c.get(f"/api/files/chat/{fid}")).status, 401)
+        await self.login()
+        d = await (await self.c.get("/api/state")).json()
+        self.assertEqual([(f["name"], f["size"], f["place"]) for f in d["files"]], [("memo.docx", 3, "chat")])
+        self.assertEqual(await (await self.c.get(f"/api/files/chat/{fid}")).read(), b"PK2")
+        for path in (f"mail/{fid}", "chat/99", "secret/1"):
+            self.assertEqual((await self.c.get(f"/api/files/{path}")).status, 404)
+
     async def test_mail_to_several_and_not_before_the_chat_is_there(self):
         await self.login()
         self.pc.bot.is_ready = lambda: False

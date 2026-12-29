@@ -1,8 +1,8 @@
-"""Meetings that are really held, in a Discord thread you can walk into.
+"""Meetings that are really held, in a chat channel of their own (Matrix) or a thread (Discord) you can walk into.
 
 Meetings come out of the conversation: you say you want to sit down with someone, a character feels something needs a meeting, or
 HR wants to talk to an applicant. The model marks that in its message ([[MEETING: ...]]); code books it. The calendar (agenda.py)
-decides when it starts: a thread opens, people talk their way through an agenda, you can join in, and at the end there are notes.
+decides when it starts: the channel opens, people talk their way through an agenda, you can join in, and at the end there are notes.
 Decisions are remembered and action items become promises. Other calendar entries just mean that people are away for a while.
 
 A job interview is the same thing with a guest: the applicant. A guest is not staff. They know what an outsider knows (never the
@@ -11,6 +11,7 @@ company's memories, numbers or chat), and they have something they would rather 
 Code owns the order of speaking, the length and the end; the model only writes the lines, the preparation and the notes."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -51,6 +52,7 @@ GAP_BOSS = (25.0, 45.0)  # slower when you are, so you can come in
 BOSS_QUIET = 45.0  # after you said something the others wait this long before they go on by themselves
 SOLE_WAIT = 180.0  # a one-to-one with you: how long they wait for your answer before moving on
 KEEP = 20
+PREPARE_AHEAD = 300.0  # seconds before the start: people prepare then, so the meeting can open on time
 WRAP_RULE = (
     "Only if the boss's LAST message clearly ends the meeting (\"that's all\", \"let's wrap up\", \"thanks, we'll be in touch\"): answer briefly "
     "and end with the marker [[WRAP UP]]. Never add it otherwise."
@@ -83,10 +85,15 @@ class Meetings:
         self.s = world.s
         self.state = world.state
         self._running: set[str] = set()
+        self._ready: dict[str, asyncio.Task] = {}  # event id -> its preparation, started before the meeting does
 
     @property
     def available(self) -> bool:
         return self.s.settings.meetings_enabled and self.w.cal.enabled and self.w.start_thread is not None
+
+    @property
+    def where(self) -> str:
+        return "a new channel of its own" if self.w.meeting_rooms else "a thread"
 
     # --- storage -----------------------------------------------------------------------------------
     def all(self) -> list[dict]:
@@ -144,6 +151,8 @@ class Meetings:
             "If the boss named no time, choose one soon. If they just want your answer here in the chat, answer; don't make a meeting of it. "
             "For a meeting use this marker and not EVENT. Never mention the marker."
         )
+        out += (f"\nWHERE MEETINGS ARE: at the start time each one opens by itself in {self.where} in this chat, and the boss is called in there if invited. "
+                "Until then there is nothing to join. If the boss asks where to go, say that in your own words.")
         if a.hr:
             out += " For a job interview use the HR interview marker instead."
         if (soon := self._upcoming(a)):
@@ -313,8 +322,8 @@ class Meetings:
         who = " and ".join(a.name for a in (self.s.agent(i) for i in [hr.id, *e["with"]]) if a)
         return (
             f"Interview with **{c['name']}** ({c['role']}) booked: {self.w.cal.when_text(e)}, with {who}. "
-            + ("You will be called when it starts; it opens as a thread in " if join else "They do it without you; you can read along and join in the thread in ")
-            + f"#{self.w.hr.dm().id}."
+            + (f"It opens in {self.where}" + ("" if self.w.meeting_rooms else f" in #{self.w.hr.dm().id}") + " when it starts. ")
+            + ("You will be called in." if join else "They do it without you; you can read along and join in.")
         )
 
     def _book(self, c: dict, when: str, join: bool) -> dict | None:
@@ -331,30 +340,57 @@ class Meetings:
             self.w.cal.start(e)
 
     # --- starting ----------------------------------------------------------------------------------------
+    def on_time(self) -> None:
+        """Called every few seconds: start what is due and let people prepare for what is about to. The chatter tick is far too slow for that."""
+        w = self.w
+        if not self.available or w.blocked():
+            return
+        night, now, coming = w.phase() == "night", w.now(), set()
+        for e in w.cal.entries():
+            live = e.get("live")
+            if e["kind"] != "event" or not live or e["status"] != "pending" or (night and not live["boss"]):
+                continue
+            if now >= e["start"]:
+                w.cal.start(e)
+            elif e["start"] - now <= PREPARE_AHEAD:
+                coming.add(e["id"])
+                if e["id"] not in self._ready and (m := self._make(e)):
+                    self._ready[e["id"]] = w.schedule(self._prepared(m))
+        for eid in [i for i in self._ready if i not in coming and not self.live(f"m{i}")]:  # cancelled, moved or over
+            self._ready.pop(eid)
+
+    async def _prepared(self, m: dict) -> dict | None:
+        """What people bring to the meeting (agenda, stances, the applicant), or None if this is not something to hold."""
+        return await (self._prepare_interview(m) if m["guest"] else self._prepare(m))
+
     def begin(self, e: dict) -> bool:
         """The calendar says it is time. False: there is nothing to hold (the applicant was turned down, everybody is out)."""
         if any(m["event"] == e["id"] for m in self.all()):
             return True
+        if (m := self._make(e)) is None:
+            return False
+        self._save(self.all() + [m])
+        self._go(m["id"])
+        return True
+
+    def _make(self, e: dict) -> dict | None:
         plan, w = e["live"], self.w
         guest, kind = None, plan["kind"]
         if kind == "interview":
             guest = next((c for c in self.candidates() if c["proposal"] == plan["proposal"]), None)
             if guest is None:
-                return False
+                return None
         people = [i for i in [e["agent"], *e["with"]] if self.s.agent(i) and not w.absence(i)]
         if not people or (len(people) == 1 and not guest and not plan["boss"]):
-            return False
+            return None
         parent = w.hr.dm() if kind == "interview" else self._place(people, e.get("ch"))
         if parent is None:
-            return False
-        m = {
+            return None
+        return {
             "id": f"m{e['id']}", "event": e["id"], "kind": kind, "title": e["title"], "people": people, "guest": guest, "boss": plan["boss"],
             "asked": e["source"] == "boss", "agenda": plan.get("agenda") or [], "ch": parent.id, "thread": None, "status": "active", "plan": [],
             "turn": 0, "opened": 0.0, "next": 0.0, "boss_ts": 0.0, "closing": False, "stances": {},
         }
-        self._save(self.all() + [m])
-        self._go(m["id"])
-        return True
 
     def _place(self, people: list[str], preferred: str | None) -> Channel | None:
         """The public work channel where most of them are."""
@@ -412,14 +448,18 @@ class Meetings:
         w = self.w
         if w.blocked():
             return False
-        prepared = await (self._prepare_interview(m) if m["guest"] else self._prepare(m))
+        early = self._ready.pop(m["event"], None)
+        prepared = await (early or self._prepared(m))
         if not prepared:  # a lunch or a dentist: just an ordinary entry in the calendar
             self._set(m["id"], status="skipped")
             return False
+        m = self._set(m["id"], **prepared)
         tid = await w.start_thread(m["ch"], m["title"])
         if tid is None:
             self._set(m["id"], status="skipped")
-            if m["asked"]:
+            if m["asked"] and w.meeting_rooms:
+                w.tell(self.s.channel(m["ch"]), next(iter(self.staff(m)), None), f"'{m['title']}' couldn't start: the channel for it didn't open. Suggest another time.")
+            elif m["asked"]:
                 await w.say(m["ch"], None, f"⚠️ I couldn't open a thread for '{m['title']}'. Give the bot the 'Create Public Threads' and 'Send Messages in Threads' permissions.")
             return False
         key = f"{m['ch']}{THREAD_SEP}{tid}"
@@ -435,7 +475,7 @@ class Meetings:
         return True
 
     # --- preparation: something to disagree about ---------------------------------------------------------------
-    async def _prepare(self, m: dict) -> bool:
+    async def _prepare(self, m: dict) -> dict | None:
         people = [a for i in m["people"] if (a := self.s.agent(i))]
         ongoing = "\n".join(f"- {x}" for x in self.w.ongoing()) or "- nothing special"
         given = "; ".join(m["agenda"])
@@ -452,14 +492,14 @@ class Meetings:
             log.warning("Could not prepare the meeting", exc_info=True)
             d = {}
         if not m["asked"] and d.get("work_meeting") is not True:
-            return False
+            return None
         stances = d.get("stances") if isinstance(d.get("stances"), dict) else {}
-        m["agenda"] = m["agenda"] or _lines(d.get("agenda"), 3, 100) or [m["title"]]
-        m["stances"] = {i: x for i in m["people"] if (x := _line(stances.get(i), 250))}
-        self._set(m["id"], agenda=m["agenda"], stances=m["stances"])
-        return True
+        return {
+            "agenda": m["agenda"] or _lines(d.get("agenda"), 3, 100) or [m["title"]],
+            "stances": {i: x for i in m["people"] if (x := _line(stances.get(i), 250))},
+        }
 
-    async def _prepare_interview(self, m: dict) -> bool:
+    async def _prepare_interview(self, m: dict) -> dict:
         g = m["guest"]
         try:
             d = _json(await self.w.complete(self.s.settings.chatter_model, CARD_SYSTEM, (
@@ -473,9 +513,7 @@ class Meetings:
             log.warning("Could not prepare the interview", exc_info=True)
             d = {}
         g = {**g, "card": {k: x for k in ("background", "strength", "doubt", "wants", "question") if (x := _line(d.get(k), 300))}}
-        m["guest"], m["agenda"] = g, ["Experience and motivation", "A difficult situation", "Working together", "Expectations", "Questions from the applicant"]
-        self._set(m["id"], guest=g, agenda=m["agenda"])
-        return True
+        return {"guest": g, "agenda": ["Experience and motivation", "A difficult situation", "Working together", "Expectations", "Questions from the applicant"]}
 
     def _plan(self, m: dict) -> list[list[str]]:
         """The order of speaking: [who, what this turn is for]."""

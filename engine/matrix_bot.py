@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import mimetypes
 import random
@@ -26,6 +27,7 @@ MAX_PICTURE = 3_500_000  # bytes; what Claude accepts
 STALE = 3600  # seconds; older messages (kept by the server while the bot was off) are not answered
 BOT, BOSS = "agentco", "boss"  # localparts of the office itself and of you
 PRESENCE = {"online": "online", "away": "unavailable", "offline": "offline"}
+MEETING_CHECK = 10  # seconds between two looks at which meetings should start
 HEARTBEAT = 20  # seconds; the server drops someone to offline after about 30 without a sign of life
 JUST_SPOKE = 180  # seconds someone shows as online after saying something, whatever the hour
 STATUS = "org.matrix.msc4426.status"  # the profile field for the status text (MSC4426, not final yet)
@@ -64,6 +66,7 @@ class Office:
         self.key = localpart(scenario.key)
         self.world = World(scenario, state, llm, self._say, send_file=self._send_file, roster_changed=self._on_roster_change,
                            put_reaction=self._react, start_thread=self._start_thread)
+        self.world.meeting_rooms = True
         self.world.own_reactions = True  # everyone reacts under their own name
         self.rooms: dict[str, str] = {}  # channel id -> room id
         self.keys_by_room: dict[str, str] = {}
@@ -73,6 +76,7 @@ class Office:
         self.last_from_boss: dict[str, str] = {}  # room id -> your last message, for read receipts
         self._chatter_task: asyncio.Task | None = None
         self._status_task: asyncio.Task | None = None
+        self._meeting_task: asyncio.Task | None = None
         self.spoke: dict[str, float] = {}  # user id -> when they last said something
         self.shown: dict[str, tuple] = {}  # user id -> (presence, emoji, text) the server was last told
         self._synced = None  # who was where when the rooms were last brought up to date
@@ -81,9 +85,11 @@ class Office:
 
     async def open(self) -> None:
         await self._ensure_rooms()
+        await self._restore_meeting_rooms()
         if self._chatter_task is None:
             self._chatter_task = asyncio.create_task(self.chatter_loop())
             self._status_task = asyncio.create_task(self.status_loop())
+            self._meeting_task = asyncio.create_task(self.meeting_loop())
         log.info("%s is open for business", self.scenario.company)
 
     def stop(self) -> None:
@@ -93,6 +99,9 @@ class Office:
         if self._status_task:
             self._status_task.cancel()
             self._status_task = None
+        if self._meeting_task:
+            self._meeting_task.cancel()
+            self._meeting_task = None
 
     async def _on_roster_change(self):
         """Someone was hired or left, or a channel was added or changed."""
@@ -277,8 +286,11 @@ class Office:
             await self._mark_direct(room, owner)
         self.rooms[ch.id], self.keys_by_room[room] = room, ch.id
         if is_new:
-            await self.mx.request("PUT", f"/_matrix/client/v3/rooms/{seg(self.space)}/state/m.space.child/{seg(room)}",
-                                  {"via": [self.mx.server]}, as_user=self.mx.uid(BOT))
+            await self._list_in_space(room)
+
+    async def _list_in_space(self, room: str, listed: bool = True) -> None:
+        await self.mx.request("PUT", f"/_matrix/client/v3/rooms/{seg(self.space)}/state/m.space.child/{seg(room)}",
+                              {"via": [self.mx.server]} if listed else {}, as_user=self.mx.uid(BOT))
 
     async def _leave_departed(self, room: str, members: set[str], ch: Channel) -> None:
         """People taken out of a channel (or out of the company) walk out. Visitors drop by and may stay, and so may team members, except where only managers belong."""
@@ -315,14 +327,94 @@ class Office:
             if room not in direct.get(other, []):
                 await self.mx.request("PUT", path, {**direct, other: [*direct.get(other, []), room]}, as_user=boss)
 
+    # --- meetings: a room of their own ----------------------------------
+    def _meeting_rooms(self) -> dict[str, dict]:
+        """channel id ("<parent>~!room") -> what is needed to pick it up again after a restart."""
+        return json.loads(self.world.state.get("meeting_rooms", "{}"))
+
+    def _know_meeting_room(self, key: str, rec: dict) -> None:
+        self.keys_by_room[rec["room"]] = key
+        self.scenario.threads[key] = rec["title"]
+        self.scenario.attending[key] = rec["people"]
+
+    async def _restore_meeting_rooms(self) -> None:
+        for key, rec in self._meeting_rooms().items():
+            self._know_meeting_room(key, rec)
+            try:
+                self.members[rec["room"]] = await self._joined(rec["room"], self.mx.uid(BOT))
+            except MatrixError as e:
+                log.warning("Could not look into the room of '%s': %s", rec["title"], e)
+
+    async def _start_thread(self, channel_id: str, title: str) -> str | None:
+        """A meeting starts: make a room for it, with the people who attend. You are always in it, but only called if they expect you."""
+        meetings, bot, boss = self.world.meetings, self.mx.uid(BOT), self.mx.uid(BOSS)
+        m = next((m for m in meetings.all() if m["status"] == "active" and m["ch"] == channel_id and m["title"] == title and not m["thread"]), None)
+        room = None
+        try:
+            people = [await self._user(a) for a in (meetings.room(m) if m else self.scenario.members(channel_id))]
+            topic = "Agenda: " + "; ".join(m["agenda"]) if m and m["agenda"] else ""
+            room = (await self.mx.request("POST", "/_matrix/client/v3/createRoom", {
+                "preset": "private_chat", "name": f"🗓️ {title[:100]}", "topic": topic, "invite": [boss, *people],
+            }, as_user=bot))["room_id"]
+            self.members[room] = {bot}
+            await self._list_in_space(room)
+            for uid in [*people, boss]:
+                await self._join(room, uid, bot)
+        except (ClientError, asyncio.TimeoutError, MatrixError) as e:
+            log.warning("Could not open a room for '%s': %s", title, e)
+            if room:
+                await self._empty_room(room)
+            return None
+        key = f"{channel_id}{THREAD_SEP}{room}"
+        rec = {"room": room, "title": title, "people": m["people"] if m else [a.id for a in self.scenario.members(channel_id)], "opened": self.world.now()}
+        self.world.state.put("meeting_rooms", json.dumps({**self._meeting_rooms(), key: rec}))
+        self._know_meeting_room(key, rec)
+        return room
+
+    async def _close_meeting_rooms(self) -> None:
+        """Meetings that ended a while ago: everyone leaves, so your list of channels stays short. The notes are in your mail."""
+        w, hours = self.world, self.scenario.settings.meeting_room_hours
+        if hours <= 0:
+            return
+        for key, rec in self._meeting_rooms().items():
+            if w.meetings.live_at(key) or w.now() - max(w.state.last_message_ts(key) or 0, rec["opened"]) < hours * 3600:
+                continue
+            if not await self._empty_room(rec["room"]):
+                continue  # the server didn't answer: try again later
+            self.keys_by_room.pop(rec["room"], None)
+            self.scenario.threads.pop(key, None)
+            self.scenario.attending.pop(key, None)
+            w.state.put("meeting_rooms", json.dumps({k: r for k, r in self._meeting_rooms().items() if k != key}))
+
+    async def _empty_room(self, room: str) -> bool:
+        bot = self.mx.uid(BOT)
+        try:
+            await self._list_in_space(room, False)
+            here = await self._joined(room, bot)
+            for uid in [*sorted(here - {bot}), bot]:  # the office last: it is the one that can still look inside
+                await self.mx.request("POST", f"/_matrix/client/v3/rooms/{seg(room)}/leave", {}, as_user=uid)
+        except MatrixError as e:
+            if e.errcode not in ("M_FORBIDDEN", "M_NOT_FOUND"):  # those: we are not in there any more
+                log.warning("Could not close the room %s: %s", room, e)
+                return False
+        except (ClientError, asyncio.TimeoutError) as e:
+            log.warning("Could not close the room %s: %s", room, e)
+            return False
+        self.members.pop(room, None)
+        return True
+
     # --- output -------------------------------------------------------
     def _place(self, channel_id: str) -> tuple[str, str | None]:
         """(room, thread root) for a channel or a thread in it."""
-        base = base_id(channel_id)
-        return self.rooms[base], None if base == channel_id else channel_id.split(THREAD_SEP, 1)[1]
+        base, _, inside = channel_id.partition(THREAD_SEP)
+        if inside.startswith("!"):  # a meeting in its own room
+            return inside, None
+        return self.rooms[base], inside or None
 
     def _office_voice(self, channel_id: str) -> str:
         """Who says the things no character says (notices, command answers): the office, or in a DM the other person."""
+        if channel_id.partition(THREAD_SEP)[2].startswith("!"):  # a meeting room: the office made it
+            return self.mx.uid(BOT)
         ch = self.scenario.channel(base_id(channel_id))
         agent = self.scenario.agent(ch.agent) if ch and ch.agent else None
         return self.uid(agent.id) if agent else self.mx.uid(BOT)
@@ -391,18 +483,6 @@ class Office:
             log.info("Could not react with %s: %s", emoji, e)
         return False
 
-    async def _start_thread(self, channel_id: str, title: str) -> str | None:
-        """A meeting starts. A Matrix thread hangs on a message, so post one."""
-        try:
-            room = self.rooms[channel_id]
-            meeting = next((m for m in self.world.meetings.all() if m["ch"] == channel_id and m["title"] == title and not m["thread"]), None)
-            chair = next(iter(self.world.meetings.staff(meeting)), None) if meeting else None
-            voice = await self._as(room, chair) if chair else self._office_voice(channel_id)  # whoever leads it opens it
-            return await self.mx.send(room, voice, message(f"🗓️ {title[:100]}"))
-        except (KeyError, MatrixError) as e:
-            log.warning("Could not open a thread in #%s: %s", channel_id, e)
-            return None
-
     # --- input --------------------------------------------------------
     async def from_boss(self, event: dict, key: str) -> None:
         room, content = event["room_id"], event.get("content", {})
@@ -410,7 +490,7 @@ class Office:
         kind, text = content.get("msgtype"), content.get("body", "")
         if relation.get("rel_type") == "m.replace" or kind not in ("m.text", "m.emote", "m.image", "m.file"):
             return  # an edit, or something that is not talking
-        thread = relation.get("event_id") if relation.get("rel_type") == "m.thread" else None
+        thread = relation.get("event_id") if relation.get("rel_type") == "m.thread" and THREAD_SEP not in key else None  # a meeting is one conversation
         reply_id = None if relation.get("is_falling_back") else (relation.get("m.in_reply_to") or {}).get("event_id")
         if kind in ("m.image", "m.file"):  # the body is the file name, unless you typed a caption
             text = text if content.get("filename") not in (None, text) else ""
@@ -480,6 +560,15 @@ class Office:
             await asyncio.sleep(base * random.uniform(0.7, 1.3))
             await self.guarded(self.world.chatter_tick())
             await self.guarded(self.sync_if_changed())
+
+    async def _look_at_meetings(self) -> None:
+        self.world.meetings.on_time()
+        await self._close_meeting_rooms()
+
+    async def meeting_loop(self):
+        while True:
+            await asyncio.sleep(MEETING_CHECK)
+            await self.guarded(self._look_at_meetings())
 
 
 class MatrixBot:

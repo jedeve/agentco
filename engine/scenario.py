@@ -73,10 +73,13 @@ class Channel:
     @property
     def label(self) -> str:
         """How prompts name this place."""
+        if self.id.partition(THREAD_SEP)[2].startswith("!"):  # a Matrix room of its own
+            return f"{self.thread} (a channel just for this meeting)"
         return f"{base_id(self.id)} (in the thread \"{self.thread}\")" if self.thread else self.id
 
 
-THREAD_SEP = "~"  # a thread is a channel with id "<channel>~<discord thread id>"; it has its own history and its parent's members
+THREAD_SEP = "~"  # a thread is a channel with id "<channel>~<thread id>"; it has its own history and its parent's members
+# A meeting on Matrix has a room of its own: "<channel>~!<room id>". Only the people in the meeting are in it (Scenario.attending).
 
 
 def base_id(cid: str) -> str:
@@ -149,6 +152,12 @@ class Settings:
     # storylines
     storyline_chance: float = 0.05  # per scheduler tick, during work hours
     max_active_storylines: int = 1
+    # projects (engine/projects.py): thought up as the company goes, or asked for by you
+    projects_enabled: bool = True
+    project_chance: float = 0.03  # per scheduler tick, during work hours, once the gap has passed
+    project_gap_hours: float = 20  # between two projects they start by themselves
+    max_projects: int = 2  # running at the same time before they start another one; you can ask for more
+    project_decide_hours: float = 24  # how long they wait for your decision before they choose themselves
     # the real world
     country: str = ""  # ISO code (NL, US, GB...). Empty: COUNTRY in .env, else derived from the timezone
     holidays_enabled: bool = True  # every company follows public holidays; set false for one that never closes
@@ -204,7 +213,7 @@ class Settings:
     max_promise_carry: int = 2  # how many times a missed promise is rescheduled before they give up and apologise
     max_pending_promises: int = 3  # open promises per person
     meeting_recap_chance: float = 0.35  # chance someone says something about a meeting when it ends
-    # meetings that are really held, in a thread (engine/meetings.py)
+    # meetings that are really held, in a channel of their own (Matrix) or a thread (Discord) (engine/meetings.py)
     meetings_enabled: bool = True
     meeting_chance: float = 0.02  # per scheduler tick, during work hours: someone feels something needs a meeting and calls one
     meeting_gap_minutes: float = 150  # minimum time between two such moments
@@ -214,6 +223,7 @@ class Settings:
     max_own_meetings: int = 2  # meetings they start themselves, at most this many per day
     meeting_max_messages: int = 12  # planned messages in one meeting; answers to you come on top
     meeting_wait_minutes: float = 5  # how long they wait for you before starting without you
+    meeting_room_hours: float = 24  # Matrix: a meeting's channel disappears this long after the last message in it; 0 = keep them all
     max_team_size: int = 40  # headcount limit per team
     # vacancies: every hire starts as a vacancy that applicants answer over the next days (engine/vacancies.py)
     vacancy_days: float = 2.0  # how long applications stay open
@@ -246,6 +256,7 @@ class Scenario:
     stats: dict[str, float]
     stat_limits: dict[str, tuple[float, float]]
     threads: dict[str, str] = field(default_factory=dict)  # thread id -> title, for threads seen since the start
+    attending: dict[str, list[str]] = field(default_factory=dict)  # meeting room -> who is in it, where that differs from the parent channel
     language: str = ""  # what everyone writes in; empty = English
     player_last_name: str = ""  # optional; only used where a full name belongs, such as documents
 
@@ -264,6 +275,8 @@ class Scenario:
         return next((a for a in self.agents if a.id == aid), None)
 
     def members(self, cid: str) -> list[Agent]:
+        if (here := self.attending.get(cid)) is not None:
+            return [a for a in self.agents if a.id in here]
         return [a for a in self.agents if base_id(cid) in a.channels]
 
     def reports_of(self, aid: str) -> list[Agent]:

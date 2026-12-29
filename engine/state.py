@@ -40,6 +40,16 @@ class State:
                 new_value REAL NOT NULL,
                 reason TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS files (           -- what was posted in the chat; attachments are kept with their mail
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                person TEXT NOT NULL,         -- who gave it to the boss
+                author TEXT NOT NULL,         -- who it is from: that person, or somebody outside the company
+                title TEXT NOT NULL,
+                name TEXT NOT NULL,
+                data BLOB NOT NULL,
+                outside INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS stats (key TEXT PRIMARY KEY, value REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS people (
@@ -243,6 +253,25 @@ class State:
 
     def mail_file(self, mid: int) -> tuple[str, bytes] | None:
         row = self.db.execute("SELECT file_name, file_data FROM mails WHERE id=? AND deleted=0 AND file_data IS NOT NULL", (mid,)).fetchone()
+        return (row[0], row[1]) if row else None
+
+    # --- files: everything you were given, in the chat or by mail ---------
+    def add_file(self, ts: float, person: str, author: str, title: str, name: str, data: bytes, outside: bool = False) -> int:
+        cur = self.db.execute("INSERT INTO files(ts,person,author,title,name,data,outside) VALUES(?,?,?,?,?,?,?)", (ts, person, author, title, name, data, int(outside)))
+        self.db.commit()
+        return cur.lastrowid
+
+    def files(self, limit: int = 500) -> list[sqlite3.Row]:
+        """Newest first, without the contents. A file stays when you delete the mail it came with."""
+        return self.db.execute(
+            """SELECT 'chat' AS place, id, ts, author, title, name, LENGTH(data) AS size, outside FROM files
+               UNION ALL
+               SELECT 'mail', id, ts, name, subject, file_name, LENGTH(file_data), person='' FROM mails WHERE direction='in' AND file_data IS NOT NULL
+               ORDER BY ts DESC, id DESC LIMIT ?""", (limit,)).fetchall()
+
+    def file(self, place: str, fid: int) -> tuple[str, bytes] | None:
+        query = "SELECT name, data FROM files WHERE id=?" if place == "chat" else "SELECT file_name, file_data FROM mails WHERE id=? AND direction='in' AND file_data IS NOT NULL"
+        row = self.db.execute(query, (fid,)).fetchone()
         return (row[0], row[1]) if row else None
 
     def mails_due(self, now: float) -> list[int]:
