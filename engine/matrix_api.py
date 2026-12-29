@@ -26,7 +26,8 @@ def load_keys(path: Path) -> dict:
     """The keys matrix/setup.py made."""
     try:
         keys = json.loads(Path(path).read_text())
-        return {k: keys[k] for k in ("as_token", "hs_token", "registration", "boss_password", "server_name")}
+        found = {k: keys[k] for k in ("as_token", "hs_token", "registration", "boss_password", "server_name")}
+        return {**found, "element_url": keys.get("element_url", "")}  # for the Chat window in the office PC
     except (OSError, ValueError, KeyError) as e:
         raise SystemExit(f"Can't read the Matrix keys in {path} ({e}). Run: python3 matrix/setup.py")
 

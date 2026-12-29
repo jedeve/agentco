@@ -80,11 +80,13 @@ def main() -> int:
     print(f"LLM backend: {backend}")
     companies = [(s, State(str(HERE / "data" / f"{s.key}.db"))) for s in scenarios]
     llm = make_llm(backend, os.getenv("ANTHROPIC_API_KEY"))
+    element = ""
     if chat == "matrix":
         from engine.matrix_api import Matrix, load_keys
         from engine.matrix_bot import MatrixBot
 
         keys = load_keys(Path(os.getenv("MATRIX_SECRETS") or HERE / "matrix" / "data" / "secrets.json"))
+        element = keys["element_url"]
         bot = MatrixBot(companies, llm, Matrix(os.getenv("MATRIX_HOMESERVER") or "http://synapse:8008", keys))
     else:
         from engine.discord_bot import CompanyBot
@@ -94,7 +96,7 @@ def main() -> int:
     if (password := os.getenv("PC_PASSWORD", "").strip()):
         from engine.web import OfficePC
 
-        bot.pc = OfficePC(bot, password, os.getenv("PC_BIND") or "127.0.0.1", int(os.getenv("PC_PORT") or 8765))
+        bot.pc = OfficePC(bot, password, os.getenv("PC_BIND") or "127.0.0.1", int(os.getenv("PC_PORT") or 8765), chat=element)
     else:
         print("The office PC is off (set PC_PASSWORD in .env to switch it on)")
     if chat == "matrix":

@@ -75,7 +75,7 @@ them all, each in its own Discord category with its own people, memories, money 
 
 ## The office PC
 
-A web page that looks like a PC: your mail, the employees, the company's figures and the calendar. It is part of the bot, so there is nothing extra to run.
+A web page that looks like a PC: your mail, the chat (with Matrix), the employees, the company's figures and the calendar. It is part of the bot, so there is nothing extra to run.
 
 1. Set a password in `.env`: `PC_PASSWORD=...` (empty = the PC is off).
 2. `make start` (or `python main.py`), then open http://localhost:8765.
@@ -84,6 +84,14 @@ To open it from other devices at home, set `PC_BIND=0.0.0.0` and use the address
 The page itself speaks plain http, so don't open it to the internet without a reverse proxy with https in front of it. Anyone with the password
 is the boss: they can answer mail and so decide on proposals.
 
+- **Windows:** drag the title bar to move one, drag an edge or corner to resize it, and use the square button (or double-click the title
+  bar) to fill the screen. The browser remembers where you left them. On a phone every window fills the screen.
+- **Chat** (only with `CHAT=matrix`): Element in a window, at the address `matrix/setup.py` knows. Log in there once, with your Matrix
+  password; logging out of the PC does not log you out of the chat. To get notifications, use *Open in its own tab* and switch them on
+  there. Element works in one tab at a time, so it asks which one you want when it is open twice. If you open the PC from another device,
+  Element needs an address that device can reach (see [Matrix](#matrix-instead-of-discord)).
+- **Calendar:** a week with days and times. Step through the weeks with the arrows; click a meeting to see who is in it. Meetings you
+  are in are red, public holidays are named above their day. Past meetings stay for 90 days.
 - **Employees:** everyone on the payroll, with role, manager, status, salary, team and performance reviews. People who have left are not listed.
 - **What arrives in your mail:** HR proposals and meeting notes (the others who were there are in CC). These also still appear in Discord,
   and cost no extra model calls.

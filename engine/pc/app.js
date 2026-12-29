@@ -2,6 +2,7 @@
 const $ = (id) => document.getElementById(id);
 const COLORS = ["#9a3f5c", "#8a5a12", "#23744a", "#5b4a9c", "#1f6f86", "#a34a22", "#52606f"];
 const APPS = {
+  chat: { name: "Chat", color: "#1f6f86", icon: "M4 5h16v11H11l-5 4v-4H4z" },
   mail: { name: "Mail", color: "#1c56bd", icon: "M3 6h18v13H3zM3 7l9 7 9-7" },
   employees: { name: "Employees", color: "#5b4a9c", icon: "M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM2 21v-1a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v1M16 3.5a4 4 0 0 1 0 7M18.500 14.500a6 6 0 0 1 3.500 5.500v1" },
   calendar: { name: "Calendar", color: "#b5432a", icon: "M4 6h16v14H4zM4 11h16M8 3v5M16 3v5" },
@@ -15,8 +16,8 @@ const memory = { // this browser only: which company, which windows
 
 let data = null;
 let company = memory.get("company", null);
-let open = memory.get("open", { mail: true, company: true, calendar: true });
-let order = ["company", "calendar", "mail", "employees", "write"]; // back to front
+let open = memory.get("open", { mail: true, company: true });
+let order = ["chat", "company", "calendar", "mail", "employees", "write"]; // back to front
 let folder = "in";
 let current = null; // the mail being read
 let person = null; // the employee being looked at
@@ -129,6 +130,7 @@ function shortTime(ts) {
 const longTime = (ts) => `${format(ts, { weekday: "long", day: "numeric", month: "long" })}, ${clock(ts)}`;
 
 // --- windows
+const usable = () => Object.entries(APPS).filter(([id]) => id !== "chat" || data?.chat); // there is only a chat with Matrix
 function setOpen(id, value) {
   open[id] = value;
   if (id === "write" && !value) draft = null;
@@ -140,44 +142,122 @@ function front(id) {
   order = [...order.filter((x) => x !== id), id];
   order.forEach((x, i) => { if ($("w-" + x)) $("w-" + x).style.zIndex = i + 1; });
 }
-function makeWindow(id) {
-  const head = el("header", {}, el("h2", {}, APPS[id].name), el("button", { class: "close", "aria-label": `Close ${APPS[id].name}`, onclick: () => { if (id !== "write" || mayDiscard()) setOpen(id, false); } }, icon("M5 5l14 14M19 5L5 19", 18)));
-  const win = el("section", { class: "window", id: "w-" + id, "aria-label": APPS[id].name }, head, el("div", { class: "content" }));
-  win.addEventListener("pointerdown", () => front(id), true);
-  head.addEventListener("pointerdown", (e) => {
-    if (e.target.closest("button") || innerWidth <= 760) return;
-    const box = win.getBoundingClientRect();
-    const dx = e.clientX - box.left, dy = e.clientY - box.top;
-    head.setPointerCapture(e.pointerId);
-    const move = (m) => {
-      win.style.right = "auto";
-      win.style.left = Math.min(innerWidth - 100, Math.max(100 - box.width, m.clientX - dx)) + "px";
-      win.style.top = Math.min(innerHeight - 110, Math.max(0, m.clientY - dy)) + "px";
-    };
-    const stop = () => { head.removeEventListener("pointermove", move); head.removeEventListener("pointerup", stop); head.removeEventListener("pointercancel", stop); };
-    head.addEventListener("pointermove", move);
-    head.addEventListener("pointerup", stop);
-    head.addEventListener("pointercancel", stop);
+// Where you put a window and how big you made it, kept in this browser. Untouched windows follow the style sheet.
+const places = memory.get("place", {});
+const MIN_W = 320, MIN_H = 200;
+const keep = (value, low, high) => Math.min(high, Math.max(low, value));
+function place(win, id, fit) { // fit: nothing sticks out at the sides
+  const p = places[id] || {};
+  win.classList.toggle("max", !!p.max);
+  const button = win.querySelector(".maximize");
+  button.setAttribute("aria-label", `${p.max ? "Restore" : "Maximize"} ${APPS[id].name}`);
+  button.replaceChildren(icon(p.max ? "M5 9h10v10H5zM9 9V5h10v10h-4" : "M5 5h14v14H5z", 18));
+  if (p.w === undefined) return;
+  // A screen that became smaller must not leave a window, or its close button, out of reach.
+  const w = Math.min(p.w, innerWidth), h = Math.min(p.h, innerHeight - 60);
+  Object.assign(win.style, {
+    left: (fit ? keep(p.x, 0, innerWidth - w) : keep(p.x, 100 - w, innerWidth - 100)) + "px",
+    top: keep(p.y, 0, innerHeight - 110) + "px",
+    width: w + "px", height: h + "px", right: "auto", maxWidth: "none", maxHeight: "none",
   });
+}
+function remember(id, change) {
+  places[id] = { ...places[id], ...change };
+  memory.set("place", places);
+}
+function maximize(win, id) {
+  remember(id, { max: !places[id]?.max });
+  place(win, id);
+}
+// Follow the pointer until it is let go. "to" gets how far it has moved since it was pressed.
+function drag(e, handle, to) {
+  const x = e.clientX, y = e.clientY;
+  let moved = false;
+  handle.setPointerCapture(e.pointerId);
+  document.body.classList.add("dragging"); // or the chat's own page takes the pointer as it passes over
+  const move = (m) => {
+    moved = moved || Math.hypot(m.clientX - x, m.clientY - y) > 3; // a click, or the first of two, moves nothing
+    if (moved) to(m.clientX - x, m.clientY - y);
+  };
+  const stop = () => {
+    document.body.classList.remove("dragging");
+    handle.removeEventListener("pointermove", move);
+    handle.removeEventListener("pointerup", stop);
+    handle.removeEventListener("pointercancel", stop);
+  };
+  handle.addEventListener("pointermove", move);
+  handle.addEventListener("pointerup", stop);
+  handle.addEventListener("pointercancel", stop);
+}
+function movable(e, win, id, head) {
+  let box = win.getBoundingClientRect();
+  drag(e, head, (dx, dy) => {
+    if (places[id]?.max) { // dragging a full-screen window makes it small again, still under the pointer
+      const share = (e.clientX - box.left) / box.width;
+      maximize(win, id);
+      const small = win.getBoundingClientRect();
+      box = new DOMRect(e.clientX - share * small.width, box.top, small.width, small.height);
+    }
+    remember(id, { x: keep(box.left + dx, 100 - box.width, innerWidth - 100), y: keep(box.top + dy, 0, innerHeight - 110), w: box.width, h: box.height });
+    place(win, id);
+  });
+}
+function resizable(e, win, id, grip, side) {
+  const box = win.getBoundingClientRect();
+  drag(e, grip, (dx, dy) => {
+    let { left, top, right, bottom } = box;
+    if (side.includes("w")) left = keep(left + dx, 0, right - MIN_W);
+    if (side.includes("e")) right = keep(right + dx, left + MIN_W, innerWidth);
+    if (side.includes("n")) top = keep(top + dy, 0, bottom - MIN_H);
+    if (side.includes("s")) bottom = keep(bottom + dy, top + MIN_H, innerHeight - 60); // 60: the taskbar
+    remember(id, { x: left, y: top, w: right - left, h: bottom - top });
+    place(win, id);
+  });
+}
+function makeWindow(id) {
+  const full = el("button", { class: "maximize", onclick: () => maximize(win, id) });
+  const head = el("header", {}, el("h2", {}, APPS[id].name),
+    id === "chat" && el("a", { class: "own-tab", href: data.chat, target: "_blank", rel: "noopener" }, "Open in its own tab"),
+    full,
+    el("button", { class: "close", "aria-label": `Close ${APPS[id].name}`, onclick: () => { if (id !== "write" || mayDiscard()) setOpen(id, false); } }, icon("M5 5l14 14M19 5L5 19", 18)));
+  const grips = ["n", "s", "e", "w", "ne", "nw", "se", "sw"].map((side) => {
+    const grip = el("div", { class: "grip " + side, "aria-hidden": "true" });
+    grip.addEventListener("pointerdown", (e) => { if (e.button === 0) resizable(e, win, id, grip, side); });
+    return grip;
+  });
+  const win = el("section", { class: "window", id: "w-" + id, "aria-label": APPS[id].name }, head, el("div", { class: "content" }), ...grips);
+  place(win, id, true);
+  win.addEventListener("pointerdown", () => front(id), true);
+  head.addEventListener("pointerdown", (e) => { if (e.button === 0 && !e.target.closest("button, a") && innerWidth > 760) movable(e, win, id, head); });
+  head.addEventListener("dblclick", (e) => { if (!e.target.closest("button, a") && innerWidth > 760) maximize(win, id); });
   return win;
 }
+addEventListener("resize", () => {
+  for (const id of Object.keys(APPS)) if ($("w-" + id)) place($("w-" + id), id, true);
+});
 
 function draw() {
   if (!data) return;
   const unread = data.mails.filter((m) => m.direction === "in" && !m.seen).length;
   document.title = (unread ? `(${unread}) ` : "") + data.company;
+  const apps = usable();
+  if (changed("icons", apps.map(([id]) => id))) {
+    $("icons").replaceChildren(...apps.filter(([, app]) => !app.hidden).map(([id, app]) =>
+      el("button", { onclick: () => setOpen(id, true) }, el("span", { class: "tile", color: app.color }, icon(app.icon, 30)), el("span", { class: "label" }, app.name))));
+  }
   for (const id of Object.keys(APPS)) {
+    if (id === "chat" && !data.chat) continue;
     if (!open[id]) { $("w-" + id)?.remove(); delete drawn[id]; delete drawn[id + "-read"]; continue; }
     if (!$("w-" + id)) { $("windows").append(makeWindow(id)); front(order.at(-1)); }
     const body = $("w-" + id).querySelector(".content");
-    ({ mail: drawMail, employees: drawEmployees, company: drawCompany, calendar: drawCalendar, write: drawWrite })[id](body);
+    ({ chat: drawChat, mail: drawMail, employees: drawEmployees, company: drawCompany, calendar: drawCalendar, write: drawWrite })[id](body);
   }
   if (open.mail) $("w-mail").querySelector("h2").textContent = unread ? `Mail, ${unread} unread` : "Mail";
-  if (changed("tasks", [open, unread])) {
-    $("tasks").replaceChildren(...Object.entries(APPS).filter(([id, app]) => !app.hidden || open[id]).map(([id, app]) =>
+  if (changed("tasks", [open, unread, data.chat])) {
+    $("tasks").replaceChildren(...apps.filter(([id, app]) => !app.hidden || open[id]).map(([id, app]) =>
       el("button", { "aria-pressed": String(!!open[id]), "aria-label": app.name, onclick: () => taskClick(id) }, icon(app.icon), app.name)));
   }
-  if (changed("menu", [data.companies, data.key, data.paused])) drawMenu();
+  if (changed("menu", [data.companies, data.key, data.paused, data.chat])) drawMenu();
   drawClock();
 }
 function taskClick(id) {
@@ -192,7 +272,7 @@ function drawMenu() {
   const others = data.companies.length > 1 ? [el("h2", {}, "Companies"), ...data.companies.map((c) => el("button", { "aria-current": String(c.key === data.key), onclick: () => switchTo(c.key) }, c.name))] : [];
   $("start-menu").replaceChildren(
     el("h2", {}, data.company),
-    ...Object.entries(APPS).filter(([, app]) => !app.hidden).map(([id, app]) => el("button", { onclick: () => { menu(false); setOpen(id, true); } }, app.name)),
+    ...usable().filter(([, app]) => !app.hidden).map(([id, app]) => el("button", { onclick: () => { menu(false); setOpen(id, true); } }, app.name)),
     ...others,
     el("h2", {}, "Office"),
     el("button", { onclick: () => { menu(false); attempt(async () => { const paused = !data.paused; await call("/api/pause", { paused }); await refresh(); toast(paused ? "The company is paused. Everyone goes quiet." : "Back to work, everyone."); }); } }, data.paused ? "Resume the company" : "Pause the company"),
@@ -213,6 +293,11 @@ function switchTo(key) {
   draft = null;
   open.write = false;
   attempt(refresh);
+}
+
+// --- chat: Element, on its own address. It is made once; a refresh must not reload it.
+function drawChat(body) {
+  if (!body.firstChild) body.append(el("iframe", { src: data.chat, title: "Chat", allow: "clipboard-read; clipboard-write; fullscreen; microphone; camera" }));
 }
 
 // --- mail
@@ -466,22 +551,102 @@ function drawCompany(body) {
     data.ongoing.length > 0 && el("h3", {}, "Going on now"),
     ...data.ongoing.map((x) => el("p", { class: "small" }, x))));
 }
+// The week view. Days are "2026-12-29" texts in the company's time zone; counting with them is done in UTC, which has no summer time.
+const HOUR = 48; // pixels
+let week = 0; // weeks from the current one
+let chosenEvent = null;
+const isoDay = (ts) => day(ts).split("/").reverse().join("-");
+const addDays = (date, n) => new Date(Date.parse(date + "T00:00Z") + n * 86400000).toISOString().slice(0, 10);
+const dateText = (date, options) => new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", ...options }).format(new Date(date + "T00:00Z"));
+const minutes = (ts) => { const [h, m] = clock(ts).split(":").map(Number); return h * 60 + m; };
+const weekNumber = (monday) => { const thursday = addDays(monday, 3); return 1 + Math.floor((Date.parse(thursday) - Date.parse(thursday.slice(0, 4) + "-01-01")) / (7 * 86400000)); };
+
+// What falls on one day, with meetings at the same time next to each other.
+function onDay(date) {
+  const list = data.calendar.filter((e) => isoDay(e.start) <= date && date <= isoDay(e.end - 1)).map((e) => {
+    const from = isoDay(e.start) < date ? 0 : minutes(e.start);
+    const to = isoDay(e.end - 1) > date ? 1440 : minutes(e.end) || 1440;
+    return { e, from, to: Math.max(to, from + 30) }; // a very short one still has to be readable
+  }).sort((a, b) => a.from - b.from || b.to - a.to);
+  let group = [], ends = [], until = 0;
+  const close = () => { for (const x of group) x.lanes = ends.length; group = []; ends = []; };
+  for (const x of list) {
+    if (x.from >= until) close();
+    let lane = ends.findIndex((end) => end <= x.from);
+    if (lane < 0) lane = ends.length;
+    ends[lane] = x.to;
+    x.lane = lane;
+    until = Math.max(until, x.to);
+    group.push(x);
+  }
+  close();
+  return list;
+}
+
+function turnWeek(n) {
+  week = n === 0 ? 0 : week + n;
+  chosenEvent = null;
+  draw();
+}
 function drawCalendar(body) {
-  const now = Math.floor(data.now / 60);
-  if (!changed("calendar", [data.calendar.map((e) => [e, e.end / 60 <= now, e.start / 60 <= now]), day(data.now)])) return;
-  const line = (e) => el("div", { class: "event" + (e.end <= data.now ? " past" : "") }, el("b", {}, clock(e.start)),
-    el("div", {}, e.title + (e.start <= data.now && data.now < e.end ? " (now)" : ""), el("div", { class: "small" }, (e.today ? "" : format(e.start, { weekday: "long" }) + ". ") + e.who.join(", "))));
-  const today = data.calendar.filter((e) => e.today), later = data.calendar.filter((e) => !e.today);
-  body.replaceChildren(el("div", { class: "pad" }, el("h3", {}, "Today"),
-    ...(today.length ? today.map(line) : [el("p", { class: "small" }, "Nothing planned.")]),
-    later.length > 0 && el("h3", {}, "Coming up"), ...later.map(line)));
+  if (!body.firstChild) {
+    body.append(
+      el("div", { class: "tools" },
+        el("button", { class: "plain", "aria-label": "Previous week", onclick: () => turnWeek(-1) }, icon("M15 5l-7 7 7 7", 18)),
+        el("button", { class: "plain", onclick: () => turnWeek(0) }, "Today"),
+        el("button", { class: "plain", "aria-label": "Next week", onclick: () => turnWeek(1) }, icon("M9 5l7 7-7 7", 18)),
+        el("h3", { id: "week-name", "aria-live": "polite" })),
+      el("div", { class: "weekview", id: "weekview" }),
+      el("p", { class: "picked", id: "picked", hidden: "" }));
+    delete drawn.calendar;
+  }
+  const today = isoDay(data.now);
+  const monday = addDays(today, -((new Date(today).getUTCDay() + 6) % 7) + 7 * week);
+  const days = Array.from({ length: 7 }, (_, i) => addDays(monday, i));
+  if (!changed("calendar", [monday, today, clock(data.now), data.calendar, data.holidays, chosenEvent])) return;
+
+  const year = dateText(days[6], { year: "numeric" });
+  $("week-name").textContent = `${dateText(monday, { day: "numeric", month: "short" })} – ${dateText(days[6], { day: "numeric", month: "short" })} ${year}, week ${weekNumber(monday)}`;
+  const columns = days.map((date) => {
+    const column = el("div", { class: "daycol" + (date === today ? " today" : "") + (data.holidays[date] || new Date(date).getUTCDay() % 6 === 0 ? " free" : "") });
+    for (const x of onDay(date)) {
+      const block = el("button", { class: "meet" + (x.e.mine ? " mine" : "") + (x.e.end <= data.now ? " past" : ""), "data-event": x.e.id, "aria-current": String(x.e.id === chosenEvent),
+        title: `${clock(x.e.start)}–${clock(x.e.end)} ${x.e.title}\n${x.e.who.join(", ")}`, onclick: () => { chosenEvent = chosenEvent === x.e.id ? null : x.e.id; draw(); } },
+        el("b", {}, x.e.title), el("span", {}, `${clock(x.e.start)}–${clock(x.e.end)}`), el("span", {}, x.e.who.join(", ")));
+      Object.assign(block.style, { top: x.from / 60 * HOUR + "px", height: (x.to - x.from) / 60 * HOUR - 2 + "px", left: x.lane / x.lanes * 100 + "%", width: `calc(${100 / x.lanes}% - 3px)` });
+      column.append(block);
+    }
+    if (date === today) {
+      const line = el("div", { class: "nowline" });
+      line.style.top = minutes(data.now) / 60 * HOUR + "px";
+      column.append(line);
+    }
+    return column;
+  });
+  const hours = el("div", { class: "hours", "aria-hidden": "true" }, ...Array.from({ length: 24 }, (_, h) => el("span", {}, `${String(h).padStart(2, "0")}:00`)));
+  const heads = days.map((date) => el("div", { class: "dayhead" + (date === today ? " today" : "") },
+    el("span", {}, dateText(date, { weekday: "short" })), el("b", {}, dateText(date, { day: "numeric" })), data.holidays[date] && el("small", { title: data.holidays[date] }, data.holidays[date])));
+  const view = $("weekview");
+  const first = !view.firstChild;
+  const scroll = view.scrollTop;
+  const focused = document.activeElement?.dataset?.event;
+  view.replaceChildren(el("div", { class: "weekhead" }, el("div", {}), ...heads), el("div", { class: "weekgrid" }, hours, ...columns));
+  // It opens at the start of the morning, or earlier if something is on before that.
+  view.scrollTop = first ? Math.max(0, Math.min(8, ...days.flatMap((d) => onDay(d).map((x) => Math.floor(x.from / 60)))) * HOUR - 8) : scroll;
+  if (focused) view.querySelector(`[data-event="${focused}"]`)?.focus();
+
+  const picked = data.calendar.find((e) => e.id === chosenEvent);
+  $("picked").hidden = !picked;
+  if (picked) $("picked").replaceChildren(el("strong", {}, picked.title), ` ${longTime(picked.start)} – ${clock(picked.end)}. With ${picked.who.join(", ")}.`);
 }
 
 // --- start
-$("icons").append(...Object.entries(APPS).filter(([, app]) => !app.hidden).map(([id, app]) =>
-  el("button", { onclick: () => setOpen(id, true) }, el("span", { class: "tile", color: app.color }, icon(app.icon, 30)), el("span", { class: "label" }, app.name))));
 $("start").addEventListener("click", () => menu($("start-menu").hidden));
 document.addEventListener("pointerdown", (e) => { if (!e.target.closest("#start-menu, #start")) menu(false); });
+// A click inside the chat happens in Element's page, which this one only notices by losing the focus to it.
+addEventListener("blur", () => {
+  if (document.activeElement?.closest("#w-chat")) { front("chat"); menu(false); }
+});
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") menu(false); });
 $("login").addEventListener("submit", async (e) => {
   e.preventDefault();

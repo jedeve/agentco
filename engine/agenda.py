@@ -25,6 +25,7 @@ CAL_MODES = {"reply", "callback", "react", "group", "chatter"}  # moments where 
 LEAD_RE = re.compile(r"^(?:at|by|before|around|on) ")  # "tomorrow at 15:00", "by friday"
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 MAX_ENTRIES = 80
+KEEP_DAYS, KEEP_EVENTS = 90, 600  # past meetings stay, so you can look back at earlier weeks
 CAL_RULE = (
     "SCHEDULE (rarely, only when it really applies): if you commit to being busy at a specific time (a meeting, call, lunch, "
     "appointment), end your message with [[EVENT: when | what]]. If you promise to get back to someone with something by a time "
@@ -144,8 +145,11 @@ class Agenda:
 
     def save(self, entries: list[dict]) -> None:
         live = [e for e in entries if e["status"] in ("pending", "active")]
-        old = [e for e in entries if e["status"] not in ("pending", "active")][-30:]
-        self.state.put("agenda", json.dumps((old + live)[-MAX_ENTRIES:]))
+        done = [e for e in entries if e["status"] not in ("pending", "active")]
+        since = self.w.now() - KEEP_DAYS * 86400
+        held = [e["id"] for e in done if e["kind"] == "event" and e["status"] == "done" and e["end"] >= since][-KEEP_EVENTS:]
+        keep = set(held) | {e["id"] for e in [e for e in done if e["kind"] != "event" or e["status"] != "done"][-30:]}
+        self.state.put("agenda", json.dumps([e for e in done if e["id"] in keep] + live[-MAX_ENTRIES:]))
 
     def _update(self, entry: dict) -> None:
         entries = [entry if e["id"] == entry["id"] else e for e in self.entries()]

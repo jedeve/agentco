@@ -49,6 +49,17 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Stellar", await page.text())
         self.assertIn("default-src 'self'", page.headers["Content-Security-Policy"])
 
+    async def test_chat_window_only_with_an_element_address(self):
+        await self.login()
+        self.assertEqual((await (await self.c.get("/api/state")).json())["chat"], "")
+        self.assertNotIn("frame-src", (await self.c.get("/")).headers["Content-Security-Policy"])
+        c = await self.client(OfficePC(self.pc.bot, PASSWORD, chat="https://atlas.example.ts.net:8443"))
+        self.assertTrue((await c.get("/")).headers["Content-Security-Policy"].endswith("; frame-src https://atlas.example.ts.net:8443"))
+        await c.post("/api/login", json={"password": PASSWORD})
+        self.assertEqual((await (await c.get("/api/state")).json())["chat"], "https://atlas.example.ts.net:8443")
+        for bad in ("javascript:alert(1)", "atlas:8443", "http://a b", "http://x; script-src *"):
+            self.assertEqual(OfficePC(self.pc.bot, PASSWORD, chat=bad).chat, "", bad)
+
     async def test_login_cookie(self):
         self.assertEqual((await self.login("wrong")).status, 403)
         self.assertEqual((await self.login(f" {PASSWORD}\n")).status, 200)  # copied with a space
@@ -85,10 +96,20 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((d["company"], d["paused"]), ("Stellar Dynamics", False))
         self.assertEqual({s["name"]: (s["value"], s["max"]) for s in d["stats"]}, {"cash": (5000000, None), "morale": (70, 100), "reputation": (40, 100)})
         [e] = d["calendar"]
-        self.assertEqual((e["title"], e["today"], e["who"]), ("Design review with Teo", True, ["Dr. Nova Reyes", "Teo Lindqvist"]))
+        self.assertEqual((e["title"], e["mine"], e["who"]), ("Design review with Teo", False, ["Dr. Nova Reyes", "Teo Lindqvist"]))
         d = await (await self.c.get("/api/state?c=pirate_radio")).json()
         self.assertEqual(d["key"], "pirate_radio")
         self.assertEqual((await self.c.get("/api/state?c=nope")).status, 404)
+
+    async def test_earlier_meetings_stay_in_the_calendar(self):
+        await self.login()
+        cal, now = self.w.cal, self.w.now()
+        def entry(i, ago, status="done", kind="event"):
+            return {"id": f"c{i}", "kind": kind, "agent": "nova", "title": f"Meeting {i}", "start": now - ago - 3600, "end": now - ago, "with": [], "status": status}
+        cal.save([entry(0, 200 * 86400), entry(1, 20 * 86400), *(entry(i, 86400) for i in range(2, 60)), entry(60, 3600, "cancelled")])
+        titles = [e["title"] for e in (await (await self.c.get("/api/state")).json())["calendar"]]
+        self.assertEqual(len(titles), 59)
+        self.assertIn("Meeting 1", titles)
 
     async def test_employees(self):
         await self.login()

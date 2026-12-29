@@ -89,4 +89,5 @@ Checked against a real Synapse with a stand-in AI (not Docker, not the real mode
 to the end, pictures from the phone app.
 
 Left over: `matrix/testbot.py` and `matrix/docker-compose.yml` (the step 1 test) can be removed once the owner agrees.
-Next: step 3, the Chat window in the office PC.
+## Step 3: built 2026-12-29
+The Chat window in the office PC shows Element in a frame. `engine/web.py` allows exactly that one address (`frame-src`).

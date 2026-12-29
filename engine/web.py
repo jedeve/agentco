@@ -6,14 +6,16 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import re
 import secrets
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from aiohttp import web
 
+from .agenda import KEEP_DAYS
 from .policy import clock
 
 log = logging.getLogger("agentco.web")
@@ -32,13 +34,22 @@ HEADERS = {
 
 
 class OfficePC:
-    def __init__(self, bot, password: str, host: str = "127.0.0.1", port: int = 8765):
+    def __init__(self, bot, password: str, host: str = "127.0.0.1", port: int = 8765, chat: str = ""):
         password = password.strip()
         if not password:
             raise ValueError("the office PC needs a password")
         self.bot = bot
         self.password = password
         self.host, self.port = host, port
+        # Element, shown in the Chat window. Only its address may be framed, so it has to be a plain web address.
+        url = urlsplit(chat.strip())
+        ok = url.scheme in ("http", "https") and re.fullmatch(r"[A-Za-z0-9.\-]+(:\d+)?|\[[0-9A-Fa-f:]+\](:\d+)?", url.netloc)
+        self.chat = chat.strip() if ok else ""
+        self._headers = dict(HEADERS)
+        if self.chat:
+            self._headers["Content-Security-Policy"] += f"; frame-src {url.scheme}://{url.netloc}"
+        elif chat.strip():
+            log.warning("No Chat window: %r is not a web address", chat)
         self._wrong: dict[str, list[float]] = {}
         self._runner: web.AppRunner | None = None
         # The login cookie is signed with this. It is kept, so a restart doesn't log you out; a new password does.
@@ -98,9 +109,9 @@ class OfficePC:
                     raise web.HTTPUnauthorized()
             response = await handler(request)
         except web.HTTPException as e:
-            e.headers.update(HEADERS)
+            e.headers.update(self._headers)
             raise
-        response.headers.update(HEADERS)
+        response.headers.update(self._headers)
         if request.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         return response
@@ -159,10 +170,10 @@ class OfficePC:
         limits = w.s.stat_limits
         return web.json_response({
             "companies": [{"key": o.scenario.key, "name": o.scenario.company} for o in self.bot.offices],
-            "key": w.s.key, "company": w.s.company, "boss": w.s.player_full_name, "tz": getattr(w.tz, "key", "UTC"), "now": w.now(),
+            "chat": self.chat, "key": w.s.key, "company": w.s.company, "boss": w.s.player_full_name, "tz": getattr(w.tz, "key", "UTC"), "now": w.now(),
             "paused": w.paused, "notice": self._notice(w), "holiday": w.holiday_name(w.local_now().date()) or "",
             "stats": [{"name": k, "value": v, "max": limits[k][1] if k in limits and limits[k][0] == 0 and limits[k][1] <= 1000 else None} for k, v in w.state.stats().items()],
-            "ongoing": w.ongoing(),
+            "ongoing": w.ongoing(), "holidays": self._holidays(w),
             "out": [{"name": w.s.agent(i).name, "back": f"{datetime.fromtimestamp(w.absence(i)['until'], w.tz):%A}"} for i in sorted(w.absent_ids())],
             "people": [{"id": a.id, "name": a.name, "role": a.role} for a in w.s.agents],
             "calendar": self._calendar(w), "mails": w.mail.view(), "employees": self._employees(w),
@@ -208,20 +219,24 @@ class OfficePC:
 
     @staticmethod
     def _calendar(w) -> list[dict]:
+        """Every meeting that is on file, past ones too: the page shows them week by week."""
         if not w.cal.enabled:
             return []
-        midnight = w.local_now().replace(hour=0, minute=0, second=0, microsecond=0)
         out = []
         for e in sorted(w.cal.entries(), key=lambda e: e.get("start", 0)):
-            if e["kind"] != "event" or e["status"] == "cancelled" or not midnight.timestamp() <= e["start"] < (midnight + timedelta(days=8)).timestamp():
+            if e["kind"] != "event" or e["status"] == "cancelled":
                 continue
-            start = datetime.fromtimestamp(e["start"], w.tz)
             who = [a.name for a in (w.s.agent(i) for i in [e["agent"], *e["with"]]) if a]
-            out.append({
-                "id": e["id"], "title": e["title"].replace("@", ""), "start": e["start"], "end": e["end"], "today": start.date() == midnight.date(),
-                "who": (["You"] if (e.get("live") or {}).get("boss") else []) + who,
-            })
+            mine = bool((e.get("live") or {}).get("boss"))
+            out.append({"id": e["id"], "title": e["title"].replace("@", ""), "start": e["start"], "end": e["end"], "mine": mine,
+                        "who": (["You"] if mine else []) + who})
         return out
+
+    @staticmethod
+    def _holidays(w) -> dict[str, str]:
+        today = w.local_now().date()
+        days = (today + timedelta(days=i) for i in range(-KEEP_DAYS, 370))
+        return {d.isoformat(): name for d in days if (name := w.holiday_name(d))}
 
     # --- what you can do ---------------------------------------------------------------
     async def _write(self, request: web.Request) -> web.Response:
