@@ -1,4 +1,5 @@
 """The office PC's web server, over real HTTP on this machine."""
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -118,6 +119,52 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         [e] = (await (await self.c.get("/api/state")).json())["calendar"]
         self.assertEqual((e["ids"], e["who"]), (["player", "nova"], ["You", "Dr. Nova Reyes"]))
 
+    async def test_your_own_calendar_entries(self):
+        plan = lambda **d: self.c.post("/api/calendar", json={"title": "Dentist", "date": "2026-12-30", "start": "14:00", "end": "15:00", **d})  # noqa: E731
+        self.assertEqual((await plan()).status, 401)
+        await self.login()
+
+        async def shown():
+            return (await (await self.c.get("/api/state")).json())["calendar"]
+        for bad in ({"title": " "}, {"date": "x"}, {"start": ""}, {"end": "13:00"}, {"date": "2028-12-30"}, {"people": ["zed"]}, {"id": "c1"},
+                    {"people": [a.id for a in self.w.s.agents[:5]]}, {"people": ["teo"], "date": "2026-12-28"}, {"people": "teo"}, {"id": 1}):
+            self.assertEqual((await plan(**bad)).status, 400, bad)
+        self.assertEqual(await shown(), [])
+        first = await (await plan()).json()
+        [e] = await shown()
+        self.assertEqual((e["id"], e["who"], e["ids"], e["mine"], e["yours"], e["end"] - e["start"]), (first["id"], ["You"], ["player"], True, True, 3600))
+        self.assertEqual(self.w.cal.when_text(e | {"kind": "event"}), "tomorrow 14:00")
+        s = self.w.cal.prompt_section(self.w.s.agent("teo"))
+        self.assertIn("Boss (the boss): tomorrow 14:00-15:00", s)
+        self.assertNotIn("Dentist", s)
+
+        self.w.cal.add_event(self.w.s.agent("teo"), None, "tomorrow 16:00", "Test run")
+        second = await (await plan(id=first["id"], title="Plans", start="16:30", end="00:00", people=["teo", "nova"])).json()  # changed into a meeting
+        self.assertEqual(second["busy"], ["Teo Lindqvist"])
+        e = next(x for x in await shown() if x["title"] == "Plans")
+        self.assertEqual((e["end"] - e["start"], set(e["ids"]), len(await shown())), (7.5 * 3600, {"player", "teo", "nova"}, 2))
+        self.assertIn("Plans", self.w.cal.prompt_section(self.w.s.agent("teo")))
+        theirs = next(x for x in await shown() if x["title"] == "Test run")
+        self.assertFalse(theirs["yours"])
+        self.assertEqual((await self.c.post(f"/api/calendar/{theirs['id']}/delete", json={})).status, 400)
+        self.assertEqual((await self.c.post(f"/api/calendar/{second['id']}/delete", json={})).status, 200)
+        self.assertEqual([x["title"] for x in await shown()], ["Test run"])
+        self.assertEqual((await plan(allday=True, start="", end="")).status, 200)
+        self.assertTrue(next(x for x in await shown() if x["title"] == "Dentist")["allday"])
+
+    async def test_your_appointment_survives_the_day_and_a_flood(self):
+        await self.login()
+        await self.c.post("/api/calendar", json={"title": "Dentist", "date": "2026-12-29", "start": "14:00", "end": "15:00"})
+        cal = self.w.cal
+        cal.save(cal.entries() + [{**cal.entries()[0], "id": f"c{i}", "agent": "teo", "source": "chat"} for i in range(300)])
+        self.assertIn("Dentist", [e["title"] for e in cal.entries() if e["agent"] == "player"])
+        cal.save([e for e in cal.entries() if e["agent"] == "player"])
+        for hours in (3.5, 1, 1):
+            self.w.clock[0] += int(hours * 3600)
+            await cal.step()
+        self.assertEqual([(e["title"], e["status"]) for e in cal.entries()], [("Dentist", "done")])
+        self.assertEqual(self.said, [])
+
     async def test_debug_shows_what_you_did_not_see(self):
         self.assertEqual((await self.c.get("/api/debug")).status, 401)
         self.assertEqual((await self.c.get("/api/debug/1")).status, 401)
@@ -143,6 +190,20 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.c.get("/api/debug/999")).status, 404)
         self.assertEqual((await (await self.c.get("/api/debug?c=pirate_radio")).json())["calls"], [])
 
+    async def test_debug_in_plain_words(self):
+        await self.login()
+        s = self.w.s
+        s.settings.tasks_enabled = True
+        self.w.apply_effects({"cash": -10}, "Coffee")
+        self.w.tasks.order(s.agent("nova"), "Repair the test stand", None, "player")
+        self.llm.reply = "PASS"
+        await self.w.speak(s.agent("teo"), s.channel("engineering"), "chatter")
+        d = await (await self.c.get("/api/debug")).json()
+        self.assertEqual([x["kind"] for x in d["happened"]], ["task", "money"])
+        self.assertIn("Coffee", d["happened"][1]["text"])
+        self.assertEqual((d["tasks"][0]["owner"], d["tasks"][0]["status"], d["tasks"][0]["tasks"]), ("Dr. Nova Reyes", "new", []))
+        self.assertEqual((d["calls"][0]["idle"], d["calls"][0]["answer"], d["used"]), (True, "Had nothing to say.", 1))
+
     def test_only_the_last_calls_are_kept(self):
         from engine.state import KEEP_CALLS
         for i in range(KEEP_CALLS + 5):
@@ -165,6 +226,41 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([x["rating"] for x in vera["reviews"]], [4])
         self.assertEqual(people["nova"]["team"] - people["nova"]["unnamed"], 1)
         self.assertEqual((sam["manager"], sam["salary"], sam["mail"]), ("Dr. Nova Reyes", 85000, False))
+
+    async def test_open_a_private_chat(self):
+        await self.login()
+        s = self.w.s
+        self.w.chans._forget(s.channel("dm-juno"))  # as with someone hired later
+
+        async def juno():
+            return next(p for p in (await (await self.c.get("/api/state")).json())["employees"] if p["id"] == "juno")
+        self.assertFalse((await juno())["dm"])
+        r = await self.c.post("/api/dm", json={"person": "juno"})
+        self.assertIn("is open", (await r.json())["text"])
+        self.assertTrue((await juno())["dm"])
+        self.assertEqual((await self.c.post("/api/dm", json={"person": "zed"})).status, 400)
+
+    async def test_tree(self):
+        await self.login()
+        s, w = self.w.s, self.w
+        s.settings.teams_enabled = s.settings.tasks_enabled = True
+        w.teams.add_person(s.agent("nova"), {"id": "sam", "name": "Sam Field", "role": "Technician", "personality": "x"})
+        w.tasks.order(s.agent("nova"), "Repair the test stand", None, "player")
+        order = w.tasks.orders()[0]
+        w.tasks._save(order | {"status": "active"}, w.tasks._new("Fix the valve", "x", "teo", "nova", w.now() - 5, order["id"], "stuck") | {"problem": "No seal."})
+        w.hr.vac.open("team", "welder", s.agent("nova"), 2)
+        w.hr.vac.open("agent", "cook")
+        w.hr.offers.send("hire", {"id": "robin", "name": "Robin Vale", "role": "Analyst", "reports_to": "marcus"})
+        w.state.put("absent:juno", json.dumps({"reason": "sick", "since": w.now(), "until": w.now() + 90000, "days": 1}))
+        tree = {p["id"]: p for p in (await (await self.c.get("/api/state")).json())["tree"]}
+        self.assertEqual((tree["nova"]["up"], tree["teo"]["up"], tree["sam"]["up"]), (None, "nova", "nova"))
+        self.assertEqual([(x["title"], x["by"], x["shared"]) for x in tree["nova"]["work"]], [("Repair the test stand", "you", True)])
+        fix = tree["teo"]["work"][0]
+        self.assertEqual((fix["by"], fix["status"], fix["late"], fix["problem"]), ("Dr. Nova Reyes", "stuck", True, "No seal."))
+        self.assertEqual((tree["nova"]["coming"], tree[None]["coming"]), (["Looking for 2 x welder"], ["Looking for: cook"]))
+        self.assertEqual(tree["marcus"]["coming"], ["Robin Vale, Analyst: has an offer"])
+        self.assertTrue(tree["juno"]["out"])
+        self.assertGreater(tree["nova"]["unnamed"], 0)
 
     async def test_mail_round_trip(self):
         await self.login()

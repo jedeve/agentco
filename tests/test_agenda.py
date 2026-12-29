@@ -208,6 +208,102 @@ class LoosePromiseTests(unittest.TestCase):
         self.assertIn("You could not ask Vera", llm.calls[-1][2])
 
 
+class AskedForTests(unittest.TestCase):
+    """You ask people to put things on the calendar. It is Tuesday 29 December, 11:00."""
+
+    def setUp(self):
+        self.w, self.said, self.llm = world()
+        self.cal, self.ch = self.w.cal, self.w.s.channel("boardroom")
+
+    def answer(self, text, fill="[]"):
+        def reply(model, system, user):
+            return fill if "keep the calendars" in system else "Told you." if "Let the boss (or the channel) know" in user else text
+        self.llm.reply = reply
+        go(self.w, self.w.speak(self.w.s.agent("vera"), self.ch, "reply"))
+
+    def told(self):
+        return [u for _, _, u in self.llm.calls if "Let the boss (or the channel) know" in u]
+
+    def events(self):
+        return {e["title"]: e for e in self.cal.entries() if e["kind"] == "event"}
+
+    def test_several_entries_dates_and_somebody_else(self):
+        self.answer("Added. [[EVENT: tomorrow morning | site visit]] [[DATE: 19 january | tentative slot]] [[DATE: tomorrow 13:00 | sign-off due | for @Nova]]")
+        e = self.events()
+        self.assertEqual(self.cal.when_text(e["site visit"]), "tomorrow 10:00")
+        self.assertEqual(self.cal.when_text(e["tentative slot"]), "Tuesday 19 January")
+        self.assertEqual((e["sign-off due"]["agent"], e["sign-off due"]["with"]), ("nova", []))
+        self.assertEqual(self.said[0][2], "Added.")
+        self.assertEqual(self.told(), [])
+        self.assertIn("Tuesday 19 January (all day)  tentative slot", self.cal.calendar_text())
+
+    def test_nobody_is_away_for_a_date(self):
+        self.answer("Added. [[DATE: today | tentative slot]] [[DATE: in 5 minutes | sign-off due]]")
+        self.assertEqual(len(self.events()), 2)
+        self.w.clock[0] += 600
+        run(self.cal.step())
+        self.assertIsNone(self.cal.in_meeting("vera"))
+        self.assertEqual(self.cal._busy_lines(self.w.s.agent("nova")), [])
+        e = self.cal.add_event(self.w.s.agent("vera"), self.ch, "12:00", "a call", movable=True)
+        self.assertNotIn("moved", e)
+
+    def test_what_cannot_be_added_is_told(self):
+        self.answer("Added. [[EVENT: some day soon | supplier call]]")
+        self.assertEqual(self.events(), {})
+        self.assertIn("did NOT get on the calendar", self.told()[0])
+
+    def test_everybody_fills_in_their_calendar(self):
+        self.answer("I'll get everyone to do it. [[CALENDARS: everyone]]", json.dumps([
+            {"who": ["nova", "teo"], "kind": "event", "when": "tomorrow 10:00-11:00", "what": "Engine review"},
+            {"who": ["priya"], "kind": "date", "when": "friday", "what": "Memo due"},
+            {"who": ["nobody"], "kind": "event", "when": "15:00", "what": "Ghost meeting"},
+            {"who": ["juno"], "kind": "event", "when": "whenever", "what": "Unclear"}, "junk", {"who": 3}]))
+        e = self.events()
+        self.assertEqual(set(e), {"Engine review", "Memo due"})
+        self.assertEqual(self.cal.attending(e["Engine review"]), {"nova", "teo"})
+        self.assertIn("2 new entries", self.told()[0])
+        self.assertNotIn("[[", self.said[0][2])
+
+    def test_a_shared_appointment_is_one_entry(self):
+        self.answer("Added. [[EVENT: tomorrow 09:00 | Insurer site visit at the pad and test stand]]")
+        self.answer("On it. [[CALENDARS: everyone]]", json.dumps([
+            {"who": ["priya", "teo"], "kind": "event", "when": "tomorrow 10:00", "what": "Insurer walkthrough of pad and stand"}]))
+        (e,) = self.events().values()
+        self.assertEqual(self.cal.attending(e), {"vera", "priya", "teo"})
+        self.assertEqual(self.cal.when_text(e), "tomorrow 09:00")
+        self.assertIn("added to a colleague's appointment", self.told()[-1])
+
+    def test_joining_at_another_time_is_told(self):
+        self.cal.add_event(self.w.s.agent("priya"), None, "tomorrow 10:00", "Insurer site visit")
+        self.answer("Added. [[EVENT: tomorrow 09:00 | insurer site visit]]")
+        (e,) = self.events().values()
+        self.assertEqual(self.cal.attending(e), {"priya", "vera"})
+        self.assertIn("already on the calendar for tomorrow 10:00", self.told()[0])
+
+    def test_what_only_looks_alike_stays_apart(self):
+        add = lambda who, when, what, **kw: self.cal.add_event(self.w.s.agent(who), None, when, what, **kw)  # noqa: E731
+        add("nova", "tomorrow 10:00", "Focus time")
+        add("nova", "tomorrow 11:00", "Supplier call about valves")
+        add("nova", "tomorrow 14:00", "Budget plan talk", source="boss")
+        add("nova", "friday 10:00", "Insurer site visit")
+        teo = [self.w.s.agent("teo")]
+        for when, what in (("tomorrow 10:00", "Focus time"), ("tomorrow 11:00", "Supplier call about paint"), ("tomorrow 14:00", "Budget plan talk"),
+                           ("tomorrow 10:00", "Insurer site visit"), ("friday 15:00", "Insurer site visit"), ("whenever", "Insurer site visit")):
+            self.assertIsNone(self.cal.join(teo, when, what), (when, what))
+        self.assertIsNone(self.cal.join([self.w.s.agent("nova")], "friday 10:00", "Insurer site visit"))  # it is theirs already
+
+    def test_failure_is_reported_as_failure(self):
+        self.answer("On it. [[CALENDARS: everyone]]", "sorry, no")
+        self.assertIn("nothing was added", self.told()[0])
+
+    def test_dates(self):
+        now = ParseTests.NOW
+        for text in ("19 january 10:00", "january 19 at 10:00", "Jan 19th, 2027 10:00", "2027-01-19 10:00", "tuesday 19 january, 10:00"):
+            self.assertEqual(parse_when(text, now)[0].isoformat(), "2027-01-19T10:00:00+00:00", text)
+        for text in ("31 february 10:00", "19 january", "45 january 10:00"):
+            self.assertIsNone(parse_when(text, now), text)
+
+
 class EventTests(unittest.TestCase):
     def test_event_marker_creates_entry_with_attendees_and_never_leaks(self):
         w, said, _ = world()

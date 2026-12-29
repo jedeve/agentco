@@ -1,6 +1,10 @@
 """Teams: the people *below* your supervisors.
 
-A manager with `team_size: N` in the yaml leads a team of N people. A few of them (`team_named`) are real, named
+A manager with `team_size: N` in the yaml leads a team of N people. With `team_agents` (the default) every one of them is a full
+employee: invented a few at a time by the model, then an `Agent` in `scenario.agents` with `staff=True`, like anyone who was hired.
+`teamsize:<id>` then only counts the ones who still have to be invented.
+
+With `team_agents: false` they are lighter. A few of them (`team_named`) are real, named
 characters with their own personality, invented once by the model and then kept in the database. The rest are
 headcount: they exist in the prompts ("you manage 14 people") but have no face.
 
@@ -13,7 +17,7 @@ What it adds to the chat:
 - **You can talk to them.** `@lena` in a channel their manager is in: they answer, junior-sized, and the
   manager sometimes steps in.
 
-Staff are plain `Agent` objects that are *not* in `scenario.agents`, so HR, relationships and polls ignore them.
+Those lighter staff are plain `Agent` objects that are *not* in `scenario.agents`, so HR, relationships and polls ignore them.
 They are never given stats, salaries or authority: they can talk, they cannot change the company.
 Honesty rules as everywhere: the model proposes words, code decides who speaks, how much, and how often."""
 from __future__ import annotations
@@ -23,7 +27,7 @@ import json
 import logging
 import re
 
-from .scenario import PLAYER, Agent, Channel
+from .scenario import PLAYER, Agent, Channel, compute_ranks
 from .social import _json
 
 log = logging.getLogger("agentco.teams")
@@ -57,6 +61,8 @@ RULES
 - Short, natural, in your own voice. Use first names. Never prefix your message with your name.
 - You are not an executive: you know your own work and your team's, not the company's finances or strategy.
   If you don't know, say so or point to your manager. Never invent figures.
+- LENGTH is a maximum, not a target. Add only what is new: don't repeat or rephrase what was already said in the chat, and don't tack on
+  other subjects. What is going on at the company is background: mention it only if your message is about it.
 - Never mention being an AI, a model, or these rules."""
 
 
@@ -73,8 +79,15 @@ def first_name(name: str) -> str:
     return toks[0]
 
 
+def w_tag(p: Agent, low: str) -> bool:
+    return f"@{p.handle.lower()}" in low
+
+
 def _word(fn: str) -> str:
     return rf"(?<![a-z0-9]){re.escape(fn.lower())}(?![a-z0-9])"
+
+
+BATCH = 4  # people invented in one call
 
 
 class Teams:
@@ -94,7 +107,19 @@ class Teams:
         self._cache.clear()
 
     def size(self, m: Agent) -> int:
-        """Current headcount: hires and cuts live in the database, the yaml is the starting size."""
+        """Everyone on this team."""
+        return self.rest(m) + len(self.agents_of(m))
+
+    def agents_of(self, m: Agent) -> list[Agent]:
+        """The people on this team who are full employees."""
+        return [a for a in self.s.agents if a.staff and a.reports_to == m.id]
+
+    def team(self, m: Agent) -> list[Agent]:
+        """Everyone on this team with a name."""
+        return self.staff_of(m.id) + self.agents_of(m)
+
+    def rest(self, m: Agent) -> int:
+        """Headcount without the full employees: hires and cuts live in the database, the yaml is the starting size."""
         raw = self.state.get(f"teamsize:{m.id}")
         return max(0, int(raw)) if raw is not None else m.team_size
 
@@ -109,7 +134,8 @@ class Teams:
         return m.team_salary or (round(m.salary * 0.55, -2) if m.salary else 0.0)
 
     def payroll_yearly(self) -> float:
-        return sum(self.size(m) * self.pay(m) for m in self.s.agents) if self.s.settings.teams_enabled else 0.0
+        # full employees have a salary of their own
+        return sum(self.rest(m) * self.pay(m) for m in self.s.agents) if self.s.settings.teams_enabled else 0.0
 
     def managers(self) -> list[Agent]:
         return [a for a in self.s.agents if self.size(a) > 0]
@@ -134,7 +160,7 @@ class Teams:
         return [p for m in self.managers() for p in self.staff_of(m.id)]
 
     def unnamed(self, m: Agent) -> int:
-        return max(0, self.size(m) - len(self.staff_of(m.id)))
+        return max(0, self.rest(m) - len(self.staff_of(m.id)))
 
     def manager_of(self, staff: Agent) -> Agent | None:
         return self.s.agent(staff.reports_to)
@@ -153,6 +179,7 @@ class Teams:
         taken = {t for a in self.s.agents for t in a.aliases()}
         taken |= {a.handle.lower() for a in self.s.agents}
         taken |= {first_name(p.name).lower() for p in self.all_staff()}
+        taken |= self.w.hr.offers.names()  # people who have yet to start
         return taken
 
     # --- creating a team -------------------------------------------------------------------
@@ -162,8 +189,9 @@ class Teams:
         return (
             f"Company: {self.s.company}. {self.s.tagline}\n{self.s.setting}\n\n"
             f"Manager: {m.name}, {m.role}. {m.personality}\n"
-            f"Their team has {self.size(m)} people.{about}\n\n"
-            f"Invent {n} of them: the people the manager talks to most. Make them a believable mix (different seniority, "
+            f"Their team has {self.size(m)} people.{about}\n"
+            f"Already known: {', '.join(f'{p.name} ({p.role})' for p in self.team(m)) or 'nobody yet'}\n\n"
+            f"Invent {n} more of them. Make them a believable mix (different seniority, "
             f"temperament and background; not all eager, not all cynical) with roles that fit this department. They are "
             f"junior to the manager and should not feel like clones of the manager or each other.\n"
             f"First names already used in the company (do NOT reuse): {taken}\n\n"
@@ -196,7 +224,7 @@ class Teams:
         """Invent the named people of a team (once). Returns True if the team now exists."""
         if self.state.get(f"staff:{m.id}") is not None:
             return True
-        n = min(self.s.settings.team_named, self.size(m))
+        n = min(self.s.settings.team_named, self.rest(m))
         if n <= 0:
             return False
         try:
@@ -213,6 +241,63 @@ class Teams:
         log.info("Team of %s: %s", m.id, ", ".join(p["name"] for p in people))
         return True
 
+    # --- full employees ----------------------------------------------------------------------
+    @property
+    def full(self) -> bool:
+        return self.s.settings.teams_enabled and self.s.settings.team_agents
+
+    def enlist(self, m: Agent, spec: dict, since: float) -> Agent:
+        """This person becomes a full employee on m's team. They keep the id (and so the face) they had."""
+        from .hr import agent_spec
+
+        aid, n = spec["id"], 2
+        while self.state.person(aid) or self.s.agent(aid) or self.s.channel(f"dm-{aid}"):  # someone with this id left earlier
+            aid, n = f"{spec['id']}{n}", n + 1
+        a = Agent(aid, spec["name"], spec["role"], spec["personality"], reports_to=m.id, voice=spec.get("voice", ""), salary=self.pay(m), staff=True,
+                  channels=[c for c in m.channels if (ch := self.s.channel(c)) and self.allowed_in(ch)])
+        self.state.ensure_person(a.id, since, a.salary, spec=json.dumps(agent_spec(a)))
+        self.s.agents.append(a)
+        self.w.chans.joined(a)
+        compute_ranks(self.s.agents)
+        return a
+
+    def adopt(self) -> None:
+        """At start: named people from before `team_agents` become full employees."""
+        if not self.full:
+            return
+        since = min((r["hired_ts"] for r in self.state.people()), default=self.w.now())  # they were here all along
+        for m in list(self.s.agents):
+            for spec in (known := self._named_specs(m)):
+                self.enlist(m, spec, since)
+            if known:
+                left = max(0, self.rest(m) - len(known))
+                self._save_named(m, [])
+                self.set_size(m, left)
+
+    async def grow(self, m: Agent) -> bool:
+        """Invent the next few people of a team."""
+        n = min(BATCH, self.rest(m))
+        try:
+            d = _json(await self.w.complete(self.s.settings.chatter_model, TEAM_SYSTEM, self.generate_prompt(m, n), 1200, what="Makes up a team", who=m.name))
+        except Exception:
+            log.exception("Could not invent the team of %s", m.id)
+            return False
+        people = self.sanitize_people(d, m, n)
+        if not people or self.s.agent(m.id) is not m:
+            return False
+        since = min((r["hired_ts"] for r in self.state.people()), default=self.w.now())
+        for spec in people[: self.rest(m)]:
+            self.enlist(m, spec, since)
+            self.set_size(m, self.rest(m) - 1)
+        if self.w.roster_changed:
+            await self.w.roster_changed()
+        return True
+
+    def _dismiss(self, a: Agent, reason: str) -> None:
+        self.state.update_person(a.id, status="left", left_ts=self.w.now(), left_reason=reason)
+        self.s.agents.remove(a)
+        self.s.channels = [c for c in self.s.channels if c.agent != a.id]
+
     # --- hires and cuts (decided by the boss through HR) ---------------------------------------
     def _save_named(self, m: Agent, people: list[dict]) -> None:
         self.state.put(f"staff:{m.id}", json.dumps(people))
@@ -222,14 +307,25 @@ class Teams:
         raw = self.state.get(f"staff:{m.id}")
         return json.loads(raw) if raw else []
 
-    def add_person(self, m: Agent, person: dict) -> None:
-        """Someone hired through a vacancy joins the team: headcount +1, and they are a named character."""
+    def add_person(self, m: Agent, person: dict) -> Agent | None:
+        """Someone hired through a vacancy joins the team: headcount +1, and they are a named character. Returns them if they are a full employee."""
+        if self.full:
+            return self.enlist(m, person, self.w.now())
         self._save_named(m, self._named_specs(m) + [person])
-        self.set_size(m, self.size(m) + 1)
+        self.set_size(m, self.rest(m) + 1)
+        return None
 
     def remove_people(self, m: Agent, count: int, who: Agent | None = None) -> list[Agent]:
         """Cut `count` people (a named one if `who` is given). Anonymous headcount goes first; if that is not enough,
         the most recent named people go too. Returns the named people who left."""
+        agents = self.agents_of(m)
+        out = [who] if who in agents else agents[len(agents) - max(0, count - self.rest(m)):] if who is None else []
+        for a in out:
+            self._dismiss(a, "cut from the team")
+        if out:
+            count -= len(out)
+            if count <= 0:
+                return out
         named = self._named_specs(m)
         gone: list[dict] = []
         if who is not None:
@@ -241,25 +337,29 @@ class Teams:
         left = [d["id"] for d in gone]
         gone_agents = [p for p in self.staff_of(m.id) if p.id in left]
         self._save_named(m, [d for d in named if d["id"] not in left])
-        self.set_size(m, self.size(m) - count)
-        return gone_agents
+        self.set_size(m, self.rest(m) - count)
+        return gone_agents + out
 
     # --- when a supervisor is let go -----------------------------------------------------------
     def successor_for(self, m: Agent) -> Agent | None:
         """Who takes over the team: their own manager, otherwise their best-paid direct report. None if there is nobody."""
         up = self.s.agent(m.reports_to)
-        return up or max((r for r in self.s.reports_of(m.id) if not r.hr), key=lambda r: r.salary, default=None)
+        return up or max((r for r in self.s.reports_of(m.id) if not r.hr and not r.staff), key=lambda r: r.salary, default=None)
 
     def hand_over(self, m: Agent, to: Agent) -> None:
         """Everyone on the team keeps their job and pay under the new manager (merging with a team they already have)."""
-        mine, theirs = self.size(m), self.size(to)
+        mine, theirs = self.rest(m), self.rest(to)
         pay = (mine * self.pay(m) + theirs * self.pay(to)) / (mine + theirs)
         if self.state.get(f"staff:{m.id}") is not None:  # if nobody was named yet, they are invented later as usual
             self._save_named(to, self._named_specs(to) + self._named_specs(m))
         self.set_size(to, mine + theirs)
         self.state.put(f"teampay:{to.id}", str(pay))
-        self.state.put(f"team_to:{m.id}", to.id)
+        self.follow(m, to)
         self._drop(m)
+
+    def follow(self, m: Agent, to: Agent) -> None:
+        """Whoever still looks for m's team finds it with `to`."""
+        self.state.put(f"team_to:{m.id}", to.id)
 
     def disband(self, m: Agent) -> None:
         self._drop(m)
@@ -280,7 +380,7 @@ class Teams:
 
     def find_named(self, m: Agent, text: str) -> Agent | None:
         low = (text or "").lower()
-        hits = [p for p in self.staff_of(m.id) if re.search(_word(first_name(p.name)), low) or p.name.lower() in low]
+        hits = [p for p in self.team(m) if re.search(_word(first_name(p.name)), low) or p.name.lower() in low]
         return hits[0] if len(hits) == 1 else None
 
     def applicant_prompt(self, m: Agent, role: str, avoid: list[str]) -> str:
@@ -288,7 +388,7 @@ class Teams:
         return (
             f"Company: {self.s.company}. {self.s.tagline}\n{self.s.setting}\n\n"
             f"{m.name} ({m.role}) is hiring for their team: {role}.\n{about}"
-            f"Current team: {', '.join(f'{p.name} ({p.role})' for p in self.staff_of(m.id)) or 'not introduced yet'}\n"
+            f"Current team: {', '.join(f'{p.name} ({p.role})' for p in self.team(m)) or 'not introduced yet'}\n"
             f"Other applicants so far (make this one clearly different): {', '.join(avoid) or 'none'}\n\n"
             "Invent ONE realistic applicant for this job: a believable background, a clear temperament, a small human detail. "
             "First names already used in the company must not be reused: "
@@ -301,7 +401,7 @@ class Teams:
         """System-prompt text for a manager: who is on their team (so they mention real people, not invented ones)."""
         if not self.s.settings.teams_enabled or self.size(a) <= 0:
             return ""
-        staff = self.staff_of(a.id)
+        staff = self.team(a)
         if not staff:
             return ""
         lines = "\n".join(f"- @{first_name(p.name)}: {p.name}, {p.role}. {p.personality}" for p in staff)
@@ -311,6 +411,7 @@ class Teams:
             + (f"The other {rest} are not named; refer to them only as 'the team', 'a couple of the guys' and so on.\n" if rest else "")
             + "You work with these people every day: mention them naturally when it fits ('I'll ask Lena', 'Sam found it'), "
             "hand them work, vouch for them or complain about them. Never invent other named team members."
+            + (f"\n\n{own}" if (own := self.w.hr.lead.section(a)) else "")
         )
 
     def staff_system(self, p: Agent, social: bool = False) -> str:
@@ -361,7 +462,7 @@ class Teams:
             + about
             + "- Team members know their own work, not the company's finances. No new figures, no decisions that would change the "
             "company (money, hiring, firing); at most someone says they will raise it.\n"
-            "- Everyone keeps their own voice. Do not force jokes or catchphrases. Do not start by repeating the recent messages.\n"
+            "- Everyone keeps their own voice. Do not force jokes or catchphrases. Do not repeat the recent messages or each other: every line adds something.\n"
             'Return {"lines":[{"who":"<id>","text":"<message>"}]}. If nothing natural fits right now, return {"lines":[]}.'
         )
 
@@ -391,7 +492,7 @@ class Teams:
         cap = self.s.settings.max_agent_streak
         out = []
         for m in self.managers():
-            if self.w.absence(m.id) or not self.staff_of(m.id):
+            if self.w.absence(m.id) or not self.team(m):
                 continue
             for cid in m.channels:
                 ch = self.s.channel(cid)
@@ -405,8 +506,8 @@ class Teams:
         if not self.enabled:
             return False
         for m in self.managers():
-            if self.state.get(f"staff:{m.id}") is None and float(self.state.get(f"staffwait:{m.id}", "0")) <= w.now():
-                if not await self.ensure_team(m):  # do not hammer the model if it keeps failing
+            if (self.rest(m) > 0 if self.full else self.state.get(f"staff:{m.id}") is None) and float(self.state.get(f"staffwait:{m.id}", "0")) <= w.now():
+                if not await (self.grow(m) if self.full else self.ensure_team(m)):  # do not hammer the model if it keeps failing
                     self.state.put(f"staffwait:{m.id}", str(w.now() + 1800))
                 return True
         if w.rng.random() >= st.team_chance:
@@ -422,7 +523,7 @@ class Teams:
 
     async def huddle(self, m: Agent, ch: Channel, scene: str | None = None) -> bool:
         w, st = self.w, self.s.settings
-        staff = self.staff_of(m.id)
+        staff = [p for p in self.team(m) if ch.id in p.channels and not w.absence(p.id) and not w.cal.in_meeting(p.id)]
         if not staff or w.cap_reached():
             return False
         team = w.rng.sample(staff, min(len(staff), w.rng.choice([1, 2, 2, 3])))
@@ -495,7 +596,7 @@ class Teams:
 
         text = w.clean(raw, p)
         text = w.trim(re.sub(rf"@{re.escape(self.s.player_name)}\b[,:]?\s*", "", text, flags=re.I).strip())
-        if not text or is_pass(text):
+        if not text or is_pass(text) or (not must and w.echoes(ch, text)):
             return None
         ref = await w.say(ch.id, p, text, waited=max(0.0, w.now() - started))
         w.reactions.posted(ch, ref, w.state.add_message(ch.id, p.id, p.name, p.role, text, True, ts=w.now()), p.id)
@@ -509,7 +610,7 @@ class Teams:
         if self.s.settings.human_latency:
             await w.sleep(w.rng.uniform(2, 10))
         hint = w.rng.choices(
-            ["TINY: 1-5 words.", "SHORT: one short sentence (under 15 words).", "MEDIUM: two short sentences."], weights=[25, 55, 20]
+            ["TINY: 1-5 words.", "SHORT: one short sentence (under 15 words).", "MEDIUM: up to two short sentences."], weights=[25, 55, 20]
         )[0]
         task = (
             f"{self.s.player_name}, the company founder, just wrote in the channel and is talking to YOU: \"{boss_text}\". "
@@ -526,14 +627,18 @@ class Teams:
         if not self.enabled or self.size(a) <= 0 or not self.allowed_in(ch) or self.w.paused:
             return
         low = text.lower()
-        hits = [p for p in self.staff_of(a.id) if re.search(_word(first_name(p.name)), low)]
+        hits = [p for p in self.team(a) if ch.id in p.channels and re.search(_word(first_name(p.name)), low) and not (p.staff and w_tag(p, low))]  # an @handle is answered already
         if hits and self.w.rng.random() < self.s.settings.staff_chime_chance:
             self.w.schedule(self._chime(self.w.rng.choice(hits), a, ch, text))
 
     async def _chime(self, p: Agent, m: Agent, ch: Channel, said: str) -> None:
         w = self.w
         await w.sleep(w.rng.uniform(4, 25) if self.s.settings.human_latency else 0)
-        if w.paused or w.absence(m.id):
+        if w.paused or w.absence(m.id) or w.absence(p.id):
+            return
+        if p.staff:
+            async with w.locks[ch.id]:
+                await w.speak(p, ch, "react")
             return
         task = f"{m.name}, your manager, just wrote in the channel: \"{said}\". They mentioned you. Respond the way you would to your manager."
         async with w.locks[ch.id]:
@@ -548,11 +653,11 @@ class Teams:
             if self.size(mgr) <= 0:
                 out.append(f"**{mgr.name}** ({mgr.role}) has no team.")
                 continue
-            staff = self.staff_of(mgr.id)
+            staff = self.team(mgr)
             out.append(f"**{mgr.name}** ({mgr.role}): team of {self.size(mgr)}, {money(self.size(mgr) * self.pay(mgr) / 12)} a month")
             out += [f"- {p.name}, {p.role}" for p in staff]
             if not staff:
                 out.append("- (the team is still being put together)")
             elif self.unnamed(mgr):
-                out.append(f"- ...and {self.unnamed(mgr)} others you have not met")
+                out.append(f"- ...and {self.unnamed(mgr)} others you have not met{' yet' if self.full else ''}")
         return "\n".join(out)

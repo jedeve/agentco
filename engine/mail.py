@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from . import language
 from .hr import ACTION_RE, ACTION_RULE
 from .projects import PROJECT_RE
+from .tasks import TASK_RE
 from .scenario import PLAYER, Agent
 
 if TYPE_CHECKING:
@@ -273,7 +274,7 @@ class Mail:
         waiting = {p["id"] for p in self.state.pending_proposals() if p["ts"] <= row["ts"]}  # only what you could have read about
         to, cc = recipients(row)
         acts = hr and (bool(self._about(row["thread"])) or a.id in to + cc)
-        actions, decisions, attached = [], [], {}
+        actions, decisions, work, attached = [], [], [], {}
         try:
             text = await self._write_answer(a, row, may_pass=answered, acts=acts)
             if answered and PASS_RE.match(text):
@@ -283,6 +284,7 @@ class Mail:
             if a and text:
                 actions = ACTION_RE.findall(text) if acts else []
                 decisions = PROJECT_RE.findall(text) if self.w.projects.enabled else []
+                work = TASK_RE.findall(text) if self.w.tasks.on else []
                 text, attached = await self._attach(a, row, text)
         except Exception:
             log.warning("Could not answer mail %d", row["id"], exc_info=True)
@@ -299,6 +301,8 @@ class Mail:
         # reply to all: whoever was on your mail stays on it
         copies = [x for x in dict.fromkeys([*to, *cc, *added]) if x not in (sender, PLAYER, "")]
         self.deliver(a, subject, body, name="" if a else row["name"], role="" if a else row["role"], cc=copies, thread=row["thread"], **attached)
+        if work:
+            self.w.tasks.run_requests(a, None, work)
         if decisions:
             await self.w.projects.run_requests(a, None, decisions, asof=row["ts"])
         if a and self.s.settings.memory_enabled:
@@ -345,8 +349,8 @@ class Mail:
                 task += " Nothing is decided in this conversation; for a decision the boss should answer your mail about it."
             if w.send_file and (st.docs_enabled or st.sheets_enabled):
                 task += f"\n{FILE_RULE}"
-            if (rule := w.projects.rule(a)):
-                task += f"\n{rule}"
+            for rule in (w.tasks.rule(a), w.projects.rule(a)):
+                task += f"\n{rule}" if rule else ""
         else:
             system = (
                 f"You are {row['name']}, an invented organization or person outside the company {self.s.company}, in a workplace roleplay. You correspond by e-mail with "
@@ -374,7 +378,7 @@ class Mail:
         kind = found.group(1).lower()
         if not (st.sheets_enabled if kind == "sheet" else st.docs_enabled):
             return text, {}
-        where = via(text, "mail")
+        where = via(text, "mail") if ch.agent == a.id or not st.dm_channels else "mail"  # without a private chat it would land in public
         request = f"{_one_line(found.group(2), 400)} (the boss asked for it by mail: \"{_one_line(row['body'], 300)}\")"
         made = await (w.make_sheet(a, request) if kind == "sheet" else w.make_doc(a, ch, request, kind))
         if made is None:
@@ -408,7 +412,7 @@ class Mail:
         day = f"mails:{w.local_now().date().isoformat()}"
         sent = int(self.state.get(day, "0"))
         unread = [m["person"] for m in self.state.mails(200) if m["direction"] == "in" and not m["seen"]]
-        people = [a for a in w.present(self.s.agents) if a.id not in unread]  # nobody piles up mails you haven't read
+        people = [a for a in w.present(self.s.agents) if a.id not in unread and not a.staff]  # nobody piles up mails you haven't read
         if sent >= st.max_mails_per_day or not people:
             return False
         a = w.rng.choice(people)

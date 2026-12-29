@@ -68,6 +68,7 @@ class Office:
         self.world = World(scenario, state, llm, self._say, send_file=self._send_file, roster_changed=self._on_roster_change,
                            put_reaction=self._react, start_thread=self._start_thread)
         self.world.meeting_rooms = True
+        self.world.max_channels = 500  # no limit of its own
         self.world.own_reactions = True  # everyone reacts under their own name
         self.rooms: dict[str, str] = {}  # channel id -> room id
         self.keys_by_room: dict[str, str] = {}
@@ -318,6 +319,33 @@ class Office:
             now = ""
         if now != topic:
             await self.mx.request("PUT", path, {"topic": topic}, as_user=self.mx.uid(BOT))
+
+    async def boss_invited(self, room: str, uid: str) -> None:
+        """You started a private chat with someone in Element: they come in, and that room is your chat with them from now on."""
+        agent = next((a for a in self.scenario.agents if self.uid(a.id) == uid), None)
+        if agent is None or not self.scenario.settings.dm_channels:
+            return
+        cid = f"dm-{agent.id}"
+        alias = f"#ac_{self.key}.{localpart(cid)}:{self.mx.server}"
+        path = f"/_matrix/client/v3/directory/room/{seg(alias)}"
+        await self.mx.request("POST", f"/_matrix/client/v3/join/{seg(room)}", {}, as_user=await self._user(agent))
+        if (old := await self.mx.alias(alias)) != room:  # the address is how the room is found again after a restart
+            if old:
+                await self.mx.request("DELETE", path)
+            await self.mx.request("PUT", path, {"room_id": room}, as_user=uid)
+        self.keys_by_room.pop(self.rooms.pop(cid, None), None)
+        if self.scenario.channel(cid):
+            await self._ensure_rooms()
+        else:
+            log.info("A private chat with %s: %s", agent.name, await self.world.chans.open_dm(agent))
+        await self._list_in_space(room)
+
+    async def boss_left(self, room: str) -> None:
+        """You left a private chat you had opened: it is closed, instead of coming back at the next start."""
+        ch = self.scenario.channel(self.keys_by_room.get(room, ""))
+        if ch and ch.agent:
+            self.world.chans.close(ch.id)
+            await self.sync_if_changed()
 
     async def _mark_direct(self, room: str, other: str) -> None:
         """Tells Element to list the chat under People."""
@@ -593,6 +621,7 @@ class MatrixBot:
         self.pc = None  # the office PC (engine/web.py), if it is switched on
         self._ready = asyncio.Event()
         self._tasks: set[asyncio.Task] = set()
+        self._door = asyncio.Lock()  # someone is coming into a chat you just started
 
     def is_ready(self) -> bool:
         return self._ready.is_set()
@@ -638,9 +667,9 @@ class MatrixBot:
 
     def on_event(self, event: dict) -> None:
         """Everything the server delivers; only what you do matters."""
-        if event.get("sender") != self.mx.uid(BOSS) or event.get("type") not in ("m.room.message", "m.reaction"):
+        if event.get("sender") != self.mx.uid(BOSS) or event.get("type") not in ("m.room.message", "m.reaction", "m.room.member"):
             return
-        if event.get("origin_server_ts", time.time() * 1000) < (time.time() - STALE) * 1000:
+        if event["type"] != "m.room.member" and event.get("origin_server_ts", time.time() * 1000) < (time.time() - STALE) * 1000:
             return
         task = asyncio.create_task(self._handle(event))
         self._tasks.add(task)
@@ -653,7 +682,20 @@ class MatrixBot:
             if relation.get("key"):
                 any(o.world.reactions.from_boss(relation.get("event_id"), relation["key"]) for o in self.offices)
             return
-        office = next((o for o in self.offices if event.get("room_id") in o.keys_by_room), None)
+        room = event.get("room_id")
+        if event["type"] == "m.room.member":
+            who, what = event.get("state_key", ""), event.get("content", {})
+            async with self._door:
+                for o in self.offices:
+                    if what.get("membership") == "invite" and what.get("is_direct") and room not in o.keys_by_room:
+                        await o.guarded(o.boss_invited(room, who))
+                    elif what.get("membership") == "leave" and who == self.mx.uid(BOSS):
+                        await o.guarded(o.boss_left(room))
+            return
+        if not any(room in o.keys_by_room for o in self.offices):  # your first message can be quicker than they are
+            async with self._door:
+                pass
+        office = next((o for o in self.offices if room in o.keys_by_room), None)
         if office:
             await office.guarded(office.from_boss(event, office.keys_by_room[event["room_id"]]))
             await office.guarded(office.sync_if_changed())

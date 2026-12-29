@@ -15,8 +15,11 @@ from datetime import datetime, timedelta
 from datetime import time as dtime
 from typing import TYPE_CHECKING
 
+from .lead import Lead
+from .offers import Offers
 from .vacancies import Vacancies
-from .scenario import ID_RE, PLAYER, Agent, Channel, ScenarioError, add_dm_channel, compute_ranks
+from .scenario import ID_RE, PLAYER, Agent, Channel, ScenarioError, compute_ranks
+from .teams import first_name
 
 if TYPE_CHECKING:  # pragma: no cover
     from .world import World
@@ -28,32 +31,32 @@ HR_MODES = {"relay", "hr_post", "welcome", "paytalk", "farewell", "news", "teamn
 
 # (weight, instruction) per mode, merged into World.LENGTHS
 HR_LENGTHS = {
-    "relay": [(1, "SHORT: one or two short sentences.")],
+    "relay": [(1, "SHORT: up to two short sentences.")],
     "hr_post": [
-        (45, "SHORT: two short sentences."),
-        (45, "MEDIUM: three short sentences."),
-        (10, "LONGER: four short sentences, because there is a lot to say."),
+        (45, "SHORT: up to two short sentences."),
+        (45, "MEDIUM: up to three short sentences."),
+        (10, "LONGER: up to four short sentences, because there is a lot to say."),
     ],
     "welcome": [
-        (40, "MEDIUM: two or three short sentences."),
-        (60, "LONGER: three or four short sentences."),
+        (40, "MEDIUM: up to three short sentences."),
+        (60, "LONGER: up to four short sentences."),
     ],
     "paytalk": [
-        (40, "SHORT: one or two short sentences."),
-        (60, "MEDIUM: two or three short sentences."),
+        (40, "SHORT: up to two short sentences."),
+        (60, "MEDIUM: up to three short sentences."),
     ],
     "farewell": [
-        (50, "SHORT: one or two short sentences."),
-        (50, "MEDIUM: two or three short sentences."),
+        (50, "SHORT: up to two short sentences."),
+        (50, "MEDIUM: up to three short sentences."),
     ],
     "teamnews": [
-        (50, "SHORT: one or two short sentences."),
-        (50, "MEDIUM: two or three short sentences."),
+        (50, "SHORT: up to two short sentences."),
+        (50, "MEDIUM: up to three short sentences."),
     ],
     "news": [
         (35, "TINY: 1-6 words, a reaction."),
-        (50, "SHORT: exactly one short sentence."),
-        (15, "MEDIUM: two short sentences."),
+        (50, "SHORT: one short sentence."),
+        (15, "MEDIUM: up to two short sentences."),
     ],
 }
 
@@ -74,7 +77,8 @@ ACTION_RULE = (
     "[[HR: approve | proposal number]]  [[HR: decline | proposal number]]. "
     "Add a marker ONLY when the boss's LAST message clearly asks for that. A question, a doubt or a 'maybe we should' is not a request: "
     "talk it through instead. Nobody is hired on the spot: a hire request only opens a vacancy that applicants answer over the next "
-    "days, then you bring a shortlist. approve/decline only when the boss clearly says yes or no to that specific waiting proposal "
+    "days, then you bring a shortlist. Approving an applicant sends them the offer with the contract, so use it when the boss says to offer "
+    "someone the job or send them a contract; it does not make them a colleague yet. approve/decline only when the boss clearly says yes or no to that specific waiting proposal "
     "(see PROPOSALS WAITING). hire/fire/review/promote/raise only prepare a proposal for the boss to confirm, so say you will "
     "prepare it, never that it is done. Never mention the marker."
 )
@@ -86,6 +90,10 @@ HR_RULES = (
     "- When the boss asks for one of these, you prepare a proposal; when they then say yes or no to it, it is carried out or dropped.\n"
     "- Nobody is hired out of thin air: every hire starts as a vacancy, applicants arrive over the following days, you present a "
     "shortlist, and the boss picks.\n"
+    "- The boss's yes only sends that person the offer and the contract. They still have to accept and name their first day; you hear that "
+    "from them later and then tell the boss. Until that first day they don't work here: they are in no channel and read nothing here, so "
+    "don't welcome them, address them or say they joined, and never guess their answer or start date (see OFFERS OUT). You can't change a "
+    "start date or withdraw an offer.\n"
     "- Use only the facts and numbers given to you (the roster, pay, reviews, proposals). Never invent a salary, rating or date.\n"
     "- Keep people's pay and reviews confidential: you discuss them with the boss, not in public channels."
 )
@@ -101,7 +109,7 @@ def agent_spec(a: Agent) -> dict:
     return {
         "id": a.id, "name": a.name, "role": a.role, "personality": a.personality, "reports_to": a.reports_to,
         "channels": [c for c in a.channels if not c.startswith("dm-")], "voice": a.voice, "quirks": a.quirks,
-        "salary": a.salary, "avatar": a.avatar,
+        "salary": a.salary, "avatar": a.avatar, "staff": a.staff,
     }
 
 
@@ -109,7 +117,7 @@ def agent_from_spec(d: dict) -> Agent:
     return Agent(
         id=d["id"], name=d["name"], role=d["role"], personality=d["personality"], reports_to=d.get("reports_to") or PLAYER,
         channels=list(d.get("channels") or []), avatar=d.get("avatar"), voice=d.get("voice", ""),
-        quirks=list(d.get("quirks") or []), salary=float(d.get("salary") or 0),
+        quirks=list(d.get("quirks") or []), salary=float(d.get("salary") or 0), staff=bool(d.get("staff")),
     )
 
 
@@ -134,6 +142,8 @@ class HRDesk:
         self.s = world.s
         self.state = world.state
         self.vac = Vacancies(self)
+        self.offers = Offers(self)
+        self.lead = Lead(self)
 
     # --- who is HR ------------------------------------------------------
     @property
@@ -187,8 +197,6 @@ class HRDesk:
             if a is None and r["spec"]:
                 a = agent_from_spec(json.loads(r["spec"]))
                 self.s.agents.append(a)
-                if self.s.settings.dm_channels:
-                    add_dm_channel(self.s.channels, a)
             if a is None:
                 continue
             if r["role"]:
@@ -250,7 +258,10 @@ class HRDesk:
                 f"- {m.name}'s team: {teams.size(m)} people at {money(teams.pay(m))}/year each; id {m.id}" for m in teams.managers()
             ) if self.s.settings.teams_enabled else ""
             roster += ("\nTEAMS BELOW THEM (headcount is part of the payroll)\n" + tl) if tl else ""
-            roster += f"\nVACANCIES\n{self.vac.text()}"
+            roster += f"\nVACANCIES\n{self.vac.text()}\nOFFERS OUT (not colleagues yet)\n{self.offers.text() or '- none'}"
+            if self.lead.on:
+                roster += ("\nWHAT SUPERVISORS DECIDED ABOUT THEIR OWN TEAMS (they don't need the boss for that: hiring, raises and letting people go on a team is up to its supervisor, "
+                           "and you only do the paperwork. The rules below are about everyone else)\n" + ("\n".join(self.lead.lines()) or "- nothing yet"))
             out.append(f"THE ROSTER (confidential, exact)\n{roster}\n{pay}\nPROPOSALS WAITING FOR THE BOSS\n{pending}\n\n{HR_RULES}")
         return "\n\n".join(out)
 
@@ -322,6 +333,7 @@ class HRDesk:
         if auto and len(self.state.pending_proposals()) >= self.s.settings.max_pending:
             return None
         pid = self.state.add_proposal(self.w.now(), kind, agent_id, json.dumps(payload), summary)
+        self.w.happened("people", f"{self.agent.name if self.agent else 'HR'} asks for your decision: {summary}", self.agent.name if self.agent else "", facts)
         self.w.schedule(self._present(pid, summary, facts))
         return pid
 
@@ -372,7 +384,10 @@ class HRDesk:
         self.state.decide_proposal(pid, "approved", self.w.now())
         if after:
             self.w.schedule(after)
-        return f"Approved #{pid}: {row['summary']}" + self.vac.on_decision(p, True)
+        sent = ""
+        if row["kind"] in ("hire", "teamhire"):
+            sent = f"\nThe offer and contract are on their way to {(p.get('person') or p)['name']}. They have not accepted yet; HR tells you when they do and when they start."
+        return f"Approved #{pid}: {row['summary']}" + sent + self.vac.on_decision(p, True)
 
     # --- carrying out approved proposals ------------------------------------
     def _person(self, p: dict) -> Agent:
@@ -381,17 +396,32 @@ class HRDesk:
             raise HRError("that person no longer works here")
         return a
 
-    def _do_hire(self, p: dict):
+    def _do_hire(self, p: dict) -> None:
+        """Your yes: the offer goes out. They join on their first day (engine/offers.py)."""
+        self._id_free(p)
+        if any(self.offers.person(o)["id"] == p["id"] for o in self.offers.all()):
+            raise HRError(f"there is already an offer out to someone with the id '{p['id']}'")
+        if self.headcount() + self.offers.count() >= self.s.settings.max_staff:
+            raise HRError(f"the company is at its limit of {self.s.settings.max_staff} people")
+        self.offers.send("hire", p)
+
+    def headcount(self) -> int:
+        """Everyone except the people on a team, who have a limit of their own."""
+        return sum(not a.staff for a in self.s.agents)
+
+    def _id_free(self, p: dict) -> None:
         if self.s.agent(p["id"]) or self.state.person(p["id"]):
             raise HRError(f"the id '{p['id']}' is already taken")
-        if len(self.s.agents) >= self.s.settings.max_staff:
-            raise HRError(f"the company is at its limit of {self.s.settings.max_staff} people")
+
+    def _join_hire(self, p: dict):
+        """Their first day: from now on they are a colleague."""
+        self._id_free(p)
         a = agent_from_spec(p)
+        if not self.s.agent(a.reports_to):  # their manager left in the meantime
+            a.reports_to = PLAYER
         a.channels = [c for c in a.channels if (ch := self.s.channel(c)) and not ch.private]
         self.state.ensure_person(a.id, self.w.now(), a.salary, spec=json.dumps(agent_spec(a)))
         self.s.agents.append(a)
-        if self.s.settings.dm_channels:
-            add_dm_channel(self.s.channels, a)
         self.w.chans.joined(a)
         try:
             compute_ranks(self.s.agents)
@@ -428,10 +458,14 @@ class HRDesk:
                 teams.hand_over(a, to)
             else:
                 teams.disband(a)
-        for r in self.s.reports_of(a.id):  # their team moves up to their manager
-            r.reports_to = a.reports_to
-            self.state.update_person(r.id, reports_to=a.reports_to)
+        to = teams.successor_for(a)
+        if to and teams.agents_of(a):
+            teams.follow(a, to)
+        for r in self.s.reports_of(a.id):  # their team goes to whoever takes it over, the others move up to their manager
+            r.reports_to = to.id if r.staff and to else a.reports_to
+            self.state.update_person(r.id, reports_to=r.reports_to)
         self.state.update_person(a.id, status="left", left_ts=self.w.now(), left_reason=reason)
+        self.w.happened("people", f"{a.name} ({a.role}) was let go: {reason}", a.name)
         self.s.agents.remove(a)
         self.s.channels = [c for c in self.s.channels if c.agent != a.id]
         compute_ranks(self.s.agents)
@@ -448,7 +482,8 @@ class HRDesk:
         return self._after_fire(a, reason, dm)
 
     def _team_size(self, a: Agent) -> int:
-        return self.w.teams.size(a) if self.s.settings.teams_enabled else 0
+        """Without the full employees on it: those keep their job when their supervisor goes."""
+        return self.w.teams.rest(a) if self.s.settings.teams_enabled else 0
 
     def _fire_severance(self, a: Agent) -> int:
         """Their own severance, plus their team's when nobody can take the team over."""
@@ -461,11 +496,13 @@ class HRDesk:
 
     def _team_fate(self, a: Agent) -> str:
         """What letting this person go means for the people on their team ("" if they have none)."""
-        n = self._team_size(a)
-        if not n:
+        n, full = self._team_size(a), len(self.w.teams.agents_of(a))
+        if not n + full:
             return ""
         to = self.w.teams.successor_for(a)
-        return f"their team of {n} moves to {to.name}" if to else f"their team of {n} goes too, because nobody can take it over"
+        if to or not n:
+            return f"their team of {n + full} moves to {to.name if to else 'you'}"
+        return f"their team of {n} goes too, because nobody can take it over"
 
     async def _after_fire(self, a: Agent, reason: str, dm: Channel | None) -> None:
         if dm and not self.w.paused:
@@ -496,6 +533,7 @@ class HRDesk:
         if self.s.settings.memory_enabled:
             self.state.add_memory(a.id, f"Promoted from {old_role} to {a.role}." + (f" Salary now {money(a.salary)}." if pct > 0 else ""), 3, self.w.now())
         pay = f" Their pay goes from {money(old_salary)} to {money(a.salary)} a year (private)." if pct > 0 else ""
+        self.w.happened("people", f"{a.name} was promoted from {old_role} to {a.role}", a.name)
         facts = f"{a.name} has been promoted from {old_role} to {a.role}. Congratulate them publicly (do not mention pay)."
         return self._after_promote(a, facts, f"You have been promoted to {a.role}.{pay}")
 
@@ -507,13 +545,18 @@ class HRDesk:
 
     def _do_raise(self, p: dict):
         a = self._person(p)
+        old, new = self.apply_raise(a, float(p["pct"]))
+        self.w.happened("people", f"{a.name} got a raise: {money(old)} to {money(new)} a year", a.name)
+        return self._news(a, f"Your raise was approved: salary goes from {money(old)} to {money(new)} a year.")
+
+    def apply_raise(self, a: Agent, pct: float) -> tuple[float, float]:
         old = a.salary
-        new = round(old * (1 + float(p["pct"]) / 100))
+        new = round(old * (1 + pct / 100))
         a.salary = new
         self.state.update_person(a.id, salary=new, last_raise_ts=self.w.now())
         if self.s.settings.memory_enabled:
             self.state.add_memory(a.id, f"Got a raise: salary {money(old)} to {money(new)} a year.", 2, self.w.now())
-        return self._news(a, f"Your raise was approved: salary goes from {money(old)} to {money(new)} a year.")
+        return old, new
 
     def _do_timeoff(self, p: dict):
         a = self._person(p)
@@ -523,6 +566,7 @@ class HRDesk:
         t = self.w.local_now()
         end = datetime.combine(t.date() + timedelta(days=days), dtime(0), self.w.tz)
         self.state.put(f"absent:{a.id}", json.dumps({"reason": "leave", "since": self.w.now(), "until": end.timestamp(), "days": days}))
+        self.w.happened("people", f"{a.name} was sent home to rest for {days} day{'s' if days != 1 else ''}", a.name)
         morale = self.s.settings.morale_stat
         if morale in self.state.stats():
             self.w.apply_effects(self.w.clamp_effects({morale: 2}), f"{a.name} was sent home to rest")
@@ -603,7 +647,9 @@ class HRDesk:
         cid = re.sub(r"[^a-z0-9]", "", str(d.get("id") or name.split()[0]).lower())[:20]
         if not cid or not ID_RE.match(cid) or cid in (PLAYER, "hr") or self.state.person(cid) or self.s.channel(f"dm-{cid}"):
             return None
-        if any(o.name.lower() == name.lower() for o in self.s.agents):
+        if any(o.name.lower() == name.lower() for o in self.s.agents) or first_name(name).lower() in self.offers.names():
+            return None
+        if any(self.offers.person(o)["id"] == cid for o in self.offers.all()):
             return None
         boss = str(d.get("reports_to") or PLAYER)
         if boss != PLAYER and not self.s.agent(boss):
@@ -677,6 +723,9 @@ class HRDesk:
         if vac is None:
             return err
         self._remember_vacancy(vac)
+        if self.lead.on:
+            self.lead.note(m, f"a vacancy for {count} x {role_text} was opened at the boss's request")
+            return f"HR is opening a vacancy: {self.vac.describe(vac)}. {m.name} chooses who is hired."
         return f"HR is opening a vacancy: {self.vac.describe(vac)}. You will get a shortlist in #{self.dm().id}."
 
     def _remember_vacancy(self, vac: dict) -> None:
@@ -684,17 +733,28 @@ class HRDesk:
         if home:
             self.state.add_message(home.id, "system", "HR", "system", f"Vacancy {self.vac.describe(vac)} was opened.", False, ts=self.w.now())
 
-    def _do_teamhire(self, p: dict):
+    def _do_teamhire(self, p: dict) -> None:
+        """Your yes: the offer goes out. They join the team on their first day (engine/offers.py)."""
+        m = self._team_for(p)
+        if self.w.teams.size(m) + self.offers.count(m) >= self.s.settings.max_team_size:
+            raise HRError(f"{m.name}'s team is at its limit of {self.s.settings.max_team_size} people")
+        if any(self.offers.person(o)["id"] == p["person"]["id"] for o in self.offers.all()):
+            raise HRError("that person already has an offer")
+        self.offers.send("teamhire", p)
+
+    def _team_for(self, p: dict) -> Agent:
+        """The supervisor they will work for, if this person can still join that team."""
         m = self.w.teams.lead(p["manager_id"])  # they, or whoever took over their team
         if m is None:
             raise HRError("that supervisor no longer works here")
-        t = self.w.teams
-        if t.size(m) >= self.s.settings.max_team_size:
-            raise HRError(f"{m.name}'s team is at its limit of {self.s.settings.max_team_size} people")
-        person = dict(p["person"])
-        if any(d["id"] == person["id"] for d in t._named_specs(m)):
+        if any(d["id"] == p["person"]["id"] for d in self.w.teams._named_specs(m)):
             raise HRError("that person is already on the team")
-        t.add_person(m, person)
+        return m
+
+    def _join_teamhire(self, p: dict):
+        m, person = self._team_for(p), dict(p["person"])
+        if (a := self.w.teams.add_person(m, person)):
+            person["id"] = a.id
         if self.s.settings.memory_enabled:
             self.state.add_memory(m.id, f"{person['name']} joined my team as {person['role']}.", 2, self.w.now())
         return self._after_teamhire(m, person)
@@ -705,13 +765,16 @@ class HRDesk:
         ch = next((c for c in (self.s.channel(x) for x in m.channels) if c and not c.private), None)
         if not ch or self.w.paused:
             return
-        new = next((p for p in self.w.teams.staff_of(m.id) if p.id == person["id"]), None)
+        new = next((p for p in self.w.teams.team(m) if p.id == person["id"]), None)
         async with self.w.locks[ch.id]:
             if not self.w.absence(m.id):
                 await self.w.speak(m, ch, "teamnews", subject=f"{person['name']} ({person['role']}) has just joined your team. Introduce them to the channel in your own words.")
         if new:
             await self.w.settle_in()
             async with self.w.locks[ch.id]:
+                if new.staff:
+                    await self.w.speak(new, ch, "welcome", subject=f"you are the new {new.role} on {m.name}'s team")
+                    return
                 await self.w.teams.staff_say(new, ch, f"You just joined {m.name}'s team as {person['role']} and {m.name} introduced you. Say hello.", False, "SHORT: one short sentence.")
 
     async def cmd_teamcut(self, manager: str, who: str, reason: str) -> str:
@@ -756,7 +819,7 @@ class HRDesk:
         count = min(int(p["count"]), t.size(m))
         if count < 1:
             raise HRError("the team has nobody left to let go")
-        who = next((x for x in t.staff_of(m.id) if x.id == p.get("staff_id")), None)
+        who = next((x for x in t.team(m) if x.id == p.get("staff_id")), None)
         if p.get("staff_id") and who is None:
             raise HRError("that person is no longer on the team")
         stat = self._pay_stat()
@@ -951,18 +1014,21 @@ class HRDesk:
     async def pay_talk(self, a: Agent) -> bool:
         """The person brings up their pay in their private channel; HR files a raise proposal for you."""
         dm = self.dm(a)
-        if not dm or dm.agent != a.id or a.salary <= 0:
+        own = bool(dm) and dm.agent == a.id
+        if a.salary <= 0 or not own and not self.s.settings.dm_channels:
             return False
         r = self.state.person(a.id)
         rating = r["rating"] or 3
         facts = f"You have been here {self.tenure_days(a.id)} days, last raise: {self._age(r['last_raise_ts'], 'never')}, latest review: {rating}/5."
-        async with self.w.locks[dm.id]:
-            said = await self.w.speak(a, dm, "paytalk", subject=facts)
+        said = None
+        if own:
+            async with self.w.locks[dm.id]:
+                said = await self.w.speak(a, dm, "paytalk", subject=facts)
         self.state.put(f"paytalk:{a.id}", str(self.w.now()))
-        if said is None:
+        if own and said is None:
             return False
         pct = PAY_BANDS.get(rating, 3)
-        await self.cmd_raise_auto(a, pct, f"{a.name} raised the subject of their pay themselves. {self.person_line(a)}", True)
+        await self.cmd_raise_auto(a, pct, f"{a.name} raised the subject of their pay {'themselves' if own else 'with HR'}. {self.person_line(a)}", True)
         return True
 
     # --- work-life balance --------------------------------------------------------------
@@ -975,7 +1041,7 @@ class HRDesk:
         people = "\n".join(
             f"- {a.id}: {a.name}, {a.role}; messages in the last 24h: {load.get(a.id, 0)}; "
             f"{'currently out' if self.w.absence(a.id) else 'working'}; days here: {self.tenure_days(a.id)}"
-            for a in self.s.agents if not a.hr
+            for a in self.s.agents if not a.hr and not (a.staff and self.lead.on)
         )
         return (
             f"Company: {self.s.company}. {self.s.setting}\nCompany state: {self.w.stats_line()}\nOngoing situations: {self.w.ongoing() or 'none'}\n"
@@ -1050,8 +1116,11 @@ class HRDesk:
         if not self.enabled:
             return False
         await self.payroll_step()
+        if await self.offers.step():
+            return True
         if await self.vac.step():
             return True
+        await self.lead.step()
         st, hr = self.s.settings, self.agent
         if self.w.absence(hr.id) or self.w.now() - float(self.state.get("hr_ts", "0")) < st.hr_gap_minutes * 60:
             return False
@@ -1067,6 +1136,8 @@ class HRDesk:
         st, now = self.s.settings, self.w.now()
         due = []
         for a in self.s.agents:
+            if a.staff:  # their supervisor's business; the boss can still ask for one
+                continue
             r = self.state.person(a.id)
             base = (r["last_review_ts"] or r["hired_ts"]) if r else now
             if not a.hr and not self.w.absence(a.id) and now - base >= st.review_interval_days * DAY:
@@ -1080,7 +1151,7 @@ class HRDesk:
         ready = []
         for a in self.s.agents:
             r = self.state.person(a.id)
-            if a.hr or a.salary <= 0 or not r or self.w.absence(a.id) or self.pending_for("raise", a.id):
+            if a.hr or a.staff or a.salary <= 0 or not r or self.w.absence(a.id) or self.pending_for("raise", a.id):
                 continue
             if (r["rating"] or 3) < 3:
                 continue
@@ -1096,18 +1167,22 @@ class HRDesk:
     def dashboard_text(self) -> str:
         if not self.enabled:
             return "There is no HR person in this company."
-        lines = [f"**People at {self.s.company}** ({len(self.s.agents)} of max {self.s.settings.max_staff})"]
+        lines = [f"**People at {self.s.company}** ({self.headcount()} of max {self.s.settings.max_staff}, not counting teams)"]
         if self.s.settings.payroll_stat:
             lines.append(f"Payroll: {money(self.monthly_payroll())} a month ({self.s.settings.payroll_stat})")
         teams = self.w.teams
         if teams.enabled:
-            lines.append(f"Teams below them: {sum(teams.size(m) for m in teams.managers())} people, {money(teams.payroll_yearly() / 12)} a month (see /team)")
-        for a in self.s.agents:
+            lines.append(f"Teams below them: {sum(teams.size(m) for m in teams.managers())} people, {money((teams.payroll_yearly() + sum(a.salary for a in self.s.agents if a.staff)) / 12)} a month (see /team)")
+        for a in [a for a in self.s.agents if not a.staff]:
             r = self.state.person(a.id)
             rating = f"{r['rating']}/5" if r and r["rating"] else "-"
             out = " (out)" if self.w.absence(a.id) else ""
             lines.append(f"- {a.name}, {a.role}{out}: {money(a.salary) if a.salary else '-'}/yr, {self.tenure_days(a.id)}d, review {rating}")
         lines += ["", "**Vacancies**", self.vac.text()]
+        if (out := self.offers.text()):
+            lines += ["", "**Offers out**", out]
+        if (did := self.lead.lines(n=5)):
+            lines += ["", "**What supervisors decided**", *did]
         pend = self.state.pending_proposals()
         lines += ["", "**Waiting for you**"] + ([f"- #{p['id']}: {p['summary']}" for p in pend] if pend else ["- nothing"])
         return "\n".join(lines)[:1990]

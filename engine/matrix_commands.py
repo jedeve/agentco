@@ -141,7 +141,12 @@ async def channel(c: Ctx):
                                        named.get("remove", ""), follow=named.get("follow")))
 
 
-@command("closechannel name", "Stop using a channel you added (its history stays)")
+@command("dm name", "Open a private chat with someone you don't have one with yet")
+async def dm(c: Ctx):
+    await c.reply(await c.w.chans.open_dm(c.person(c.args)))
+
+
+@command("closechannel name", "Stop using a channel you added, or a private chat you opened (its history stays)")
 async def closechannel(c: Ctx):
     await c.reply(c.w.chans.close(c.parts()[0][0].lstrip("#")))
 
@@ -292,6 +297,11 @@ async def policy(c: Ctx):
 @command("hr", "Staff, pay and proposals waiting for your decision")
 async def hr(c: Ctx):
     await c.reply(c.w.hr.dashboard_text())
+
+
+@command("tasks", "What everyone is working on, and what is stuck")
+async def tasks(c: Ctx):
+    await c.reply(c.w.tasks.text())
 
 
 @command("hire role", "Ask HR to find a candidate (you approve or decline)")

@@ -56,6 +56,13 @@ def shortlist(w, days=3):
     return go(w, w.hr.vac.step())
 
 
+def first_day(w):
+    """Everyone with an offer accepts it and starts."""
+    for key in ("answer", "start"):
+        w.clock[0] = max([w.clock[0], *(o[key] for o in w.hr.offers.all())])
+        go(w, w.hr.offers.step())
+
+
 def dec(w, pid, approve):
     async def f():
         r = w.hr.decide(pid, approve)
@@ -108,12 +115,14 @@ class HiringTests(unittest.TestCase):
             called.append(1)
 
         w.roster_changed = changed
-        self.assertIn("Approved", dec(w, p["id"], True))
-        drain(w)
+        self.assertIn("not accepted yet", dec(w, p["id"], True))
+        self.assertIsNone(w.s.agent("robin"))  # only an offer went out
+        first_day(w)
         robin = w.s.agent("robin")
         self.assertEqual(len(w.s.agents), before + 1)
         self.assertEqual(robin.rank, 2)  # reports to marcus
-        self.assertIsNotNone(w.s.channel("dm-robin"))
+        self.assertIsNone(w.s.channel("dm-robin"))  # only if you open one
+        self.assertIn("is open", go(w, w.chans.open_dm(robin)))
         self.assertTrue(called)  # the Discord side is told to open the channel
         self.assertTrue(any(a == "robin" for _, a, _ in said))  # the new hire introduces themself
         intro = [u for _, s, u in w.llm.calls if "You are Robin" in s][0]

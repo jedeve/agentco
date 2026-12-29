@@ -11,23 +11,27 @@ import random
 import re
 import time
 from collections import defaultdict
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from datetime import time as dtime
 from typing import Awaitable, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import news
-from .debug import mode_name
+from .debug import gist, mode_name
+from .lead import TEAM_RE
+from .tasks import TASK_RE, Tasks
 from .hr import ACTION_RE, ACTION_RULE, HR_LENGTHS, HR_MODES, HRDesk
 from .place import country_for_timezone
-from .scenario import PLAYER, Agent, Channel, Scenario
+from .scenario import PLAYER, STAFF_SHARE, Agent, Channel, Scenario
 from .social import Social
 from .teams import Teams
-from .agenda import CAL_MODES, CAL_RE, CAL_RULE, DELIVER_LENGTHS, MEETING_LENGTHS, MISS_LENGTHS, Agenda
+from .agenda import CAL_MODES, CAL_RE, CAL_RULE, DELIVER_LENGTHS, FILL_RULE, MEETING_LENGTHS, MISS_LENGTHS, Agenda
 from .channels import CHANNEL_MODES, CHANNEL_RE, Channels
 from .feeds import Feeds
 from .mail import MAIL_RULES, VIA_CHAT_RULE, VIA_RE, Mail, via
 from .policy import POLICY_RE, Policy, clock
+from .private import ASK_RE, FOUND_LENGTHS, Private
 from .projects import ASK_LENGTHS, PROJECT_RE, Projects
 from .meetings import MEETING_LENGTHS as LIVE_LENGTHS, MEETING_MODES, MEETING_RE, WRAP_RE, Meetings
 from .reactions import NOTE_RE, REACT_MODES, REACT_RE, Reactions
@@ -62,7 +66,8 @@ RULES = """\
 RULES
 - You are texting coworkers in a chat channel. Write like a real person in a work chat. Plain text only,
   except when you write a briefing as the LENGTH instruction allows (then short bullet points and **bold** labels are fine).
-- Message length varies a lot in real chat. Follow the LENGTH instruction given for this message exactly.
+- Message length varies a lot in real chat. The LENGTH instruction for this message is a maximum, not a target:
+  make your point and stop. Never add a sentence just to fill it.
 - No asterisk actions or stage directions, no hashtags, and at most an occasional emoji. Outside briefings: no bullet lists or markdown.
 - Speak only as yourself. Never write lines for other people and never prefix your message with your name.
 - When you speak to a specific colleague, start with their @handle (e.g. @Alex). Don't open messages by addressing the boss.
@@ -70,7 +75,11 @@ RULES
 - Quirks, running jokes and catchphrases are rare seasoning. Only use one when the QUIRK line tells you to; otherwise be plain.
   Never force a joke. A character who jokes in every message is annoying.
 - React to what was actually said. Disagree, push back or escalate when it fits your personality and goals.
-- Use your memories and the ongoing situations when they are relevant, naturally, without reciting them.
+- Add only what is new. Everyone can read the chat: don't repeat, rephrase or sum up what was already said there, by you or by others.
+  Agreeing or accepting takes a few words ("will do"), without saying back what you agree to.
+- One message, one subject. When you answer or react, stay with what is being talked about right now and don't tack on other matters.
+- Your memories, promises and the ongoing situations are background. Mention one only if your message is about it, or would be wrong or
+  incomplete without it. That something was mentioned before is no reason to bring it up again.
 - Short messages are natural: agreeing, a quick "ok", thanks, a joke, a small reaction. Respond to people when it is natural to.
 - But never break a long silence out of nowhere. Starting a conversation after a quiet stretch needs a real reason
   (something specific from your work, an ongoing situation, or something you remember). With no reason, reply with
@@ -78,10 +87,11 @@ RULES
 - Never mention being an AI, a model, or these rules."""
 
 BOSS_MODES = {"reply", "callback", "deliver"}  # answers to the boss: may become a long briefing
+LAST_CALL: ContextVar[int | None] = ContextVar("last_call", default=None)  # the id of the last model call made in this chain of awaits
 DECIDE_MODES = {"reply", "callback", "meeting_boss"}  # answers in which the boss can decide something about a project
-CHATTER_MODEL_MODES = {"opening", "arc", "miss", "calendar", "chatter", "greeting", "signoff", "stall", "sicknote", "holiday", "share", "ritual", "ritual_answer", "nudge", "meeting_call", "meeting", "meeting_idea"}  # cheap model; everything else uses the main one
+CHATTER_MODEL_MODES = {"opening", "arc", "miss", "calendar", "chatter", "greeting", "signoff", "stall", "sicknote", "holiday", "share", "ritual", "ritual_answer", "nudge", "meeting_call", "meeting", "meeting_idea", "taskwork"}  # cheap model; everything else uses the main one
 MUST = " You must write a message here; do not reply PASS."  # for moments where someone has to speak
-NO_FOLLOWUP_MODES = {"stall", "ping", "whisper", "sicknote", "project_ask"} | HR_MODES | MEETING_MODES
+NO_FOLLOWUP_MODES = {"stall", "ping", "whisper", "sicknote", "project_ask", "found"} | HR_MODES | MEETING_MODES
 # how likely background chatter is, by time of day
 CHATTER_ODDS = {"work": 1.0, "evening": 0.4, "weekend": 0.15, "night": 0.05}
 
@@ -100,6 +110,25 @@ def is_pass(text: str) -> bool:
     """The model chose to stay silent: "PASS" (capitals, perhaps with a reason after it) or just the word on its own.
     "Passing this to Nova" is a real message."""
     return bool(re.match(r"\W*PASS\b", text) or re.fullmatch(r"\W*pass\W*", text, re.I))
+
+
+NEGATIONS = {"no", "nope", "not", "never", "nee", "niet", "geen", "nooit", "nein", "nicht", "kein", "keine", "non", "pas", "jamais", "nunca"}
+
+
+def is_echo(text: str, before: str) -> bool:
+    """A colleague mostly says back what the message before it said. Careful on purpose: short answers, questions, answers to a
+    question, and anything with another number or a "no" in it are never an echo."""
+    if "?" in text or "?" in before:
+        return False
+
+    def words(t: str) -> set[str]:
+        return set(re.findall(r"\w+(?:'\w+)*", re.sub(r"@\w+", "", t.lower().replace("\u2019", "'"))))
+
+    new, old = words(text), words(before)
+    if any(w in NEGATIONS or w.endswith("n't") or any(c.isdigit() for c in w) for w in new - old):
+        return False
+    said = {w[:5] for w in new if len(w) >= 4 and "'" not in w}  # the first letters: "cracks" is "cracked"; "I'll" says nothing
+    return len(said) >= 4 and len(said & {w[:5] for w in old}) >= 0.75 * len(said)
 
 
 def fmt_num(v: float) -> str:
@@ -134,6 +163,7 @@ class World:
         self.answering_later: defaultdict[str, int] = defaultdict(int)  # who still owes you an answer
         self.own_reactions = False  # the front-end can react in a character's own name: put_reaction also gets who
         self.start_thread = start_thread
+        self.max_channels = 50  # Discord's limit per category
         self.meeting_rooms = False  # the front-end gives a meeting a channel of its own instead of a thread
         self.news_fetch = news_fetch or self._default_news_fetch
         # Addresses that did not come from your own settings go through these; they refuse anything that isn't on the public internet.
@@ -185,12 +215,16 @@ class World:
         self.teams = Teams(self)
         self.mail = Mail(self)
         self.projects = Projects(self)
+        self.private = Private(self)
+        self.tasks = Tasks(self)
         self.hr.sync_roster()  # hires, firings, promotions and raises from earlier runs
         self.feeds = Feeds(self)
         self.rituals = Rituals(self)
         self.reactions = Reactions(self)
         self.chans = Channels(self)
         self.chans.sync()  # channels added in earlier runs
+        self.chans.restore_dms([a for a in self.s.agents if (r := self.state.person(a.id)) and r["spec"]])
+        self.teams.adopt()
 
     @staticmethod
     def _threaded(fn):
@@ -247,8 +281,15 @@ class World:
             raise
         finally:
             pictures = f"\n\n({len(images)} picture{'s' if len(images) > 1 else ''} attached)" if images else ""
-            self.state.add_call(ts=self.now(), seconds=time.monotonic() - began, what=what, who=who, place=place, model=model, system=system,
-                                prompt=user + pictures, answer=answer, error=error or ("" if answer else "No answer came back"))
+            short, idle = gist(answer) if answer else ("", False)
+            LAST_CALL.set(self.state.add_call(ts=self.now(), seconds=time.monotonic() - began, what=what, who=who, place=place, model=model, system=system,
+                                              prompt=user + pictures, answer=answer, error=error or ("" if answer else "No answer came back"), gist=short, idle=int(idle)))
+            if error:
+                self.happened("error", f"{what}: {error[:300]}", who, call=True)
+
+    def happened(self, kind: str, text: str, who: str = "", detail: str = "", call: bool = False) -> None:
+        """Something went on in the background: kept in plain words for the Debug window. `call`: it came straight from the last model call."""
+        self.state.add_happened(self.now(), kind, who, text, detail, LAST_CALL.get() if call else None)
 
     def cap_reached(self) -> bool:
         """The daily budget (local day), shared by all companies of this bot: messages posted, or model calls made."""
@@ -596,11 +637,16 @@ class World:
             parts.append(people)
         if (team := self.teams.section(a)):
             parts.append(team)
+        if (work := self.tasks.section(a)):
+            parts.append(work)
         if self.s.settings.social_enabled and (social := self.social.prompt_section(a)):
             parts.append(social)
         if (sched := self.cal.prompt_section(a)):
             parts.append(sched)
-        if self.s.settings.payroll_stat and (payroll := self.hr.monthly_payroll()) > 0:
+        if a.staff:
+            parts.append("YOUR PLACE: you are on a team, not an executive. You know your own work and your team's, not the company's finances or strategy. "
+                         "If something is beyond you, say so or point to your manager. You don't often get the founder's attention.")
+        elif self.s.settings.payroll_stat and (payroll := self.hr.monthly_payroll()) > 0:
             parts.append(
                 f"BUDGET: the monthly payroll for everyone, including all the teams below the supervisors, is {payroll:,.0f} "
                 f"({self.s.settings.payroll_stat}). Each person you hire adds to it."
@@ -633,31 +679,31 @@ class World:
     LENGTHS = {
         "reply": [
             (30, "TINY: 1-5 words, a quick acknowledgement or reaction, e.g. \"sure!\", \"fine by me\", \"I need to check\", \"on it\", \"ha, no\", \"ugh, fine\", \"give me a sec\". Use your own words, don't copy these."),
-            (50, "SHORT: exactly one short sentence (under 15 words)."),
-            (16, "MEDIUM: two short sentences."),
-            (4, "LONGER: three sentences, only because this really needs explaining."),
+            (50, "SHORT: one short sentence (under 15 words)."),
+            (16, "MEDIUM: up to two short sentences."),
+            (4, "LONGER: up to three sentences, only because this really needs explaining."),
         ],
         "report": [
             (5, "TINY: 1-5 words, an alarmed or excited blurt (then it is fine to add nothing else)."),
-            (45, "SHORT: exactly one short sentence (under 15 words)."),
-            (40, "MEDIUM: two short sentences."),
-            (10, "LONGER: three sentences, because it is big news."),
+            (45, "SHORT: one short sentence (under 15 words)."),
+            (40, "MEDIUM: up to two short sentences."),
+            (10, "LONGER: up to three sentences, because it is big news."),
         ],
         "chatter": [
             (36, "TINY: 1-5 words, a quick reaction, aside or acknowledgement (\"lol\", \"same\", \"fine by me\", \"I need to check\"). Use your own words."),
-            (50, "SHORT: exactly one short sentence (under 15 words)."),
-            (12, "MEDIUM: two short sentences."),
-            (2, "LONGER: three sentences, a proper rant or story."),
+            (50, "SHORT: one short sentence (under 15 words)."),
+            (12, "MEDIUM: up to two short sentences."),
+            (2, "LONGER: up to three sentences, a proper rant or story."),
         ],
         "stall": [(1, "TINY: 3-8 words saying you're tied up right now and will get back to the boss shortly, in your own voice.")],
         "ping": [
             (15, "TINY: a few words to get the boss's attention (\"got a sec?\")."),
-            (60, "SHORT: exactly one short sentence."),
-            (25, "MEDIUM: two short sentences."),
+            (60, "SHORT: one short sentence."),
+            (25, "MEDIUM: up to two short sentences."),
         ],
         "whisper": [
-            (30, "SHORT: exactly one short sentence."),
-            (55, "MEDIUM: two or three short sentences."),
+            (30, "SHORT: one short sentence."),
+            (55, "MEDIUM: up to three short sentences."),
             (15, "LONGER: up to four sentences, it's juicy or serious."),
         ],
     }
@@ -668,18 +714,20 @@ class World:
     LENGTHS["sicknote"] = [
         (25, "TINY: a few words, you're not coming in today."),
         (60, "SHORT: one short sentence."),
-        (15, "MEDIUM: two short sentences."),
+        (15, "MEDIUM: up to two short sentences."),
     ]
+    LENGTHS["taskwork"] = [(1, "SHORT: one or two sentences.")]
     LENGTHS["react"] = LENGTHS["reply"]  # a colleague chiming in: same mix, but never the long exception
     LENGTHS["callback"] = LENGTHS["group"] = LENGTHS["reply"]
     LENGTHS["greeting"] = LENGTHS["signoff"] = LENGTHS["holiday"] = LENGTHS["chatter"]
     LENGTHS["arc"] = [
-        (45, "SHORT: exactly one short sentence (under 15 words)."),
-        (45, "MEDIUM: two short sentences."),
-        (10, "LONGER: three sentences, it's something you want to talk about."),
+        (45, "SHORT: one short sentence (under 15 words)."),
+        (45, "MEDIUM: up to two short sentences."),
+        (10, "LONGER: up to three sentences, it's something you want to talk about."),
     ]
     LENGTHS["opening"] = LENGTHS["share"] = LENGTHS["ritual"] = LENGTHS["ritual_answer"] = LENGTHS["nudge"] = LENGTHS["arc"]
     LENGTHS["deliver"] = DELIVER_LENGTHS
+    LENGTHS["found"] = FOUND_LENGTHS
     LENGTHS["miss"] = MISS_LENGTHS
     LENGTHS["calendar"] = LENGTHS["arc"]
     LENGTHS.update(HR_LENGTHS)
@@ -692,7 +740,7 @@ class World:
         "can't honestly be answered at that length, ignore the length above and write a proper briefing: about 5-10 "
         "sentences, or a short intro line plus 3-6 bullet points with **bold** labels, then one closing line (a "
         "recommendation, a worry or a question for the boss). Stay in your own voice, cover what you actually know "
-        "from your role, the chat and the company state, and don't invent precise figures you weren't given. "
+        "from your role, the chat and the company state about what was asked (nothing beside it), and don't invent precise figures you weren't given. "
         "Casual questions, banter and quick requests always get the short length."
     )
 
@@ -801,8 +849,12 @@ class World:
             return self.social.arc_task(a, subject)
         if mode in ("deliver", "miss", "calendar"):
             return self.cal.task_text(a, mode, subject)
+        if mode == "found":
+            return self.private.report_task(subject or "")
         if mode == "project_ask":
             return self.projects.task_text(subject)
+        if mode == "taskwork":
+            return self.tasks.task_text(subject)
         p = self.s.player_name
         t = self.local_now()
         if mode == "opening":
@@ -830,6 +882,7 @@ class World:
         if mode == "report":
             return (
                 f"Something just happened at the company and you are the one telling this channel: {subject}\n"
+                "The others haven't heard it yet, so say what happened. "
                 "Announce it in your own voice with your own spin (worried, thrilled, annoyed...). Talk like a person "
                 "passing on news, not an announcer: no 'breaking news', never say the word 'event', and don't quote numbers "
                 "unless a person naturally would. Do not reply PASS."
@@ -935,13 +988,17 @@ class World:
             + (f"\n{self.rituals.rule()}" if mode in CHANNEL_MODES and not sick and self.s.settings.rituals_enabled else "")
             + (f"\n{self.reactions.rule(mode)}" if mode in REACT_MODES and self.reactions.target(ch, a) else "")
             + (f"\n{ACTION_RULE}" if mode in BOSS_MODES and not sick and a.hr else "")
+            + (f"\n{own_team}" if mode in DECIDE_MODES and not self.absence(a.id) and (own_team := self.hr.lead.rule(a)) else "")
+            + (f"\n{work}" if mode in DECIDE_MODES and not self.absence(a.id) and (work := self.tasks.rule(a)) else "")
             + (f"\n{decide}" if mode in DECIDE_MODES and not self.absence(a.id) and (decide := self.projects.rule(a)) else "")
             + (f"\n{self.meetings.rule(a)}" if mode in BOSS_MODES and not sick and self.meetings.available else "")
             + (f"\n{self.GROUP_RULE}" if mode in ("reply", "callback") and not sick and not ch.private else "")
             + (f"\n{self.topic_rule(ch, mode)}" if (ch.social or mode not in BOSS_MODES and mode not in MEETING_MODES and ch.topic) and not ch.private else "")
+            + (f"\n{who_reads}" if (ch.private or mode in BOSS_MODES) and (who_reads := self.private.rule(a, ch, can_ask=mode in BOSS_MODES and not sick)) else "")
             + f"\n{quirk_line}"
             + (f"\n{self.social.gag_line(gag)}" if gag else "")
             + (f"\n{CAL_RULE}" if self.s.settings.calendar_enabled and mode in CAL_MODES and not sick and (mode in BOSS_MODES or not ch.social) else "")
+            + (f"\n{FILL_RULE}" if self.s.settings.calendar_enabled and mode in BOSS_MODES and not sick else "")
         )
 
     @staticmethod
@@ -1037,6 +1094,11 @@ class World:
         return t.strip()
 
     # --- speaking -----------------------------------------------------
+    def echoes(self, ch: Channel, text: str) -> bool:
+        """Does this only repeat the colleague who spoke last? (What the boss said is always worth an answer.)"""
+        last = self.state.recent(ch.id, 1)
+        return bool(last and last[-1]["is_agent"] and is_echo(text, last[-1]["text"]))
+
     async def speak(
         self, a: Agent, ch: Channel, mode: str, subject: str | None = None, addressee: Agent | None = None, depth: int = 0,
         out: dict | None = None, link: dict | None = None,
@@ -1077,6 +1139,12 @@ class World:
             out["wrap"] = True  # the boss ended the meeting
         text = WRAP_RE.sub("", text)
         text = NOTE_RE.sub("", RITUAL_RE.sub("", text))
+        team_acts = TEAM_RE.findall(text) if mode in DECIDE_MODES and self.hr.lead.leads(a) else []
+        text = TEAM_RE.sub("", text)
+        work = TASK_RE.findall(text) if mode in DECIDE_MODES and self.tasks.on else []
+        text = TASK_RE.sub("", text)
+        asks = self.private.parse(a, ch, ASK_RE.findall(text)) if mode in BOSS_MODES and not self.absence(a.id) else []
+        text = ASK_RE.sub("", text)
         emoji = REACT_RE.search(text)
         text = REACT_RE.sub("", text).strip()
         reacted = bool(emoji and target and await self.reactions.add(a, target, emoji.group(1)))
@@ -1105,11 +1173,14 @@ class World:
                 ("Let me dig it out of the files." if doc_kind == "external" else "Give me a minute, I'll put it together.")
                 if mode in BOSS_MODES else ("This just came in, have a look." if doc_kind == "external" else "Here, thought you'd want to see this.")
             )
-        if (hr_actions or policies or decisions or chan_requests or ritual_requests or meeting) and not text.strip():
+        if (hr_actions or policies or decisions or chan_requests or ritual_requests or meeting or asks or team_acts or work or cal_markers and mode in BOSS_MODES) and not text.strip():
             text = "On it."
         if (share or link) and not text:
             text = "👀"
         if not text or is_pass(text):
+            return None
+        extras = (share, link, meeting, cal_markers, doc_request, chan_requests, ritual_requests, decisions)
+        if mode == "react" and not any(extras) and self.echoes(ch, text):
             return None
         boss_tag = rf"@{re.escape(self.s.player_name)}\b"
         if mode in ("ping", "whisper", "meeting_call", "project_ask"):
@@ -1124,6 +1195,7 @@ class World:
             if link and mode not in BOSS_MODES:
                 day = f"shares:{self.local_now().date().isoformat()}"
                 self.state.put(day, str(int(self.state.get(day, "0")) + 1))
+        text, asks = await self.private.untag(a, ch, text, asks, can_ask=mode in BOSS_MODES and not self.absence(a.id))
         shown, noted = text, text
         if link:  # what goes to the chat, and what the others remember having seen
             credit = link.get("credit")
@@ -1139,8 +1211,12 @@ class World:
         if meeting:
             cal_markers = [(k, b) for k, b in cal_markers if k.upper() != "EVENT"]  # the same meeting, said twice
             self.schedule(self.meetings.run_request(a, ch, meeting, own=mode == "meeting_idea"))
+        if asks:  # asked right now, so not promised for later as well
+            handles = [b for b, _ in asks]
+            cal_markers = [(k, b) for k, b in cal_markers if k.upper() != "PROMISE" or not self.mentioned_at(handles, b.split("|")[-1])]
+            self.private.send(a, ch, asks)
         if cal_markers:
-            self.cal.register(a, ch, cal_markers)
+            self.cal.register(a, ch, cal_markers, boss=mode in BOSS_MODES)
         if doc_request:
             asked = mode in BOSS_MODES
             if not asked:
@@ -1152,6 +1228,10 @@ class World:
             self.schedule(self._channel_requests(a, ch, chan_requests, ritual_requests))
         if hr_actions:
             self.schedule(self.hr.run_actions(ch, hr_actions, waiting))
+        if team_acts:
+            self.hr.lead.run_requests(a, ch, team_acts)
+        if work:
+            self.tasks.run_requests(a, ch, work)
         if policies:
             self.schedule(self.policy.run_requests(ch, policies))
         if decisions:
@@ -1336,6 +1416,12 @@ class World:
         for a in pool[:limit]:
             await self.speak(a, ch, "group")
 
+    def pick(self, people: list[Agent]) -> Agent:
+        """Who does something by themselves: the people on the teams are many, so each of them less often."""
+        if not any(a.staff for a in people):
+            return self.rng.choice(people)
+        return self.rng.choices(people, weights=[STAFF_SHARE if a.staff else 1 for a in people])[0]
+
     # --- background life ----------------------------------------------
     def _public_channels(self) -> list[Channel]:
         return [c for c in self.s.channels if not c.private]
@@ -1380,6 +1466,10 @@ class World:
         phase = self.phase()
         self.meetings.resume()
         self.mail.step()
+        self.private.check()
+        if phase == "work":
+            await self.private.step()
+            await self.tasks.step()
         if await self.cal.step():
             return True
         if phase != "night" and await self.rituals.step(phase):
@@ -1433,7 +1523,7 @@ class World:
                 return False
             last = self.state.last_agent_speaker(ch.id)
             members = self.present(self.s.members(ch.id))
-            speaker = self.rng.choice([a for a in members if a.id != last] or members)
+            speaker = self.pick([a for a in members if a.id != last] or members)
             others = [a for a in members if a.id != speaker.id]
             addressee = self.rng.choice(others) if others and self.rng.random() < 0.4 else None
             spoke = await self.speak(speaker, ch, "chatter", addressee=addressee) is not None
@@ -1464,7 +1554,7 @@ class World:
                 return False
             members = self.present(self.s.members(ch.id))
             before = self.state.last_agent_speaker(ch.id)
-            speaker = self.rng.choice([a for a in members if a.id != before] or members)
+            speaker = self.pick([a for a in members if a.id != before] or members)
             text = await self.speak(speaker, ch, "nudge")
             if text is None:
                 return False
@@ -1491,7 +1581,7 @@ class World:
                 return False
             members = self.present(self.s.members(ch.id))
             async with self.locks[ch.id]:
-                if await self.speak(self.rng.choice(members), ch, kind) is not None:
+                if await self.speak(self.pick(members), ch, kind) is not None:
                     last = self.state.last_agent_speaker(ch.id)
                     others = [a for a in members if a.id != last]
                     for a in self.rng.sample(others, k=min(len(others), self.rng.choice([1, 1, 2]))):
@@ -1534,12 +1624,13 @@ class World:
             if self.now() - float(self.state.get(f"{kind}_ts", "0")) < st.ping_gap_minutes * 60:
                 continue
             if kind == "ping":
-                a = self.rng.choice(self.present(self.s.agents) or self.s.agents)
+                bosses = [m for m in self.s.agents if not m.staff] or self.s.agents  # people on a team go to their supervisor
+                a = self.pick(self.present(bosses) or bosses)
                 chans = [c for c in self.work_first([c for c in self._public_channels() if c.id in a.channels]) if not self.boss_waiting(c)]
             else:
                 priv = [c for c in self.s.channels if c.private and self.s.members(c.id)]
-                pool = list({m.id: m for c in priv for m in self.s.members(c.id)}.values())
-                a = self.rng.choice(self.present(pool) or pool) if pool else None
+                pool = list({m.id: m for c in priv for m in self.s.members(c.id) if not m.staff}.values())
+                a = self.pick(self.present(pool) or pool) if pool else None
                 chans = [c for c in priv if a and c.id in a.channels]
                 chans = [c for c in chans if c.agent == a.id] or chans  # their own DM first, else the back-channel
             if not chans:
@@ -1571,6 +1662,7 @@ class World:
                 days = self.rng.choices([1, 2, 3], [60, 25, 15])[0]
                 end = datetime.combine(t.date() + timedelta(days=days), dtime(0), self.tz)
                 self.state.put(f"absent:{a.id}", json.dumps({"reason": "sick", "since": self.now(), "until": end.timestamp(), "days": days}))
+                self.happened("people", f"{a.name} is sick for {days} day{'s' if days != 1 else ''}", a.name)
                 started.append(a)
         for a in started:
             chans = [c for c in self._public_channels() if c.id in a.channels and len(self.s.members(c.id)) >= 2]
@@ -1651,16 +1743,22 @@ class World:
     # --- events and storylines ----------------------------------------
     def apply_effects(self, effects: dict[str, float], reason: str) -> None:
         """Change stats within their limits and write every change to the ledger (the Changes sheet)."""
+        moved = []
         for k, delta in effects.items():
             lo, hi = self.s.stat_limits.get(k, (float("-inf"), float("inf")))
             before = self.state.stats().get(k, 0)
             after = max(lo, min(hi, before + delta))
             self.state.set_stat(k, after)
             self.state.add_ledger(self.now(), k, after - before, after, reason)
+            if after != before:
+                moved.append(f"{k} {'+' if after > before else '−'}{fmt_num(abs(after - before))} (now {fmt_num(after)})")
+        if moved:
+            self.happened("money", f"{', '.join(moved)}: {reason}")
 
     async def _announce(self, channel_id: str, text: str, effects: dict[str, float], reporter_id: str | None, memo: str | None = None,
-                        link: dict | None = None):
+                        link: dict | None = None, kind: str = "story"):
         """Something happened: stats change silently and one agent tells the channel."""
+        self.happened(kind, memo or text, a.name if reporter_id and (a := self.s.agent(reporter_id)) else "", f"Told in #{channel_id}. {text}" if memo else f"Told in #{channel_id}.")
         self.apply_effects(effects, memo or text)
         ch = self.s.channel(channel_id)
         members = self.s.members(channel_id)

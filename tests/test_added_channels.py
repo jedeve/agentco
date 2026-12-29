@@ -67,14 +67,14 @@ class ChannelTests(unittest.TestCase):
         self.assertIn("added Dr. Nova Reyes; removed Vera", r)
         self.assertEqual(w.s.channel("finance").topic, topic)
         self.assertIn("finance", w.teams.staff_of("nova")[0].channels)  # the team follows
-        self.assertEqual(ids(restart(w), "finance"), {"marcus", "nova"})
+        self.assertEqual(ids(restart(w), "finance"), {"marcus", "nova", "nova-lena"})  # she is a full employee from here on
         go(w, w.chans.make("finance", people="vera", remove="nova"))
-        self.assertEqual(ids(restart(w), "finance"), {"marcus", "vera"})
+        self.assertEqual(ids(restart(w), "finance"), {"marcus", "vera", "nova-lena"})  # and no longer follows her manager
 
     def test_hired_people_can_join_and_stay(self):
         w, _, _ = make()
         go(w, w.chans.make("books", "Books", "teo"))
-        go(w, w.hr._do_hire({**CANDIDATE, "id": "robin", "channels": ["finance", "books"], "salary": 1}))
+        go(w, w.hr._join_hire({**CANDIDATE, "id": "robin", "channels": ["finance", "books"], "salary": 1}))
         go(w, w.chans.make("engineering", people="Robin"))
         w2 = restart(w)
         self.assertEqual(ids(w2, "books"), {"teo", "robin"})

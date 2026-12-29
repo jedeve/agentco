@@ -31,16 +31,16 @@ WRAP_RE = re.compile(r"\[\[\s*WRAP[ _-]?UP\s*\]\]", re.I)
 MARKER_RE = re.compile(r"\[\[.*?\]\]", re.S)
 MEETING_MODES = {"meeting_call", "meeting", "meeting_boss"}  # calling the boss in, a turn of their own, an answer to the boss
 MEETING_LENGTHS = {
-    "meeting_idea": [(60, "SHORT: exactly one short sentence."), (40, "MEDIUM: two short sentences.")],
-    "meeting_call": [(1, "SHORT: exactly one short sentence.")],
+    "meeting_idea": [(60, "SHORT: one short sentence."), (40, "MEDIUM: up to two short sentences.")],
+    "meeting_call": [(1, "SHORT: one short sentence.")],
     "meeting": [
-        (45, "SHORT: exactly one short sentence."),
-        (45, "MEDIUM: two short sentences."),
-        (10, "LONGER: three sentences, because this point needs it."),
+        (45, "SHORT: one short sentence."),
+        (45, "MEDIUM: up to two short sentences."),
+        (10, "LONGER: up to three sentences, because this point needs it."),
     ],
     "meeting_boss": [
-        (35, "SHORT: exactly one short sentence."),
-        (45, "MEDIUM: two or three short sentences."),
+        (35, "SHORT: one short sentence."),
+        (45, "MEDIUM: up to three short sentences."),
         (20, "LONGER: up to four sentences, because it was a real question."),
     ],
 }
@@ -240,7 +240,7 @@ class Meetings:
         async with w.locks[ch.id]:
             if w.boss_waiting(ch):
                 return False
-            said = await w.speak(w.rng.choice(here), ch, "meeting_idea", subject=(
+            said = await w.speak(w.pick(here), ch, "meeting_idea", subject=(
                 "Is there something at work right now that you and one to three colleagues should sit down for, because chat won't settle it (a disagreement, a decision, "
                 "a problem, a plan)? Then say so here in your own words: what it is about, who you want there and when, and end your message with "
                 f"[[MEETING: when | topic | @handles of everyone attending, yourself included | {'with boss' if invite else 'without boss'}]]. "
@@ -377,6 +377,8 @@ class Meetings:
         if (m := self._make(e)) is None:
             return False
         self._save(self.all() + [m])
+        names = ", ".join([a.name for a in map(self.s.agent, m["people"]) if a] + ([m["guest"]["name"]] if m["guest"] else []))
+        self.w.happened("meeting", f"Meeting started: {m['title']}", names, "\n".join(m["agenda"]))
         self._go(m["id"])
         return True
 
@@ -695,6 +697,8 @@ class Meetings:
                 if m["guest"]:
                     row = self.state.proposal(m["guest"]["proposal"])
                     said = "The notes are in your mail." + (f" Shall we hire {m['guest']['name']}?" if row and row["status"] == "pending" else "")
+        lines = "\n".join(f"{r['author_name']}: {r['text']}" for r in self.state.recent(m["thread"], 80) if r["author_id"] != "system")
+        w.happened("meeting", f"Meeting over: {m['title']}" if talked else text, ", ".join(a.name for a in self.staff(m)), (f"{text}\n\n{lines}" if talked else ""), call=bool(d))
         if chair:
             await w.say(m["thread"], chair, said[:1900])
         self.state.add_message(m["thread"], "system", "Meeting", "system", text, False, ts=w.now())

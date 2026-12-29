@@ -18,6 +18,7 @@ from aiohttp import web
 from .agenda import KEEP_DAYS
 from .policy import clock
 from .scenario import PLAYER
+from .tasks import OPEN
 
 log = logging.getLogger("agentco.web")
 
@@ -27,6 +28,7 @@ TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".w
 COOKIE = "office_pc"
 STAY = 30 * 86400  # how long you stay logged in
 MAX_WRONG, WRONG_WINDOW = 8, 600.0  # wrong passwords per address before it has to wait, and for how long
+MAX_PEOPLE = 4  # colleagues in one meeting; with more, nobody gets a word in
 HEADERS = {
     "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     "X-Content-Type-Options": "nosniff",
@@ -90,8 +92,11 @@ class OfficePC:
         app.router.add_post("/api/mail/{id:[0-9]{1,15}}/{what:seen|delete}", self._mark)
         app.router.add_get("/api/mail/{id:[0-9]{1,15}}/file", self._file)
         app.router.add_get("/api/files/{place:chat|mail}/{id:[0-9]{1,15}}", self._any_file)
+        app.router.add_post("/api/calendar", self._plan)
+        app.router.add_post("/api/calendar/{id:c[0-9]{1,20}}/delete", self._unplan)
         app.router.add_get("/api/debug", self._calls)
         app.router.add_get("/api/debug/{id:[0-9]{1,15}}", self._call)
+        app.router.add_post("/api/dm", self._open_dm)
         app.router.add_post("/api/pause", self._pause)
         return app
 
@@ -175,12 +180,12 @@ class OfficePC:
         return web.json_response({
             "companies": [{"key": o.scenario.key, "name": o.scenario.company} for o in self.bot.offices],
             "chat": self.chat, "key": w.s.key, "company": w.s.company, "boss": w.s.player_full_name, "tz": getattr(w.tz, "key", "UTC"), "now": w.now(),
-            "paused": w.paused, "notice": self._notice(w), "holiday": w.holiday_name(w.local_now().date()) or "",
+            "paused": w.paused, "notice": self._notice(w), "plans": w.cal.enabled, "holiday": w.holiday_name(w.local_now().date()) or "",
             "stats": [{"name": k, "value": v, "max": limits[k][1] if k in limits and limits[k][0] == 0 and limits[k][1] <= 1000 else None} for k, v in w.state.stats().items()],
             "ongoing": w.story_lines(), "projects": w.projects.view(), "holidays": self._holidays(w),
             "out": [{"name": w.s.agent(i).name, "back": f"{datetime.fromtimestamp(w.absence(i)['until'], w.tz):%A}"} for i in sorted(w.absent_ids())],
             "people": [{"id": a.id, "name": a.name, "role": a.role} for a in w.s.agents],
-            "calendar": self._calendar(w), "mails": w.mail.view(), "employees": self._employees(w),
+            "calendar": self._calendar(w), "mails": w.mail.view(), "employees": self._employees(w), "tree": self._tree(w),
             "files": [{"place": f["place"], "id": f["id"], "ts": f["ts"], "from": f["author"], "title": f["title"], "name": f["name"], "size": f["size"],
                        "outside": bool(f["outside"])} for f in w.state.files()],
             "groups": [{"id": f"group:{g}", "name": f"{g}@", "size": len(m)} for g, m in w.mail.groups().items()],
@@ -216,12 +221,50 @@ class OfficePC:
                 "team": w.teams.size(a) if teams else 0, "unnamed": w.teams.unnamed(a) if teams else 0, "team_about": a.team_about,
                 "reviews": [{"ts": v["ts"], "rating": v["rating"], "strengths": v["strengths"], "improve": v["improve"]} for v in w.state.reviews(a.id, 3)],
                 "proposals": [p["summary"] for p in w.state.pending_proposals() if p["agent_id"] == a.id],
-                "mail": True,
+                "mail": True, "dm": not w.s.settings.dm_channels or w.s.channel(f"dm-{a.id}") is not None,
             })
         for p in w.teams.all_staff() if teams else []:  # the named people on someone's team; they have no mail address
             m = w.teams.manager_of(p)
             out.append({"id": p.id, "name": p.name, "role": p.role, "manager": m.name, "salary": w.teams.pay(m) or None, "channels": channels(p.channels), "mail": False})
         return out
+
+    @staticmethod
+    def _tree(w) -> list[dict]:
+        """Who reports to whom, what everyone is working on and for whom. Whatever somebody has divided among others counts for them too."""
+        tasks = [t for t in w.tasks.all() if t["status"] in OPEN] if w.tasks.on else []
+        projects = w.projects.active()
+        vacancies = w.hr.vac.open_ones() if w.hr.enabled else []
+        offers = w.hr.offers.all() if w.hr.enabled else []
+        teams = w.s.settings.teams_enabled
+
+        def coming(aid: str | None) -> list[str]:
+            """Positions that are open below this person (None: below you), and people about to start."""
+            def under(i) -> bool:
+                m = w.teams.lead(i)
+                return (m.id if m else None) == aid
+            out = [f"Looking for {n} x {v['role']}" if (n := v["count"] - v["filled"]) > 1 else f"Looking for: {v['role']}" for v in vacancies if v["count"] > v["filled"] and under(v["manager"])]
+            for o in offers:
+                p = w.hr.offers.person(o)
+                if under(o["payload"].get("manager_id") or o["payload"].get("reports_to")):
+                    out.append(f"{p['name']}, {p['role']}: " + (f"starts {w.hr.offers.day(o)}" if o["start"] else "has an offer"))
+            return out
+
+        def work(a) -> list[dict]:
+            out = [{"kind": "project", "id": p["id"], "title": p["title"], "by": p["customer"] or "the company", "own": False, "status": "waiting" if p["ask"] else "active", "progress": round(p["progress"]),
+                    "due": p["deadline"], "late": w.now() > p["deadline"], "last": p["last"], "problem": p["ask"]["question"] if p["ask"] else "", "shared": bool(p["team"])}
+                   for p in projects if p["owner"] == a.id]
+            for t in tasks:
+                if t["owner"] == a.id:
+                    out.append({"kind": "task", "id": t["id"], "title": t["title"], "by": "you" if t["by"] == PLAYER else w.tasks.name(t["by"]), "own": t["by"] == a.id, "status": t["status"],
+                                "progress": round(t["progress"]), "due": t["due"], "late": bool(t["due"] and w.now() > t["due"]), "last": t["last"], "problem": t["problem"],
+                                "shared": any(k["parent"] == t["id"] for k in tasks)})
+            return out
+        rows = [{"id": None, "coming": coming(None)}]
+        for a in w.s.agents + (w.teams.all_staff() if teams else []):
+            away = w.absence(a.id)
+            rows.append({"id": a.id, "name": a.name, "role": a.role, "up": a.reports_to if w.s.agent(a.reports_to) else None, "out": f"{datetime.fromtimestamp(away['until'], w.tz):%A}" if away else "",
+                         "work": work(a), "coming": coming(a.id), "unnamed": w.teams.unnamed(a) if teams and w.s.agent(a.id) else 0})
+        return rows
 
     @staticmethod
     def _calendar(w) -> list[dict]:
@@ -233,8 +276,8 @@ class OfficePC:
             if e["kind"] != "event" or e["status"] == "cancelled":
                 continue
             people = [a for a in (w.s.agent(i) for i in [e["agent"], *e["with"]]) if a]
-            mine = bool((e.get("live") or {}).get("boss"))
-            out.append({"id": e["id"], "title": e["title"].replace("@", ""), "start": e["start"], "end": e["end"], "mine": mine,
+            mine = PLAYER in w.cal.attending(e)
+            out.append({"id": e["id"], "title": e["title"].replace("@", ""), "start": e["start"], "end": e["end"], "mine": mine, "allday": bool(e.get("allday")), "yours": w.cal.yours(e),
                         "ids": ([PLAYER] if mine else []) + [a.id for a in people], "who": (["You"] if mine else []) + [a.name for a in people]})
         return out
 
@@ -247,9 +290,13 @@ class OfficePC:
     # --- behind the scenes: what the model was asked and what it said -------------------
     async def _calls(self, request: web.Request) -> web.Response:
         """`hidden`: you never saw it, or it held a note to the app that was taken out before you did."""
-        return web.json_response({"calls": [
-            {**{k: r[k] for k in ("id", "ts", "what", "who", "place", "error", "answer")}, "shown": bool(r["shown"]), "hidden": bool(not r["shown"] or r["notes"])}
-            for r in self._world(request).state.calls()]})
+        w = self._world(request)
+        st = w.s.settings
+        return web.json_response({
+            "calls": [{**{k: r[k] for k in ("id", "ts", "what", "who", "place", "error", "answer")}, "shown": bool(r["shown"]), "idle": bool(r["idle"]), "hidden": bool(not r["shown"] or r["notes"])}
+                      for r in w.state.calls()],
+            "happened": [dict(r) for r in w.state.happened()], "tasks": w.tasks.view() if w.tasks.on else [],
+            "used": w.calls_today(), "limit": st.daily_call_cap or 4 * st.daily_message_cap})
 
     async def _call(self, request: web.Request) -> web.Response:
         if (r := self._world(request).state.call(int(request.match_info["id"]))) is None:
@@ -274,6 +321,41 @@ class OfficePC:
             return self._no(str(e))
         return web.json_response({"id": mid})
 
+    async def _plan(self, request: web.Request) -> web.Response:
+        """Your own calendar entry: a new one, or a changed one (`id`). Times are in the company's time zone."""
+        d, w = await self._json(request), self._world(request)
+        ids, eid = d.get("people") or [], d.get("id")
+        if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids) or not (eid is None or isinstance(eid, str)):
+            raise web.HTTPBadRequest()
+        allday = d.get("allday") is True
+        try:
+            day = datetime.strptime(str(d.get("date") or ""), "%Y-%m-%d")
+            start, end = (day, day + timedelta(days=1)) if allday else (datetime.combine(day, datetime.strptime(str(d.get(k) or ""), "%H:%M").time()) for k in ("start", "end"))
+        except (ValueError, OverflowError):
+            return self._no("Fill in the day and the times.")
+        if not allday and end == day:  # until midnight
+            end += timedelta(days=1)
+        people = [a for a in w.s.agents if a.id in ids]
+        if len(people) != len(set(ids)):
+            return self._no("Somebody you chose no longer works here.")
+        if len(people) > MAX_PEOPLE:
+            return self._no(f"Choose at most {MAX_PEOPLE} colleagues.")
+        if people and not allday and not self.bot.is_ready():  # it may have to open in the chat right away
+            return self._no("The office isn't connected to the chat yet. Try again in a moment.", 503)
+        try:
+            e = w.cal.plan(str(d.get("title") or ""), start.replace(tzinfo=w.tz), end.replace(tzinfo=w.tz), people, allday, eid)
+        except ValueError as problem:
+            return self._no(str(problem))
+        busy = w.cal.busy(e)
+        if e.get("live"):
+            w.meetings.soon(e)
+        return web.json_response({"id": e["id"], "busy": (["You"] if PLAYER in busy else []) + [a.name for a in w.s.agents if a.id in busy]})
+
+    async def _unplan(self, request: web.Request) -> web.Response:
+        if not self._world(request).cal.remove(request.match_info["id"]):
+            return self._no("That can't be removed any more.")
+        return web.json_response({"ok": True})
+
     async def _mark(self, request: web.Request) -> web.Response:
         w, mid = self._world(request), int(request.match_info["id"])
         if w.state.mail(mid) is None:
@@ -292,6 +374,15 @@ class OfficePC:
         if found is None:
             raise web.HTTPNotFound()
         return web.Response(body=found[1], content_type="application/octet-stream", headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(found[0], safe='')}"})
+
+    async def _open_dm(self, request: web.Request) -> web.Response:
+        d, w = await self._json(request), self._world(request)
+        if (a := w.s.agent(str(d.get("person")))) is None:
+            raise web.HTTPBadRequest()
+        if not self.bot.is_ready():
+            return self._no("The office isn't connected to the chat yet. Try again in a moment.", 503)
+        text = await w.chans.open_dm(a)
+        return web.json_response({"text": text}) if w.s.channel(f"dm-{a.id}") else self._no(text)
 
     async def _pause(self, request: web.Request) -> web.Response:
         d, w = await self._json(request), self._world(request)

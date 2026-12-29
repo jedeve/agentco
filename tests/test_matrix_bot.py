@@ -52,6 +52,13 @@ class FakeServer(Matrix):
             if "room_alias_name" in body:
                 self.aliases[f"#{body['room_alias_name']}:test"] = room
             return {"room_id": room}
+        if parts[0] == "directory":
+            if method == "PUT":
+                assert parts[2] not in self.aliases and as_user in self.members[body["room_id"]]
+                self.aliases[parts[2]] = body["room_id"]
+            else:
+                del self.aliases[parts[2]]
+            return {}
         if parts[0] == "profile":
             if method == "PUT":
                 self.profiles[parts[1]].update(body)
@@ -126,6 +133,36 @@ class RoomTests(unittest.TestCase):
         self.assertEqual(b.mx.members[o.rooms["dm-nova"]], {BOSS, NOVA})
         self.assertEqual(b.mx.profiles[NOVA]["displayname"], "Dr. Nova Reyes · CTO")
         self.assertEqual(b.mx.state["direct"][NOVA], [o.rooms["dm-nova"]])
+
+    def test_a_private_chat_you_start_yourself(self):
+        b = bot()
+        o = b.offices[0]
+        w, juno = o.world, "@ac_space_company.juno:test"
+        w.chans._forget(o.scenario.channel("dm-juno"))  # as with someone hired later
+        run(o._ensure_rooms())
+        old = b.mx.aliases["#ac_space_company.dm-juno:test"]
+        w.on_boss_message = AsyncMock()
+
+        def member(room, who, what, **content):
+            return {"type": "m.room.member", "sender": BOSS, "room_id": room, "state_key": who, "content": {"membership": what, **content}}
+
+        def hello(room):
+            return {"type": "m.room.message", "sender": BOSS, "room_id": room, "event_id": "$x", "origin_server_ts": time.time() * 1000,
+                    "content": {"msgtype": "m.text", "body": "hello"}}
+        b.mx.members["!new:test"] = {BOSS}
+        deliver(b, member("!group:test", juno, "invite"), member("!new:test", juno, "invite", is_direct=True), hello("!new:test"))
+        self.assertEqual(o.rooms["dm-juno"], "!new:test")
+        self.assertEqual(b.mx.members["!new:test"], {BOSS, juno})
+        self.assertEqual(w.on_boss_message.await_args.args[:2], ("dm-juno", "hello"))
+        self.assertNotIn(old, o.keys_by_room)
+        self.assertIn("juno", w.chans._dms())
+
+        deliver(b, member("!new:test", BOSS, "leave"), member(o.rooms["dm-nova"], BOSS, "leave"))
+        self.assertNotIn("dm-juno", o.rooms)
+        self.assertIn("dm-nova", o.rooms)  # theirs always stays
+        deliver(b, event(o, "dm-nova", "!dm Juno"))
+        self.assertEqual(o.rooms["dm-juno"], "!new:test")
+        self.assertIn("is open", said(b)[-1])
 
     def test_opening_again_makes_nothing_new(self):
         b = bot()

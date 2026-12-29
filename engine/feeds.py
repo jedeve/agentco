@@ -91,7 +91,7 @@ class Feeds:
             return ""
         nothing = follow is not None and follow.strip(" .").lower() in NOTHING
         try:
-            d = _json(await self.w.complete(st.main_model, self.SETUP_SYSTEM, self.setup_prompt(ch, "" if nothing else (follow or "")[:200]), 1500, what="Finds sources for a channel", place=f"#{ch.label}"))
+            d = _json(await self.w.complete(st.main_model, self.SETUP_SYSTEM, self.setup_prompt(ch, "" if nothing else (follow or "")[:200]), 1500 + 60 * max(0, len(self.s.members(ch.id)) - 8), what="Finds sources for a channel", place=f"#{ch.label}"))
         except Exception:
             log.warning("Could not set up #%s", ch.id, exc_info=True)
             d = {}

@@ -3,6 +3,7 @@ import asyncio
 import json
 import sys
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock
@@ -18,7 +19,7 @@ from engine.hr import HIRE_SYSTEM  # noqa: E402
 from engine.meetings import CARD_SYSTEM, NOTES_SYSTEM, PREP_SYSTEM  # noqa: E402
 from engine.vacancies import TEAM_SYSTEM  # noqa: E402
 from test_discord_bot import bot, call, forbidden, interaction  # noqa: E402
-from test_hr import dec, go, shortlist  # noqa: E402
+from test_hr import dec, first_day, go, shortlist  # noqa: E402
 from test_vacancies import llm as vacancy_llm  # noqa: E402
 from test_world import make, run  # noqa: E402
 
@@ -103,6 +104,15 @@ class EarlyInterviewTests(unittest.TestCase):
 
 
 class MeetingTests(unittest.TestCase):
+    def test_what_you_plan_in_your_own_calendar_is_held(self):
+        w, said, llm = world()
+        now = w.local_now()
+        w.cal.plan("Launch plans", now + timedelta(minutes=30), now + timedelta(minutes=90), [w.s.agent("nova"), w.s.agent("teo")])
+        w.clock[0] += 1800
+        go(w, w.cal.step())
+        [m] = w.meetings.all()
+        self.assertEqual((m["people"], m["boss"], m["title"]), (["nova", "teo"], True, "Launch plans"))
+
     def test_held_in_a_thread_with_notes_decisions_and_promises(self):
         w, said, llm = world(memory_enabled=True)
         e = book(w)
@@ -442,6 +452,7 @@ class InterviewTests(unittest.TestCase):
         row = w.state.proposal(c["proposal"])
         self.assertIn("85,000/year", row["summary"])
         dec(w, c["proposal"], True)
+        first_day(w)
         self.assertEqual(w.s.agent(c["id"]).salary, 85000)
         self.assertIn("Solid but was let go", " ".join(w.memory_lines(c["id"])))
 

@@ -240,7 +240,7 @@ class Projects:
         if p is None:
             return None
         self._save(p)
-        await self.w._announce(p["ch"], p["last"], {}, p["owner"], memo=f"Project {p['title']} started: {p['about']}")
+        await self.w._announce(p["ch"], p["last"], {}, p["owner"], memo=f"Project {p['title']} started: {p['about']}", kind="project")
         return p
 
     # --- how it goes on ---------------------------------------------------------------------------------------------------
@@ -343,8 +343,9 @@ class Projects:
         elif ask:
             return await self._ask(p, a if a in w.present(crew) else reporter, text, ask)
         elif d.get("tell") is not False or was:
-            await w._announce(p["ch"], f"About the project '{p['title']}': {text}", {}, reporter.id)
+            await w._announce(p["ch"], f"About the project '{p['title']}': {text}", {}, reporter.id, kind="project")
         else:
+            w.happened("project", f"{p['title']} ({p['progress']:.0f}%): {text}", a.name, call=True)
             return False  # an ordinary day's work: whoever is asked about it knows
         return True
 
@@ -355,7 +356,7 @@ class Projects:
         facts = f"The project '{p['title']}' is " + (f"finished, {when}." if done else "called off: it ran far past its deadline and will not be finished any more.") + f" {text}"
         if p["customer"] and p["income"]:
             facts += (f" {p['customer']} pays {paid:,.0f}" + (", less than agreed because it was late." if paid < p["income"] else ".")) if done else f" {p['customer']} will not pay."
-        await self.w._announce(p["ch"], facts, self.w.clamp_effects(p["good" if done else "bad"]), reporter.id)
+        await self.w._announce(p["ch"], facts, self.w.clamp_effects(p["good" if done else "bad"]), reporter.id, kind="project")
 
     # --- decisions ------------------------------------------------------------------------------------------------------------
     def _clean_ask(self, d) -> dict | None:
@@ -374,6 +375,7 @@ class Projects:
             return False
         until = w.now() + self.s.settings.project_decide_hours * 3600
         by_mail = w.mail.open and w.rng.random() < 0.4
+        w.happened("project", f"{p['title']}: {a.name} needs your decision. {ask['question']}", a.name, text)
         p |= {"ask": {**ask, "ts": w.now(), "ch": "" if by_mail else ch.id}, "asks": p["asks"] + 1, "next": until}
         self._save(p)
         facts = (f"About the project '{p['title']}': {text} The boss has to decide: {ask['question']} The options: " + " ".join(self._option(i, o) for i, o in enumerate(ask["options"], 1)))
@@ -455,7 +457,7 @@ class Projects:
                 self._save(p)
                 self._remember(f"{name} stopped the project {p['title']}.")
                 if ch is None or ch.id != p["ch"]:  # the people on it hear it too
-                    await self.w._announce(p["ch"], f"{name} has decided to stop the project '{p['title']}'.", {}, a.id if p["ch"] in a.channels else p["owner"])
+                    await self.w._announce(p["ch"], f"{name} has decided to stop the project '{p['title']}'.", {}, a.id if p["ch"] in a.channels else p["owner"], kind="project")
             elif kind == "change" and len(rest) > 3:
                 days, cost = (round(_num(re.sub(r"[^\d.\-]", "", x), low, high)) for x, low, high in ((rest[1], -14, 30), (rest[2], 0, self._size() * BUDGET_SHARE)))
                 what = _line(" ".join(rest[3:]), 200)

@@ -10,13 +10,12 @@ import logging
 import re
 
 from .feeds import NOTHING
-from .scenario import Agent, Channel, looks_managers_only, looks_social
+from .scenario import Agent, Channel, add_dm_channel, looks_managers_only, looks_social
 
 log = logging.getLogger("agentco.channels")
 
 CHANNEL_RE = re.compile(r"\[\[\s*CHANNEL\s*:\s*(.*?)\]\]", re.I | re.S)
 CHANNEL_MODES = {"reply", "callback"}
-MAX_CHANNELS = 50  # Discord's limit per category
 EVERYONE = {"all", "everyone", "everybody", "the whole team", "whole team", "the team"}
 
 
@@ -93,6 +92,8 @@ class Channels:
         if bad or bad2:
             return f"I don't know who {', '.join(bad + bad2)} is, so nothing was changed. (People on a team follow their manager.)"
         old = self.s.channel(cid)
+        if (old.managers_only if old else looks_managers_only(cid, topic)) and (not people.strip() and not old or people.strip().lower().strip(".") in EVERYONE):
+            add = [a for a in self.s.agents if not a.staff]  # "everyone" there is everyone who isn't on a team
         if cid.startswith("dm-") or cid == "backchannel" or (old and old.private):
             return f"#{cid} is a private channel, so that can't be changed."
         if old:
@@ -102,8 +103,8 @@ class Channels:
             return result
         if not topic:
             return "Say what the channel is for (the topic), so people know what to talk about there."
-        if len(self.s.channels) >= MAX_CHANNELS:
-            return f"Discord allows {MAX_CHANNELS} channels per category and this company has them all in use."
+        if len(self.s.channels) >= self.w.max_channels:
+            return f"There can be {self.w.max_channels} channels at most, private ones included, and they are all in use."
         members = [a for a in (add or list(self.s.agents)) if a not in out]
         if not members:
             return "Somebody has to be in the channel."
@@ -173,8 +174,14 @@ class Channels:
     def close(self, name: str) -> str:
         """People stop using the channel. The channel in the chat, with its history, is left for the boss to keep or delete."""
         ch, d = self.s.channel(channel_id(name)), self._load()
+        if ch is None and len(hits := self.w.mentioned(self.s.agents, name)) == 1:  # "!closechannel Mei": your private chat with them
+            ch = self.s.channel(f"dm-{hits[0].id}")
         if ch is None:
             return "There is no such channel."
+        if ch.agent in (dms := self._dms()):
+            self._forget(ch)
+            self._save_dms([i for i in dms if i != ch.agent])
+            return f"Closed the private chat with {self.s.agent(ch.agent).name}. Its history is kept, and you can open it again."
         if not d.get(ch.id, {}).get("own"):
             return f"#{ch.id} is not a channel you added here (it comes from the scenario file or is private)."
         self._forget(ch)
@@ -183,6 +190,40 @@ class Channels:
         self.w.feeds.drop(ch.id)
         self.w.rituals.drop(ch.id)
         return f"Closed #{ch.id}: nobody uses it any more. Its history is kept; delete the channel yourself if you like."
+
+    # --- one-to-one chats: the people in the yaml have one with you, with anyone else there is only one if you open it ----------
+    def _dms(self) -> list[str]:
+        return json.loads(self.state.get("dms", "[]"))
+
+    def _save_dms(self, ids: list[str]) -> None:
+        self.state.put("dms", json.dumps(ids))
+
+    def restore_dms(self, people: list[Agent]) -> None:
+        """At start, for people who are not in the yaml. Before you opened these yourself everybody had one: what was used stays."""
+        if self.state.get("dms") is None:
+            self._save_dms([a.id for a in people if self.state.last_message_ts(f"dm-{a.id}")])
+        if self.s.settings.dm_channels:
+            for a in people:
+                if a.id in self._dms():
+                    add_dm_channel(self.s.channels, a)
+
+    async def open_dm(self, a: Agent) -> str:
+        if not self.s.settings.dm_channels:
+            return "Private chats are switched off here (dm_channels: false in the scenario file)."
+        if self.s.channel(f"dm-{a.id}"):
+            return f"You already have a private chat with {a.name}."
+        if len(self.s.channels) >= self.w.max_channels:
+            return f"There can be {self.w.max_channels} channels at most, private ones included, and they are all in use."
+        ch = add_dm_channel(self.s.channels, a)
+        if self.w.roster_changed:
+            try:
+                await self.w.roster_changed()
+            except Exception:
+                log.exception("Could not open #%s", ch.id)
+                self._forget(ch)
+                return f"The chat did not let me open a private chat with {a.name} (the log says why)."
+        self._save_dms([*self._dms(), a.id])
+        return f"Your private chat with {a.name} is open."
 
     def _join(self, ch: Channel, people: list[Agent]) -> None:
         for a in people:

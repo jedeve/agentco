@@ -92,16 +92,24 @@ is the boss: they can answer mail and so decide on proposals.
   Element needs an address that device can reach (see [Matrix](#matrix-instead-of-discord)).
 - **Calendar:** a week with days and times. Step through the weeks with the arrows; click a meeting to see who is in it. You see
   your own meetings; tick colleagues in the list on the left to lay their calendars over yours, each in their own colour, or tick *Everyone*.
-  The browser remembers your choice. On a phone the list is behind the *Calendars* button. Your meetings are red, public holidays are named above their day. Past meetings stay for 90 days.
+  The browser remembers your choice. On a phone the list is behind the *Calendars* button.
+  **Your own entries:** press *New entry*, or click an empty spot in the week. Alone it is an appointment: colleagues see that you are busy, not
+  with what. With up to four colleagues it is a meeting that is really held, and you are told who already has something then. *All day* is for a
+  date to remember, for which nobody is away. Click an entry of yours to change or remove it; a meeting until it starts. Your meetings are red, public holidays are named above their day. Past meetings stay for 90 days.
 - **Employees:** everyone on the payroll, with role, manager, status, salary, team and performance reviews. People who have left are not listed.
+- **Company tree:** who works for whom, with what everyone is working on, how far it is, for whom, and who is stuck, late, out or waiting for you. Open positions and people who are about
+  to start are in it too. Fold a branch away with its arrow, or show only who has work, who is stuck or who is out. Click someone for the details.
 - **Files:** every document, spreadsheet and outside letter you were given, in the chat or by mail. It works like the file
   explorer on a PC: folders by kind and by person, back, forward and up, a list you can sort or large icons, a right-click menu and arrow keys.
   Double-click opens a folder or downloads a file. A file
   stays here when you delete its mail. Files posted in the chat before this app existed are only in the chat.
-- **Debug:** what goes on behind the scenes. Every time the AI is asked something it is listed here, with who it was, what for, the
-  exact answer, and the full question and instructions. *Behind the scenes* leaves out what you already saw in the chat or the mail (it keeps
-  messages that held a hidden `[[note]]`, such as a promise); *Everything* shows it all. The last 500 are kept, starting from this version. It contains spoilers, such as storylines
-  and what people really think.
+- **Debug:** what goes on behind the scenes, on three tabs. It contains spoilers, such as storylines and what people really think.
+  - *What happened:* one line in plain words for everything that goes on in the background, newest first: work, team decisions, private talks, hiring, people, projects,
+    meetings, promises, stories, money, and problems with the AI. Choose a kind at the top right, or search a name. Click a line for all of it, such as the whole conversation. It starts
+    empty with this version and keeps the last 4,000 lines (the newest 600 are shown).
+  - *Work:* everything you asked supervisors to do and what they started themselves: who does which part, how far it is, what is late or stuck, and what waits for you.
+  - *AI calls:* every time the AI is asked something, with its answer written out. The exact answer, the question and the instructions are under *Technical details*. At first the calls that
+    came to nothing are left out; *Only what you never saw* and *Everything* are at the top right. The last 500 are kept.
 - **What arrives in your mail:** HR proposals and meeting notes (the others who were there are in CC). These also still appear in Discord,
   and cost no extra model calls.
 - **Applicants:** you can ask HR for a talk with someone who applied before the vacancy closes; others can still apply.
@@ -177,7 +185,7 @@ it to your own devices. `tailscale funnel` would open it to the whole internet: 
   (invented on the spot by the model, never from a fixed list)
   in the background (changing stats like cash and morale silently, visible via `/status`). One character tells
   the channel about it in their own words, and a colleague may react.
-- Slash commands: `/status`, `/pause`, `/resume`, `/event`, `/storyline`, `/memory`, `/remember`, `/pin`, `/forget`, `/channel`, `/closechannel`, `/feeds`, `/rituals`, `/team`, `/vacancies`, the social commands (`/relationships`, `/gags`, `/gag`, `/ungag`, `/arcs`, `/arc`, `/poll`), `/calendar` and `/meeting`, plus the HR commands below.
+- Slash commands: `/status`, `/pause`, `/resume`, `/event`, `/storyline`, `/memory`, `/remember`, `/pin`, `/forget`, `/channel`, `/closechannel`, `/dm`, `/feeds`, `/rituals`, `/team`, `/vacancies`, the social commands (`/relationships`, `/gags`, `/gag`, `/ungag`, `/arcs`, `/arc`, `/poll`), `/tasks`, `/calendar` and `/meeting`, plus the HR commands below.
 - Colleagues only chime in when they have a reason: someone not named, whose area it isn't, or with nothing specific to add, passes (stays silent). If you ask the senior person something that is clearly a colleague's area, they hand it over with `@handle` instead of bluffing.
 - They keep talking when you're away. Lively chatter in a channel stops after `max_agent_streak` agent messages until you speak there again,
   but in work hours the company is never silent for longer than a random 15 minutes to 2 hours (`quiet_gap_minutes: [15, 120]`; `[0, 0]` = off):
@@ -259,6 +267,9 @@ words come from the conversation; Claude is told to keep the company's and peopl
   (a channel quiet for 15 min, 1 h or 4 h+ gets progressively less), agents see how long it has been quiet, and
   starting after a long silence needs a reason or they stay quiet. Tune with `chatter_cooling` and
   `cold_chatter_chance`.
+- **To the point.** People add only what is new, stay on the subject and treat their memories as background. The length drawn for
+  a message is a maximum. A colleague who chimes in with mostly the same words as the message before is not posted (answers
+  to you always are).
 - **People aren't instantly available.** Someone who was just talking in the channel answers quickly. Someone
   who wasn't may take a few seconds, sometimes a minute or two, rarely several minutes (they answer later without
   blocking anyone). Colleagues chiming in wait a few seconds too. Typing time scales with message length, and
@@ -281,14 +292,22 @@ words come from the conversation; Claude is told to keep the company's and peopl
     with `news_defaults: false`). A character may bring one up in their own words, only if it plausibly fits their
     world, with the link. Tragic or contested news is skipped, headlines are treated as untrusted data and each is offered once.
     The server only downloads the public feeds; nothing about you or your company is sent.
-- **One-to-one chats.** Every person automatically gets a private `#dm-<id>` channel that only you can see
+- **One-to-one chats.** The people in the scenario file have a private `#dm-<id>` channel that only you can see
   (needs `OWNER_ID`). Only they answer there, no name needed. Discord has no channel icons, so each DM opens with a
   profile card showing their avatar, and their messages use it too. Unprompted whispers arrive in the whisperer's own DM
   for gossip, worries and warnings. Turn off with `dm_channels: false`: people then whisper in one shared private
   `#backchannel` instead (`backchannel: false` for neither). A `#backchannel` left in Discord from before can be deleted
   (Discord allows 50 channels per category).
+- **Private chats with anyone else are up to you.** New hires and people on a team don't get one by themselves. Open it with `/dm person` (`!dm Mei` on
+  Matrix), with *Open a private chat* on their page in Employees on the office PC, or in Element by simply starting a chat with them. It stays until you
+  close it: `/closechannel Mei`, or leave the chat in Element. Without one you can still mail them or talk to them in a channel.
 - **Teams: the people below your supervisors.** Give a manager `team_size: 14` (and optionally `team_about:`) in the yaml and
-  they lead a team. The first time the company runs, the model invents `team_named` (default 3) of those people once, with
+  they lead a team. Everyone on it is a **full employee** (`team_agents: true`, the default): with a name and personality, mail, a memory and a calendar,
+  and you can review, promote, raise or fire them like anyone else. The model invents them four at a time during work hours (one cheap call each time), so a
+  large team fills up over the first minutes. People who already had a name keep it, with their face and pay. They start something by themselves about a third as
+  often as the others, know their own work and not the company's finances, and only get a review or pay talk if you ask HR. They don't count toward `max_staff`.
+  If their supervisor leaves, they move to whoever takes over, or to you. On Discord a category holds 50 channels, DMs included.
+- **Lighter teams** (`team_agents: false`). The first time the company runs, the model invents `team_named` (default 3) of those people once, with
   a name, role and personality, and they are saved; the rest are headcount the manager knows about but you never meet.
   Now and then (`team_chance`, at most one per `team_gap_minutes`) a manager and one to three of their people have a short
   exchange in the manager's channel (not in a `managers_only` one; a problem, a question, a small win, a disagreement, banter), written in one cheap
@@ -299,6 +318,13 @@ words come from the conversation; Claude is told to keep the company's and peopl
   mid-way, and it counts toward the same streak and daily caps as everything else. Turn off with `teams_enabled: false`.
 - **Agents talk to each other.** They address colleagues with `@Handle` and the colleague usually answers
   (at most 2 replies in a row).
+- **They message each other in private.** Ask someone in their DM to ask or tell a colleague something ("check with Vera if there is budget") and they
+  really do it: the colleague is messaged out of sight, answers from what they know, and you get the answer back within a minute or two
+  (one extra call to the main model for the question and one for the report). If the colleague is in a meeting or out, you hear that. Nobody tags people in a DM they can't read.
+- **They also talk among themselves.** During work hours two colleagues have a private talk now and then: sorting something out, a disagreement,
+  gossip. You don't see it, but both remember what they took from it and it shows in what they say later. Settings: `private_talk_chance` (0.12 per tick),
+  `private_talk_gap_minutes` (20), `max_private_talks_per_day` (15, one cheap call each), `private_talks_enabled`. The Debug window shows
+  every private talk; that is a spoiler.
 - **Not always available.** Sometimes someone says "give me a few minutes" and comes back later with the answer.
 - **Memory.** After you speak, a cheap model files notes worth remembering (decisions, promises, opinions of
   people). Characters use them later. `/memory <person>` shows what someone has in mind, with numbers
@@ -382,6 +408,13 @@ shows in the chat). Turn it off with `calendar_enabled: false`.
   until when, and if you address them anyway they answer in a few words from their phone ("in a meeting, back after"). When it ends they
   sometimes say something about it (`meeting_recap_chance`). `/calendar [person]` lists what is on; `/meeting person when title` books
   one yourself ("now", "15:00-16:00", "tomorrow 09:30-10:30", "in 20 minutes"), and that one is really held (see below).
+- **Ask, and it is added.** Ask someone to put something on the calendar and they do it in that same message, up to 60 days ahead, also for a
+  colleague. If a time can't be read they tell you, instead of it silently not happening. Ask *everyone* to add their appointments ("can you all fill
+  in your calendars?") and one model call works out what each person has coming up, from the chat, their memories, promises and job; code
+  books it (at most 3 each) and somebody reports back when it is really in there.
+- **A shared appointment is one entry.** Someone who adds what a colleague already has on the calendar (same day, about the same time, same
+  subject) is put on that entry. If they had another time in mind it stays where it was, and they say so. Meetings that are really held are never merged.
+- **Deadlines and tentative days** are on the calendar without anyone being away for them. Without a clock time they are shown at the top of the day.
 - **Everyone's calendar counts.** People see when their colleagues and you are busy in the coming days (the times, not what it is about), so
   they can plan around it or tell you who is free. When they pick a time that clashes anyway, code moves the meeting to the next time that
   suits everyone, within work hours and at most a week ahead, and they say so. A time **you** set stays as it is; you are only told who
@@ -461,7 +494,7 @@ open proposals):
   month (the first month only for the days that are left). It shows in the *Changes* sheet. Without it, salaries are only tracked.
 
 Hires, firings, promotions and raises are saved in the database, so a restart keeps them (the yaml is only the starting
-roster; `--reset` starts over). A new hire gets their own `#dm-<id>` channel immediately. HR knows the exact roster,
+roster; `--reset` starts over). HR knows the exact roster,
 pay and reviews and may only discuss them with you; everyone knows their own pay. Settings: `payroll_stat`,
 `morale_stat`, `hr_chance`, `hr_gap_minutes`, `review_interval_days`, `raise_interval_days`, `max_staff`,
 `max_pending`, `severance_months`. A company without an `hr: true` person has none of this.
@@ -472,10 +505,42 @@ Nobody is hired out of thin air, neither a new colleague (`/hire`) nor people fo
 (`vacancy_days`, default 2 days). During work hours applications arrive one by one (you see "📨 New application ..." in HR's
 private channel), each invented by the model and checked by code (unique name, real channels and manager, pay in line with the
 company). When `vacancy_applicants` (default 3) have applied, or the deadline passes, HR presents a **shortlist** with one
-proposal per applicant, and says who stands out. `/approve` one and the position is filled; for a vacancy with several
+proposal per applicant, and says who stands out. `/approve` one, they get an offer (see below) and the position is filled; for a vacancy with several
 positions you approve several; the rest are then turned down automatically. Declining all of them closes the vacancy with
 nobody hired, and a vacancy without a single applicant closes by itself. At most `max_vacancies` are open at once, and open
 vacancies count toward `max_staff` and `max_team_size`. People hired onto a team become named characters.
+
+**Your yes is an offer, not a first day.** The applicant gets the offer and the contract, accepts within `offer_answer_hours` (default 4, answers
+come in during work hours) and names a first day, at most `offer_start_days` work days later (default 3) and never the same day. HR tells you.
+Until that morning they are in no channel, on no payroll and unknown to the others; then they join and are introduced.
+`/hr` lists the offers that are out. Applicants always accept, and an offer can't be withdrawn or a start date moved.
+
+### Supervisors run their own team
+
+Whoever has a team decides about it without you (`supervisors_decide: true`, the default): hiring, raises, reviews and letting people go. Dana does the paperwork.
+You still decide about everyone who is not on a team, supervisors included.
+
+- About once a work day (`supervisor_look_hours`, one call to the main model per supervisor) they look at their team and do what they think is needed; usually nothing.
+- Applicants for a team are chosen by its supervisor. If nobody fits, the search goes on. These vacancies don't count toward `max_vacancies`.
+- They can let go as many people as they like, but each one is replaced: the vacancy opens at once and stays open until somebody is found. They tell you in their DM (or Dana does, if you have none with them).
+- There is no budget limit: every salary, raise and severance really leaves the company's cash. `max_team_size` still holds, and one raise is 20% at most.
+- Tell a supervisor what you want ("get two more technicians", "I'd keep Owen") in a chat or meeting. They carry it out, or disagree. They remember what was agreed and can
+  explain what they did; `/hr` lists the latest decisions.
+- People on a team no longer contact you by themselves. You can still write to any of them.
+
+### Work goes down the line
+
+Tell a supervisor what you want ("Nova, get the hot-fire back on schedule by Friday"), in a chat, a meeting or a mail. They divide it among their people, and it gets done without you.
+
+- Whoever has people reporting to them can pass their part on: from you to Vera, to Priya, to her technicians. Everyone knows their own tasks and how far they are, so you can ask.
+- Work moves along during work hours. Someone who is out makes no progress. Now and then somebody gets stuck: their supervisor helps, gives it to someone else, or takes more time.
+- What a supervisor can't solve goes up one level, and only from the top to you. If you don't answer within `project_decide_hours` (24), they decide themselves.
+- You hear about it when it is finished, late, or needs your decision: from the supervisor in their DM, or through HR if you have no DM with them. To change or stop something, just tell them.
+- Supervisors whose people have little to do start something themselves. You don't get reports about that; it is in the Debug window. How people do their work counts when their supervisor reviews them.
+- `/tasks` (`!tasks`) shows what is running. On the office PC the *Company tree* shows it per person, and *Work* in the Debug window per instruction.
+- Cost: one call to the main model to divide something, then one cheap call per supervisor with running work every `task_update_hours` (3 work hours). Settings: `max_tasks` (12 at the same time),
+  `task_talk_chance` (0.3: how often somebody mentions news about their work in a channel), `tasks_enabled`.
+- Something big with a customer or a budget is a *project*; someone without people of their own just promises to do it.
 
 ### Interviews
 
@@ -494,10 +559,10 @@ a channel of its own (on Discord: a thread in HR's private channel). Write there
 
 Teams (see *What makes it feel alive*) are part of the payroll: each person on a team costs `team_salary` per year
 (set on the supervisor; default 55% of the supervisor's own salary). `payroll_stat` is charged for *everyone*, the named
-characters and the headcount, and `/hr` shows the total. Every character knows the total monthly payroll, and a supervisor
+characters and everyone on the teams, and `/hr` shows the total. Every character knows the total monthly payroll, and a supervisor
 knows what their own team costs. Hiring raises it and cutting lowers it; a cut pays severance (`severance_months`) and costs a
 little morale (more for bigger cuts). If you let a supervisor go, their team moves to that supervisor's own manager, or else to
-their best-paid direct report, and keeps its pay; with nobody to take over, the team goes too and gets severance. The proposal
+their best-paid direct report, and keeps its pay; with nobody to take over they report to you (with `team_agents: false`: the team goes too and gets severance). The proposal
 says which. Firing and hiring always go through HR as proposals you approve, in HR's private channel or
 with `/approve`. Tune with `max_team_size` (headcount per team).
 

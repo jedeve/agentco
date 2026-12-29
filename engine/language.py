@@ -27,6 +27,7 @@ LABELS = (
     "Item", "Share %", "Note", "Total", "{name} (ESTIMATE, illustrative)",
     "Changes", "Recent changes to the company stats (REAL)", "When", "Change", "New value", "Why",
     "Hm, the file didn't come out right. Ask me again in a bit?", "Hm, the document didn't come out right. Ask me again in a bit?",
+    "I'll message {name} in private.",
     *DAYS, *MONTHS,
 )
 Translate = Callable[..., str]

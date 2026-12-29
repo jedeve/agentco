@@ -10,6 +10,7 @@ from pathlib import Path
 import yaml
 
 PLAYER = "player"
+STAFF_SHARE = 0.3  # how often someone on a team starts something by themselves, compared with the others
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 
@@ -34,6 +35,7 @@ class Agent:
     team_size: int = 0  # people on this person's team below them (see engine/teams.py); 0 = no team
     team_salary: float = 0.0  # yearly pay of one team member (everyone on the team costs this); 0 = 55% of this person's salary
     team_about: str = ""  # optional: what the team does, to help the model invent fitting people
+    staff: bool = False  # someone on a supervisor's team (engine/teams.py): a full employee, but speaks up less by themselves
     rank: int = 1  # 1 = reports directly to the player; computed on load
 
     @property
@@ -134,6 +136,11 @@ class Settings:
     cold_chatter_chance: float = 0.1  # relative chance to start talking in a channel that has been silent for hours
     quiet_gap_minutes: tuple[float, float] = (15.0, 120.0)  # work hours: the longest silence, picked at random in between; also when you are away. (0, 0) = off
     pass_backoff_minutes: tuple[float, float] = (8.0, 25.0)  # after nobody had anything to say in a channel
+    # colleagues talking to each other in private, out of your sight (engine/private.py)
+    private_talks_enabled: bool = True  # needs memory_enabled: what they remember of it is all that comes out
+    private_talk_chance: float = 0.12  # per scheduler tick, during work hours, once the gap has passed
+    private_talk_gap_minutes: float = 20
+    max_private_talks_per_day: int = 15  # one cheap model call each
     # not always instantly available
     busy_chance: float = 0.10
     callback_delay_seconds: tuple[float, float] = (90.0, 300.0)
@@ -161,7 +168,7 @@ class Settings:
     # the real world
     country: str = ""  # ISO code (NL, US, GB...). Empty: COUNTRY in .env, else derived from the timezone
     holidays_enabled: bool = True  # every company follows public holidays; set false for one that never closes
-    dm_channels: bool = True  # every person gets a private one-to-one channel (#dm-<id>) with you
+    dm_channels: bool = True  # the people in the yaml have a private one-to-one channel (#dm-<id>) with you; with others you open one yourself
     backchannel: bool = True  # without DMs: one private channel where people whisper to you (with DMs they do that in their own)
     sick_chance: float = 0.03  # per person per work day
     max_absent: int = 1
@@ -187,7 +194,7 @@ class Settings:
     hr_gap_minutes: float = 180  # minimum time between two things HR starts on their own
     review_interval_days: float = 14  # each person gets a performance review this often
     raise_interval_days: float = 60  # after this long without a raise, a person may ask about pay
-    max_staff: int = 15  # hiring stops here
+    max_staff: int = 15  # hiring stops here (people on a team count toward max_team_size instead)
     max_pending: int = 4  # open proposals waiting for your decision; HR stops suggesting beyond this
     severance_months: float = 1.0  # paid out of the payroll stat when someone is let go
     # social layer: relationships, running gags, personal arcs (engine/social.py)
@@ -201,6 +208,7 @@ class Settings:
     max_active_arcs: int = 2
     # teams: the people below your supervisors (engine/teams.py)
     teams_enabled: bool = True  # managers with `team_size` get a team that talks with them
+    team_agents: bool = True  # everyone on a team is a full employee with a DM, mail, memory and calendar; false: `team_named` lighter ones and headcount
     team_named: int = 3  # how many people per team get a name and personality (the rest are headcount)
     team_chance: float = 0.12  # per scheduler tick, during work hours: a manager and their people have a short exchange
     team_gap_minutes: float = 25  # minimum time between two such exchanges
@@ -225,10 +233,20 @@ class Settings:
     meeting_wait_minutes: float = 5  # how long they wait for you before starting without you
     meeting_room_hours: float = 24  # Matrix: a meeting's channel disappears this long after the last message in it; 0 = keep them all
     max_team_size: int = 40  # headcount limit per team
+    supervisors_decide: bool = True  # supervisors hire, let go and give raises on their own team without asking you (engine/lead.py; needs team_agents and HR)
+    supervisor_look_hours: float = 24  # about how often a supervisor looks at their team and does what is needed (one call to the main model each time)
+    # tasks: what you ask a supervisor is divided among their people (engine/tasks.py)
+    tasks_enabled: bool = True
+    task_update_hours: float = 3  # work hours between two updates of one supervisor's running work (one cheap model call each)
+    task_talk_chance: float = 0.3  # chance that somebody mentions a noteworthy update in a channel
+    max_tasks: int = 12  # orders running at the same time, their own included
     # vacancies: every hire starts as a vacancy that applicants answer over the next days (engine/vacancies.py)
     vacancy_days: float = 2.0  # how long applications stay open
     vacancy_applicants: int = 3  # applicants HR collects before presenting a shortlist
     max_vacancies: int = 3  # open at the same time
+    # offers: after your yes someone still has to accept and start (engine/offers.py)
+    offer_answer_hours: float = 4  # they answer within this time (in work hours)
+    offer_start_days: int = 3  # their first day is at most this many work days after they accept, never the same day
     # files
     sheets_enabled: bool = True  # agents can share Excel files when you ask for one
     docs_enabled: bool = True  # agents can share Word documents (memos, reports, plans) when you ask, or when they feel like it

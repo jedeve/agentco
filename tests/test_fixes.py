@@ -14,7 +14,7 @@ from engine.agenda import parse_when  # noqa: E402
 from engine.llm import THINKING_ROOM, thinking_options  # noqa: E402
 from engine.sheets import build_workbook, sanitize_sheet  # noqa: E402
 from engine.world import is_pass  # noqa: E402
-from test_hr import dec, go  # noqa: E402
+from test_hr import dec, first_day, go  # noqa: E402
 from test_vacancies import NAMED, world  # noqa: E402
 from test_world import make, run  # noqa: E402
 
@@ -44,6 +44,7 @@ class FiredSupervisorTests(unittest.TestCase):
         self.assertEqual(w.hr.vac.get(vid)["status"], "review")
         size = w.teams.size(w.s.agent("teo"))
         dec(w, w.state.pending_proposals()[0]["id"], True)
+        first_day(w)
         self.assertEqual(w.teams.size(w.s.agent("teo")), size + 1)
 
     def test_team_vacancy_closes_when_nobody_takes_over(self):

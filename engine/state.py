@@ -7,6 +7,7 @@ import sqlite3
 import time
 
 KEEP_CALLS = 500  # each holds a whole prompt, so this is a few megabytes
+KEEP_EVENTS = 4000
 
 
 class State:
@@ -101,6 +102,15 @@ class State:
                 error TEXT NOT NULL,
                 shown INTEGER NOT NULL DEFAULT 0         -- the answer was posted or mailed, so the boss could see it
             );
+            CREATE TABLE IF NOT EXISTS happened (            -- what went on in the background, in plain words, for the Debug window
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                kind TEXT NOT NULL,
+                who TEXT NOT NULL,                       -- names, or ''
+                text TEXT NOT NULL,
+                detail TEXT NOT NULL,                    -- e.g. the whole conversation
+                call INTEGER                             -- the model call it came from
+            );
             CREATE TABLE IF NOT EXISTS mails (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts REAL NOT NULL,
@@ -129,13 +139,28 @@ class State:
         for col in ("to_ids", "cc_ids", "pending"):  # databases from before mails to more than one person
             if col not in have:
                 self.db.execute(f"ALTER TABLE mails ADD COLUMN {col} TEXT")
+        have = {r["name"] for r in self.db.execute("PRAGMA table_info(calls)")}
+        for col, kind in (("gist", "TEXT"), ("idle", "INTEGER NOT NULL DEFAULT 0")):  # databases from before the calls were summed up
+            if col not in have:
+                self.db.execute(f"ALTER TABLE calls ADD COLUMN {col} {kind}")
         self.db.commit()
 
+    # --- what went on in the background --------------------------------
+    def add_happened(self, ts: float, kind: str, who: str, text: str, detail: str, call: int | None) -> None:
+        cur = self.db.execute("INSERT INTO happened(ts,kind,who,text,detail,call) VALUES(?,?,?,?,?,?)", (ts, kind, who, text, detail, call))
+        self.db.execute("DELETE FROM happened WHERE id <= ?", (cur.lastrowid - KEEP_EVENTS,))
+        self.db.commit()
+
+    def happened(self, n: int = 600) -> list[sqlite3.Row]:
+        """Newest first."""
+        return self.db.execute("SELECT * FROM happened ORDER BY id DESC LIMIT ?", (n,)).fetchall()
+
     # --- what the model was asked ---------------------------------------
-    def add_call(self, **fields) -> None:
+    def add_call(self, **fields) -> int:
         cur = self.db.execute(f"INSERT INTO calls({','.join(fields)}) VALUES({','.join('?' * len(fields))})", tuple(fields.values()))
         self.db.execute("DELETE FROM calls WHERE id <= ?", (cur.lastrowid - KEEP_CALLS,))
         self.db.commit()
+        return cur.lastrowid
 
     def call_shown(self, answer: str) -> None:
         self.db.execute("UPDATE calls SET shown=1 WHERE id=(SELECT MAX(id) FROM calls WHERE answer=? AND shown=0)", (answer,))
@@ -143,7 +168,7 @@ class State:
 
     def calls(self) -> list[sqlite3.Row]:
         """Newest first, without the long texts."""
-        return self.db.execute("SELECT id, ts, what, who, place, error, shown, substr(answer, 1, 200) AS answer, instr(answer, '[[') > 0 AS notes "
+        return self.db.execute("SELECT id, ts, what, who, place, error, shown, COALESCE(gist, substr(answer, 1, 200)) AS answer, idle, instr(answer, '[[') > 0 AS notes "
                                "FROM calls ORDER BY id DESC").fetchall()
 
     def call(self, cid: int) -> sqlite3.Row | None:

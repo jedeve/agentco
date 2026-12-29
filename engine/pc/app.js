@@ -5,6 +5,7 @@ const APPS = {
   chat: { name: "Chat", color: "#1f6f86", icon: "M4 5h16v11H11l-5 4v-4H4z" },
   mail: { name: "Mail", color: "#1c56bd", icon: "M3 6h18v13H3zM3 7l9 7 9-7" },
   employees: { name: "Employees", color: "#5b4a9c", icon: "M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM2 21v-1a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v1M16 3.5a4 4 0 0 1 0 7M18.500 14.500a6 6 0 0 1 3.500 5.500v1" },
+  tree: { name: "Company tree", color: "#1f6f86", icon: "M9 3h6v5H9zM3 16h6v5H3zM15 16h6v5h-6zM12 8v4M6 16v-4h12v4" },
   calendar: { name: "Calendar", color: "#b5432a", icon: "M4 6h16v14H4zM4 11h16M8 3v5M16 3v5" },
   files: { name: "Files", color: "#8a5a12", icon: "M3 6h7l2 2h9v11H3z" },
   company: { name: "Company", color: "#23744a", icon: "M4 20V10M10 20V4M16 20v-7M22 20H2" },
@@ -19,20 +20,23 @@ const memory = { // this browser only: which company, which windows
 let data = null;
 let company = memory.get("company", null);
 let open = memory.get("open", { mail: true, company: true });
-let order = ["chat", "company", "calendar", "mail", "employees", "files", "debug", "write"]; // back to front
+let order = ["chat", "company", "calendar", "mail", "employees", "tree", "files", "debug", "write"]; // back to front
 let folder = "in";
 let current = null; // the mail being read
 let person = null; // the employee being looked at
 let search = "";
+let branch = null, treeSearch = "", treeShow = "all"; // the person you chose in the tree, and what you look for there
+let folded = new Set(memory.get("folded", [])); // whose people are folded away
 let fileSearch = "";
 let trail = ["all"], step = 0; // the folders you went through, and where you are in them
 let chosenFile = null;
 let fileView = memory.get("file-view", "details");
 let fileSort = memory.get("file-sort", { by: "ts", down: true });
-let calls = null; // what the model was asked, newest first; only fetched while the Debug window is open
-let chosenCall = null, callText = null; // the one being looked at, and its full text
+let debug = null; // what happened, the work and the AI calls; only fetched while the Debug window is open
+let debugTab = memory.get("debug-tab", "happened");
+let debugFilter = { happened: "all", work: "all", calls: "useful", ...memory.get("debug-filter", {}) };
+let chosen = {}, callText = null; // what you are looking at on each tab, and the full text of an AI call
 let callSearch = "";
-let callsHidden = memory.get("calls-hidden", true); // only what you never saw
 let draft = null; // { reply_to, to, subject, body }
 let newest = 0;
 const drawn = {}; // what each part last showed, so typing, focus and scrolling survive a refresh
@@ -100,10 +104,10 @@ function refresh() { // one at a time; a request during a refresh makes it run o
 }
 async function load() {
   const asked = company;
-  let got, gotCalls = null;
+  let got, gotDebug = null;
   try {
     got = await call("/api/state");
-    if (open.debug) gotCalls = (await call("/api/debug")).calls;
+    if (open.debug) gotDebug = await call("/api/debug");
   } catch (e) {
     if (e.status === 404 && company) { company = null; memory.set("company", null); again = true; return; } // that company is gone
     throw e;
@@ -116,16 +120,18 @@ async function load() {
   }
   newest = top;
   data = got;
-  calls = gotCalls;
+  debug = gotDebug;
   $("login").hidden = true;
   $("desktop").hidden = false;
   draw();
 }
 function showLogin() {
-  data = calls = chosenCall = callText = null;
+  data = debug = callText = null;
+  chosen = {};
   draft = null;
   open.write = false;
   $("desktop").hidden = true;
+  closeEntry();
   $("windows").replaceChildren(); // nothing of the company stays on the page
   for (const key of Object.keys(drawn)) delete drawn[key];
   $("login").hidden = false;
@@ -264,7 +270,7 @@ function draw() {
     if (!open[id]) { $("w-" + id)?.remove(); delete drawn[id]; delete drawn[id + "-read"]; continue; }
     if (!$("w-" + id)) { $("windows").append(makeWindow(id)); front(order.at(-1)); }
     const body = $("w-" + id).querySelector(".content");
-    ({ chat: drawChat, mail: drawMail, employees: drawEmployees, company: drawCompany, calendar: drawCalendar, files: drawFiles, debug: drawDebug, write: drawWrite })[id](body);
+    ({ chat: drawChat, mail: drawMail, employees: drawEmployees, tree: drawTree, company: drawCompany, calendar: drawCalendar, files: drawFiles, debug: drawDebug, write: drawWrite })[id](body);
   }
   if (open.mail) $("w-mail").querySelector("h2").textContent = unread ? `Mail, ${unread} unread` : "Mail";
   if (changed("tasks", [open, unread, data.chat])) {
@@ -303,8 +309,9 @@ function switchTo(key) {
   company = key;
   memory.set("company", key);
   current = null;
-  person = null;
-  calls = chosenCall = callText = null;
+  person = branch = null;
+  debug = callText = null;
+  chosen = {};
   draft = null;
   open.write = false;
   goTo("all", true);
@@ -470,7 +477,8 @@ function profile(p) {
   ].filter(([, value]) => value);
   return [
     el("div", { class: "from" }, face(p.name), el("div", {}, el("h3", {}, p.name), el("small", {}, p.role))),
-    p.mail && el("p", {}, el("button", { class: "primary", onclick: () => write({ to: [{ id: p.id, name: p.name }], cc: [], subject: "", body: "" }) }, "Write mail")),
+    p.mail && el("p", {}, el("button", { class: "primary", onclick: () => write({ to: [{ id: p.id, name: p.name }], cc: [], subject: "", body: "" }) }, "Write mail"),
+      p.dm === false && el("button", { class: "plain", onclick: () => attempt(async () => { const { text } = await call("/api/dm", { person: p.id }); await refresh(); toast(text); }) }, "Open a private chat")),
     el("dl", {}, ...facts.flatMap(([name, value]) => [el("dt", {}, name), el("dd", {}, value)])),
     ...(p.proposals || []).map((summary) => el("div", { class: "ask" }, el("strong", {}, summary), el("span", {}, "Waiting for your answer. Reply to HR by mail."))),
     p.reviews && el("h4", {}, "Performance reviews"),
@@ -481,6 +489,118 @@ function profile(p) {
 }
 function show(id) {
   person = id;
+  draw();
+}
+
+// --- the company tree: who works for whom, and on what
+const TREE_SHOW = { all: "Everyone", busy: "Who has work", trouble: "Stuck, late or waiting for you", out: "Who is out" };
+const isStuck = (p) => p.work.some((x) => x.status === "stuck");
+const waitsForYou = (p) => p.work.some((x) => x.status === "waiting");
+const isLate = (p) => p.work.some((x) => x.late);
+function treeTags(p) {
+  return [waitsForYou(p) && ["Waits for you", "#a5301b"], isStuck(p) && ["Stuck", "#b04a12"], isLate(p) && ["Late", "#8a5a12"], p.out && [`Out until ${p.out}`, "#52606f"]].filter(Boolean).map(tag);
+}
+function drawTree(body) {
+  if (!body.firstChild) {
+    const show = el("select", { id: "tree-show", "aria-label": "Who to show", onchange: () => { treeShow = show.value; draw(); } }, ...Object.entries(TREE_SHOW).map(([value, name]) => el("option", { value }, name)));
+    show.value = treeShow;
+    body.append(
+      el("div", { class: "tools" },
+        el("button", { class: "plain back", onclick: () => pickBranch(null) }, "Back"),
+        el("input", { id: "tree-search", type: "search", placeholder: "Search a person, role or work", "aria-label": "Search the tree", value: treeSearch, oninput: (e) => { treeSearch = e.target.value; draw(); } }),
+        show,
+        el("button", { class: "plain", id: "tree-fold", onclick: foldAll })),
+      el("div", { class: "split", id: "tree" },
+        el("div", { class: "side" }, el("p", { class: "count", id: "tree-count" }), el("div", { class: "list", id: "tree-list" })),
+        el("article", { class: "read", id: "tree-read" })));
+    delete drawn.tree;
+    delete drawn["tree-read"];
+  }
+  const people = data.tree.filter((p) => p.id), top = data.tree.find((p) => !p.id);
+  if (branch && !people.some((p) => p.id === branch)) branch = null;
+  $("tree").classList.toggle("reading", !!branch);
+  const words = treeSearch.trim().toLowerCase();
+  if (changed("tree", [data.tree, branch, words, treeShow, [...folded]])) {
+    const below = (id) => people.filter((p) => p.up === id);
+    const everyone = (p, seen = new Set()) => (seen.has(p.id) ? [] : (seen.add(p.id), [p, ...below(p.id).flatMap((x) => everyone(x, seen))]));
+    const fits = (p) => ({ all: true, busy: p.work.length > 0, trouble: isStuck(p) || waitsForYou(p) || isLate(p), out: !!p.out })[treeShow]
+      && `${p.name} ${p.role} ${p.work.map((x) => x.title).join(" ")}`.toLowerCase().includes(words);
+    const looking = words || treeShow !== "all";
+    const many = (n, one, more) => `${n} ${n === 1 ? one : more}`;
+    const node = (p) => {
+      const under = below(p.id), all = everyone(p).slice(1);
+      if (looking && !fits(p) && !all.some(fits)) return null; // whoever leads to a match stays, or you can't see where it belongs
+      const shut = !looking && folded.has(p.id);
+      const inside = shut && [many(all.length, "person", "people"), all.some(isStuck) && many(all.filter(isStuck).length, "stuck", "stuck"), all.some((x) => x.out) && many(all.filter((x) => x.out).length, "out", "out")].filter(Boolean).join(", ");
+      const kids = [...under.map(node), ...(looking ? [] : [...p.coming.map(soon), p.unnamed > 0 && soon(`${many(p.unnamed, "more person", "more people")}, not introduced yet`)])].filter(Boolean);
+      const hasKids = under.length > 0 || p.coming.length > 0 || p.unnamed > 0;
+      return el("li", {},
+        el("div", { class: "leaf" + (looking && !fits(p) ? " dim" : "") },
+          hasKids && !looking ? el("button", { class: "fold", "data-fold": p.id, "aria-expanded": String(!shut), "aria-label": `${shut ? "Show" : "Hide"} the people of ${p.name}`, onclick: () => fold(p.id) }, icon(shut ? "M9 6l6 6-6 6" : "M6 9l6 6 6-6", 18)) : el("span", { class: "fold" }),
+          el("button", { class: "item", "data-branch": p.id, "aria-current": String(p.id === branch), onclick: () => pickBranch(p.id) },
+            face(p.name),
+            el("div", {}, el("div", { class: "who" }, el("strong", {}, p.name), ...treeTags(p)), el("div", { class: "sub" }, p.role),
+              ...p.work.slice(0, 2).map((x) => el("div", { class: "doing" }, el("span", {}, x.title), el("span", {}, `${x.progress}%`))),
+              p.work.length > 2 && el("div", { class: "sub" }, `and ${p.work.length - 2} more`),
+              inside && el("div", { class: "sub" }, inside)))),
+        !shut && kids.length > 0 && el("ul", {}, ...kids));
+    };
+    const soon = (text) => el("li", {}, el("div", { class: "leaf soon" }, el("span", { class: "fold" }), text));
+    const roots = [...below(null).map(node), ...(looking ? [] : top.coming.map(soon))].filter(Boolean);
+    const list = $("tree-list"), scroll = list.scrollTop, at = document.activeElement?.dataset;
+    const [focused, foldedHere] = [at?.branch, at?.fold];
+    const n = (test) => people.filter(test).length;
+    $("tree-count").textContent = [many(people.length, "person", "people"), `${n((p) => p.work.length)} with work`, `${n(isStuck)} stuck`, `${n((p) => p.out)} out`].join(", ");
+    $("tree-fold").textContent = folded.size ? "Unfold all" : "Fold all";
+    $("tree-fold").disabled = !!looking;
+    list.replaceChildren(roots.length ? el("ul", { class: "company" }, el("li", {}, el("div", { class: "leaf you" }, el("span", { class: "fold" }), face(data.boss), el("div", {}, el("strong", {}, "You"), el("div", { class: "sub" }, data.boss))), el("ul", {}, ...roots)))
+      : el("p", { class: "empty" }, words ? "Nobody matches that." : { busy: "Nobody has work right now. Tell a supervisor what you want done.", trouble: "Nothing is stuck, late or waiting for you.", out: "Everyone is in." }[treeShow] || "Nobody works here."));
+    list.scrollTop = scroll;
+    if (focused) list.querySelector(`[data-branch="${focused}"]`)?.focus();
+    if (foldedHere) list.querySelector(`[data-fold="${foldedHere}"]`)?.focus();
+  }
+  const p = people.find((x) => x.id === branch);
+  if (changed("tree-read", [p, p && people.filter((x) => x.up === p.id)])) {
+    const read = $("tree-read"), scroll = read.dataset.id === String(branch) ? read.scrollTop : 0;
+    read.replaceChildren(...(p ? readBranch(p, people) : [el("p", { class: "hint" }, "Choose someone to see what they are working on.")]));
+    read.dataset.id = String(branch);
+    read.scrollTop = scroll;
+  }
+}
+function readBranch(p, people) {
+  const up = people.find((x) => x.id === p.up), under = people.filter((x) => x.up === p.id), file = data.employees.find((x) => x.id === p.id);
+  const link = (x) => el("button", { class: "link", onclick: () => pickBranch(x.id) }, x.name);
+  return [
+    el("div", { class: "from" }, face(p.name), el("div", {}, el("h3", {}, p.name), el("small", {}, p.role))),
+    treeTags(p).length > 0 && el("div", { class: "marks" }, ...treeTags(p)),
+    el("dl", {}, el("dt", {}, "Works for"), el("dd", {}, up ? link(up) : "You"),
+      under.length > 0 && [el("dt", {}, "Their people"), el("dd", { class: "links" }, ...under.map(link))],
+      p.coming.length > 0 && [el("dt", {}, "Coming"), el("dd", {}, ...p.coming.map((x) => el("div", {}, x)))]),
+    el("h4", {}, "Working on"),
+    p.work.length ? el("div", { class: "tree" }, ...p.work.map((x) => el("div", { class: "task" },
+      el("div", { class: "marks" }, el("div", {}, el("strong", {}, x.title), el("small", {}, [x.kind === "project" ? `Project for ${x.by}` : x.own ? "Their own idea" : `For ${x.by}`, until(x)].join(". "))), tag(STATES[x.status])),
+      bar(x),
+      x.problem && el("p", { class: "problem" }, (x.status === "waiting" ? "Your decision: " : "Stuck on: ") + x.problem),
+      x.last && !(x.problem && x.last.includes(x.problem)) && el("p", {}, x.last),
+      x.shared && el("p", { class: "hint" }, "Divided among several people."))))
+      : el("p", { class: "hint" }, "Nothing that is being kept track of right now."),
+    el("p", { class: "buttons" },
+      file?.mail && el("button", { class: "primary", onclick: () => write({ to: [{ id: p.id, name: p.name }], cc: [], subject: "", body: "" }) }, "Write mail"),
+      file && el("button", { class: "plain", onclick: () => { person = p.id; setOpen("employees", true); } }, "Show in Employees")),
+  ].filter(Boolean);
+}
+function pickBranch(id) {
+  branch = id;
+  draw();
+}
+function fold(id) {
+  if (!folded.delete(id)) folded.add(id);
+  memory.set("folded", [...folded]);
+  draw();
+}
+function foldAll() {
+  folded = folded.size ? new Set() : new Set(data.tree.filter((p) => data.tree.some((x) => x.id && x.up === p.id)).map((p) => p.id).filter(Boolean));
+  memory.set("folded", [...folded]);
   draw();
 }
 
@@ -699,67 +819,176 @@ function drawFileInfo() { // the bar at the bottom: what is selected, or how muc
   ].filter(Boolean) : [el("span", {}, `${count} ${count === 1 ? "item" : "items"}`)]));
 }
 
-// --- debug: everything the model was asked and what it said, also what never reached you
+// --- debug: what went on in the background, the work that is running, and everything the AI was asked
+const TABS = { happened: "What happened", work: "Work", calls: "AI calls" };
+const KINDS = { task: ["Work", "#1c56bd"], team: ["Team decisions", "#7a3fa0"], talk: ["Private talks", "#a3336b"], hiring: ["Hiring", "#23744a"], people: ["People", "#2b6f77"], project: ["Projects", "#8a5a00"],
+  meeting: ["Meetings", "#4a5bb0"], promise: ["Promises", "#5c6b1e"], story: ["Stories and events", "#a34a22"], money: ["Money", "#52606f"], error: ["Problems", "#a5301b"] };
+const STATES = { new: ["To be divided", "#52606f"], active: ["Going well", "#1c56bd"], stuck: ["Stuck", "#b04a12"], waiting: ["Waits for you", "#a5301b"], done: ["Finished", "#23744a"], dropped: ["Stopped", "#52606f"] };
+const tag = ([name, color]) => el("span", { class: "tag", color }, name);
+const longDay = (ts) => (day(ts) === day(data.now) ? "Today" : day(ts) === day(data.now - 86400) ? "Yesterday" : format(ts, { weekday: "long", day: "numeric", month: "long" }));
+
 function drawDebug(body) {
   if (!body.firstChild) {
-    const which = el("select", { id: "call-which", "aria-label": "What to show", onchange: () => { callsHidden = which.value === "hidden"; memory.set("calls-hidden", callsHidden); draw(); } },
-      el("option", { value: "hidden" }, "Behind the scenes"), el("option", { value: "all" }, "Everything"));
-    which.value = callsHidden ? "hidden" : "all";
+    const which = el("select", { id: "call-which", "aria-label": "What to show", onchange: () => { debugFilter[debugTab] = which.value; memory.set("debug-filter", debugFilter); draw(); } });
     body.append(
       el("div", { class: "tools" },
-        el("button", { class: "plain back", onclick: () => pickCall(null) }, "Back"),
-        el("input", { id: "call-search", type: "search", placeholder: "Search person, channel or answer", "aria-label": "Search", value: callSearch, oninput: (e) => { callSearch = e.target.value; draw(); } }),
+        el("button", { class: "plain back", onclick: () => pickDebug(null) }, "Back"),
+        el("div", { class: "switch", id: "debug-tabs" }, ...Object.entries(TABS).map(([id, name]) => el("button", { "data-tab": id, onclick: () => showTab(id) }, name))),
+        el("input", { id: "call-search", type: "search", placeholder: "Search a person or word", "aria-label": "Search", value: callSearch, oninput: (e) => { callSearch = e.target.value; draw(); } }),
         which),
       el("div", { class: "split", id: "calls" },
         el("div", { class: "side" }, el("p", { class: "count", id: "call-count" }), el("div", { class: "list", id: "call-list" })),
         el("article", { class: "read", id: "call-read" })));
-    delete drawn.debug;
-    delete drawn["debug-read"];
+    for (const key of ["debug", "debug-read", "debug-tab"]) delete drawn[key];
   }
-  const words = callSearch.trim().toLowerCase();
-  const found = (calls || []).filter((c) => (!callsHidden || c.hidden) && `${c.who} ${c.what} ${c.place} ${c.answer} ${c.error}`.toLowerCase().includes(words));
-  $("calls").classList.toggle("reading", !!chosenCall);
-  if (changed("debug", [calls === null, chosenCall, day(data.now), found])) {
+  if (changed("debug-tab", debugTab)) {
+    for (const b of $("debug-tabs").children) b.setAttribute("aria-pressed", String(b.dataset.tab === debugTab));
+    const options = { happened: [["all", "Everything"], ...Object.entries(KINDS).map(([id, [name]]) => [id, name])], work: [["all", "Running and finished"], ["open", "Running"], ["stuck", "Stuck or waiting"]],
+      calls: [["useful", "Without the empty ones"], ["hidden", "Only what you never saw"], ["failed", "Only failed ones"], ["all", "Everything"]] }[debugTab];
+    $("call-which").replaceChildren(...options.map(([value, name]) => el("option", { value }, name)));
+    $("call-which").value = debugFilter[debugTab];
+  }
+  $("calls").classList.toggle("reading", !!chosen[debugTab]);
+  const words = callSearch.trim().toLowerCase(), filter = debugFilter[debugTab], id = chosen[debugTab];
+  const [found, nothing] = !debug ? [[], "Loading"] : { happened: happenings, work: orders, calls: aiCalls }[debugTab](filter, (text) => text.toLowerCase().includes(words));
+  if (changed("debug", [debugTab, !debug, id, day(data.now), found, debug?.used])) {
+    const list = $("call-list"), scroll = list.dataset.tab === debugTab ? list.scrollTop : 0;
     const focused = document.activeElement?.dataset?.call;
-    const list = $("call-list"), scroll = list.scrollTop;
-    $("call-count").textContent = calls ? `${found.length} ${found.length === 1 ? "item" : "items"}` : "";
-    list.replaceChildren(...(found.length ? found.map((c) => el("button", { class: "item", "data-call": c.id, "aria-current": String(c.id === chosenCall), onclick: () => pickCall(c.id) },
-      el("div", {}, el("div", { class: "top" }, el("span", {}, c.who || "The office"), el("time", {}, shortTime(c.ts))),
-        el("div", { class: "sub" }, [c.what, c.place].filter(Boolean).join(", ")),
-        el("div", { class: "sub said" + (c.error ? " failed" : "") }, c.error || c.answer)))) :
-      [el("p", { class: "empty" }, !calls ? "Loading" : calls.length ? "Nothing matches." : "Nothing yet. Everything the AI is asked from now on appears here.")]));
+    $("call-count").textContent = debug ? `${found.length} ${found.length === 1 ? "item" : "items"}. ${number(debug.used)} of ${number(debug.limit)} AI calls used today.` : "";
+    let last = null;
+    list.replaceChildren(...(found.length ? found.flatMap((x) => {
+      const heading = debugTab !== "work" && longDay(x.ts) !== last && el("h3", { class: "day" }, last = longDay(x.ts));
+      return [heading, el("button", { class: "item", "data-call": x.id, "aria-current": String(x.id === id), onclick: () => pickDebug(x.id) }, { happened: happenedRow, work: orderRow, calls: callRow }[debugTab](x))].filter(Boolean);
+    }) : [el("p", { class: "empty" }, nothing)]));
+    list.dataset.tab = debugTab;
     list.scrollTop = scroll;
     if (focused) list.querySelector(`[data-call="${focused}"]`)?.focus();
   }
-  const row = (calls || []).find((c) => c.id === chosenCall);
-  if (changed("debug-read", [chosenCall, callText?.id, row?.shown])) {
-    $("call-read").replaceChildren(...(callText ? readCall(callText, row?.shown ?? callText.shown) : [el("p", { class: "hint" }, chosenCall ? "Loading" : "Choose something to see what was asked and what came back.")]));
-    $("call-read").scrollTop = 0;
+  const all = debug && { happened: debug.happened, work: debug.tasks, calls: debug.calls }[debugTab];
+  const row = all?.find((x) => x.id === id);
+  if (changed("debug-read", [debugTab, id, debugTab === "calls" ? [callText?.id, row?.shown] : row])) {
+    const read = $("call-read"), same = read.dataset.of === debugTab + id, scroll = same ? read.scrollTop : 0;
+    const hint = { happened: "Choose something to read all of it.", work: "Choose a piece of work to see who does what.", calls: "Choose something to see what was asked and what came back." }[debugTab];
+    read.replaceChildren(...(debugTab === "calls" ? (callText ? readCall(callText, row?.shown ?? callText.shown) : [el("p", { class: "hint" }, id ? "Loading" : hint)])
+      : row ? { happened: readHappened, work: readOrder }[debugTab](row) : [el("p", { class: "hint" }, hint)]));
+    read.dataset.of = debugTab + id;
+    read.scrollTop = scroll;
   }
 }
-function readCall(c, shown) {
-  let answer = c.answer;
-  try { answer = JSON.stringify(JSON.parse(answer.replace(/^\s*```(?:json)?|```\s*$/g, "")), null, 2); } catch { /* ordinary text */ }
-  const seen = shown ? (c.answer.includes("[[") ? "You saw this, without the notes between [[ ]]." : "You saw this.") : "You did not see this.";
-  return [
-    el("h3", {}, c.what),
-    el("p", { class: "hint" }, [c.who, c.place, longTime(c.ts), `${c.seconds.toFixed(1)} seconds`, c.model].filter(Boolean).join(", ") + ". " + seen),
-    c.error && el("p", { class: "failed" }, c.error),
-    answer && el("h4", {}, "What the AI answered"),
-    answer && el("div", { class: "raw" }, answer),
-    el("details", {}, el("summary", {}, "What it was asked"), el("div", { class: "raw" }, c.prompt)),
-    el("details", {}, el("summary", {}, "Who it had to be, and the rules"), el("div", { class: "raw" }, c.system)),
-  ].filter(Boolean);
+function showTab(tab, id = undefined) {
+  debugTab = tab;
+  memory.set("debug-tab", tab);
+  if (id !== undefined) pickDebug(id); else draw();
 }
-async function pickCall(id) {
-  chosenCall = id;
+async function pickDebug(id) {
+  chosen[debugTab] = id;
+  if (debugTab !== "calls") return draw();
   callText = null;
   draw();
   if (!id) return;
   const got = await attempt(() => call(`/api/debug/${id}`));
-  if (chosenCall !== id) return; // you chose another one meanwhile
-  if (got) callText = got; else chosenCall = null;
+  if (chosen.calls !== id) return; // you chose another one meanwhile
+  if (got) callText = got; else chosen.calls = null;
   if (data) draw();
+}
+
+// what happened
+function happenings(filter, has) {
+  return [debug.happened.filter((x) => (filter === "all" || x.kind === filter) && has(`${x.who} ${x.text} ${x.detail}`)),
+    debug.happened.length ? "Nothing matches." : "Nothing yet. What goes on in the background from now on appears here."];
+}
+const happenedRow = (x) => el("div", {}, el("div", { class: "top" }, tag(KINDS[x.kind] || [x.kind, "#52606f"]), el("time", {}, clock(x.ts))), el("div", { class: "lines" }, x.text));
+// "Name: what they said" becomes a conversation
+const talk = (text) => el("div", { class: "talk" }, ...text.split("\n").map((line) => {
+  const said = /^([^:.!?]{2,60}): (.+)$/.exec(line);
+  return line && (said ? el("p", {}, el("strong", {}, said[1]), el("span", {}, said[2])) : el("p", {}, line));
+}).filter(Boolean));
+function readHappened(x) {
+  return [
+    el("div", { class: "marks" }, tag(KINDS[x.kind] || [x.kind, "#52606f"]), el("span", { class: "hint" }, longTime(x.ts))),
+    el("p", { class: "lead" }, x.text),
+    x.who && el("p", { class: "hint" }, `Who: ${x.who}`),
+    x.detail && talk(x.detail),
+    debug.calls.some((c) => c.id === x.call) && el("button", { class: "plain", onclick: () => showTab("calls", x.call) }, "Show the AI call behind this"),
+  ].filter(Boolean);
+}
+
+// work: what was asked, and who does which part
+const everyTask = (t) => [t, ...t.tasks.flatMap(everyTask)];
+function orders(filter, has) {
+  const running = (t) => !["done", "dropped"].includes(t.status);
+  return [debug.tasks.filter((t) => (filter === "all" || running(t) && (filter === "open" || everyTask(t).some((x) => ["stuck", "waiting"].includes(x.status)))) && has(everyTask(t).map((x) => `${x.owner} ${x.title} ${x.about}`).join(" "))),
+    debug.tasks.length ? "Nothing matches." : "No work yet. Tell a supervisor what you want done, for example \u201cNova, get the hot-fire back on schedule\u201d. They divide it among their people and you can follow it here."];
+}
+const bar = (t) => el("progress", { max: 100, value: Math.round(t.progress), "aria-label": `${Math.round(t.progress)} percent done` });
+const troubled = (t) => t.status === "active" && everyTask(t).some((x) => x.status === "stuck");
+const stateOf = (t) => (troubled(t) ? ["Someone is stuck", STATES.stuck[1]] : STATES[t.status]);
+const until = (t) => (t.ended ? `${t.status === "done" ? "Finished" : "Stopped"} ${longDay(t.ended).replace(/^[TY]/, (c) => c.toLowerCase())}` : t.due ? `Due ${format(t.due, { weekday: "short", day: "numeric", month: "short" })}` : "No date yet") + (t.late ? ", late" : "");
+const orderRow = (t) => el("div", {}, el("div", { class: "top" }, tag(stateOf(t)), el("time", { class: t.late ? "failed" : "" }, until(t))), el("div", { class: "lines" }, t.title), el("div", { class: "sub" }, t.owner), bar(t));
+function readOrder(t) {
+  return [
+    el("div", { class: "marks" }, tag(stateOf(t)), el("span", { class: t.late ? "failed" : "hint" }, until(t))),
+    el("h3", {}, t.title),
+    el("p", {}, t.about),
+    el("p", { class: "hint" }, `${t.own ? `${t.owner} started this` : `${t.by} asked ${t.owner} for this`} on ${longTime(t.created)}. ${Math.round(t.progress)}% done.`),
+    ...taskNotes(t),
+    el("h4", {}, "Who does what"),
+    t.tasks.length ? el("div", { class: "tree" }, ...t.tasks.map(taskCard)) : el("p", { class: "hint" }, t.status === "new" ? `${t.owner} still has to divide this among their people.` : `${t.owner} does this alone.`),
+  ].flat();
+}
+const taskNotes = (t) => [
+  t.problem && el("p", { class: "problem" }, (t.status === "waiting" ? "They need your decision: " : "Stuck on: ") + t.problem),
+  t.wishes.length > 0 && el("p", { class: "hint" }, "Decided: " + t.wishes.join(" ")),
+  t.log.length > 0 && el("details", {}, el("summary", {}, `Everything that happened (${t.log.length})`), el("ul", { class: "log" }, ...[...t.log].reverse().map((x) => el("li", {}, el("time", {}, longDay(x.ts) + " " + clock(x.ts)), x.text)))),
+].filter(Boolean);
+function taskCard(t) {
+  return el("div", { class: "task" },
+    el("div", { class: "marks" }, face(t.owner), el("div", {}, el("strong", {}, t.title), el("small", {}, `${t.owner}. ${until(t)}`)), tag(stateOf(t))),
+    bar(t),
+    t.last && !(t.problem && t.last.includes(t.problem)) && el("p", {}, t.last),
+    ...taskNotes(t),
+    t.tasks.length > 0 && el("div", { class: "tree" }, ...t.tasks.map(taskCard)));
+}
+
+// the AI calls themselves
+function aiCalls(filter, has) {
+  const fits = { all: () => true, useful: (c) => !c.idle, hidden: (c) => c.hidden && !c.idle, failed: (c) => c.error }[filter] || (() => true);
+  return [debug.calls.filter((c) => fits(c) && has(`${c.who} ${c.what} ${c.place} ${c.answer} ${c.error}`)),
+    debug.calls.length ? "Nothing matches." : "Nothing yet. Everything the AI is asked from now on appears here."];
+}
+const callRow = (c) => el("div", {}, el("div", { class: "top" }, el("span", {}, c.who || "The office"), el("time", {}, clock(c.ts))),
+  el("div", { class: "sub" }, [c.what, c.place].filter(Boolean).join(", ")),
+  el("div", { class: "lines said" + (c.error ? " failed" : "") }, c.error || c.answer));
+// An answer in JSON, as a person would write it down
+const label = (key) => (key.charAt(0).toUpperCase() + key.slice(1)).replace(/_/g, " ");
+function readable(v) {
+  if (Array.isArray(v)) return v.length ? el("ul", { class: "values" }, ...v.map((x) => el("li", {}, readable(x)))) : el("span", { class: "said" }, "nothing");
+  if (v && typeof v === "object") {
+    const rows = Object.entries(v).filter(([, x]) => x !== "" && x !== null);
+    return rows.length ? el("dl", { class: "values" }, ...rows.flatMap(([k, x]) => [el("dt", {}, label(k)), el("dd", {}, readable(x))])) : el("span", { class: "said" }, "nothing");
+  }
+  return el("span", {}, v === true ? "yes" : v === false ? "no" : String(v));
+}
+function readCall(c, shown) {
+  let made = null;
+  try { made = JSON.parse(c.answer.replace(/^\s*```(?:json)?|```\s*$/g, "")); } catch { /* ordinary text */ }
+  if (typeof made !== "object") made = null;
+  const notes = made ? [] : [...c.answer.matchAll(/\[\[([\s\S]*?)\]\]/g)].map((m) => m[1].trim());
+  const text = c.answer.replace(/\s*\[\[[\s\S]*?\]\]/g, "").trim();
+  return [
+    el("h3", {}, c.what),
+    el("p", { class: "hint" }, [c.who, c.place, longTime(c.ts)].filter(Boolean).join(", ") + ". " + (shown ? "You saw this." : "You did not see this.")),
+    c.error && el("p", { class: "failed" }, c.error),
+    c.answer && el("h4", {}, made ? "What the AI decided" : "What they said"),
+    made ? el("div", { class: "answer" }, readable(made)) : c.answer && el("div", { class: "answer text" }, c.idle ? "Nothing: they had no reason to speak." : text || "Only a note to the app, see below."),
+    notes.length > 0 && el("h4", {}, "What the app had to do with it"),
+    notes.length > 0 && el("ul", { class: "values" }, ...notes.map((n) => { const [kind, ...rest] = n.split(":"); return el("li", {}, el("strong", {}, label(kind.trim().toLowerCase()) + ": "), rest.join(":").split("|").map((x) => x.trim()).filter(Boolean).join(", ")); })),
+    el("h4", {}, "Technical details"),
+    el("details", {}, el("summary", {}, "What it was asked"), el("div", { class: "raw" }, c.prompt)),
+    el("details", {}, el("summary", {}, "Who it had to be, and the rules"), el("div", { class: "raw" }, c.system)),
+    c.answer && el("details", {}, el("summary", {}, "The exact answer"), el("div", { class: "raw" }, c.answer)),
+    el("p", { class: "hint" }, `${c.seconds.toFixed(1)} seconds, ${c.model}`),
+  ].filter(Boolean);
 }
 
 // --- writing
@@ -893,7 +1122,7 @@ const weekNumber = (monday) => { const thursday = addDays(monday, 3); return 1 +
 
 // What falls on one day, with meetings at the same time next to each other.
 function onDay(date) {
-  const list = shownMeetings().filter((e) => isoDay(e.start) <= date && date <= isoDay(e.end - 1)).map((e) => {
+  const list = shownMeetings().filter((e) => !e.allday && isoDay(e.start) <= date && date <= isoDay(e.end - 1)).map((e) => {
     const from = isoDay(e.start) < date ? 0 : minutes(e.start);
     const to = isoDay(e.end - 1) > date ? 1440 : minutes(e.end) || 1440;
     return { e, from, to: Math.max(to, from + 30) }; // a very short one still has to be readable
@@ -913,6 +1142,65 @@ function onDay(date) {
   return list;
 }
 
+// Your own entries: a form in front of everything, for a new one or to change one.
+function closeEntry() { $("entry")?.remove(); }
+function editEntry(e, date, from = 9 * 60) {
+  closeEntry();
+  const hhmm = (m) => `${String(Math.floor(m / 60) % 24).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+  const field = (id, name, props) => el("div", {}, el("label", { for: id }, name), el("input", { id, ...props }));
+  const chosen = new Set(e ? e.ids : []);
+  const people = [...data.people].sort((a, b) => a.name.localeCompare(b.name)).map((p) => {
+    const box = el("input", { type: "checkbox", value: p.id });
+    box.checked = chosen.has(p.id);
+    return el("label", { title: p.role }, box, el("span", {}, p.name));
+  });
+  const whole = el("input", { type: "checkbox", id: "entry-allday", onchange: () => show() });
+  whole.checked = !!e?.allday;
+  const timed = e && !e.allday;
+  const times = el("div", { class: "times" },
+    field("entry-start", "From", { type: "time", value: timed ? clock(e.start) : hhmm(from) }),
+    field("entry-end", "To", { type: "time", value: timed ? clock(e.end) : hhmm(Math.min(from + 60, 1440)) }));
+  const show = () => { times.hidden = whole.checked; for (const x of times.querySelectorAll("input")) x.required = !whole.checked; };
+  const box = el("dialog", { id: "entry", "aria-labelledby": "entry-name", onclose: closeEntry }, el("form", { class: "form", onsubmit: (event) => saveEntry(event, e, people) },
+    el("h2", { id: "entry-name" }, e ? "Change entry" : "New entry"),
+    field("entry-title", "Title", { value: e ? e.title : "", maxlength: 80, required: "" }),
+    field("entry-date", "Day", { type: "date", value: e ? isoDay(e.start) : date, required: "" }),
+    el("label", { class: "tick" }, whole, "All day"),
+    times,
+    data.people.length > 0 && el("fieldset", {}, el("legend", {}, "With colleagues (optional)"), el("div", { class: "invite" }, ...people)),
+    el("p", { class: "error", id: "entry-error", role: "alert" }),
+    el("div", { class: "buttons" }, el("button", { class: "primary", id: "entry-save" }, "Save"), el("button", { class: "plain", type: "button", onclick: closeEntry }, "Cancel"))));
+  show();
+  document.body.append(box);
+  box.showModal();
+  $("entry-title").focus();
+}
+async function saveEntry(event, e, people) {
+  event.preventDefault();
+  const date = $("entry-date").value, allday = $("entry-allday").checked;
+  const entry = { title: $("entry-title").value, date, allday, start: $("entry-start").value, end: $("entry-end").value, people: people.map((x) => x.firstChild).filter((x) => x.checked).map((x) => x.value) };
+  if (e) entry.id = e.id;
+  $("entry-save").disabled = true;
+  let saved;
+  try {
+    saved = await call("/api/calendar", entry);
+  } catch (problem) {
+    if ($("entry-error")) { $("entry-error").textContent = problem.message; $("entry-save").disabled = false; }
+    return;
+  }
+  closeEntry();
+  week = Math.round((Date.parse(mondayOf(date)) - Date.parse(mondayOf(isoDay(data.now)))) / (7 * 86400000)); // where it can be seen
+  chosenEvent = saved.id;
+  if (!isShown("player")) showCalendar("player", true);
+  toast(saved.busy.length ? `Saved. Already busy at that time: ${saved.busy.join(", ")}.` : "Saved.");
+  attempt(refresh);
+}
+async function removeEntry(e) {
+  if (!confirm(`Remove "${e.title}" from the calendar?`)) return;
+  if (await attempt(() => call(`/api/calendar/${e.id}/delete`, {}))) { chosenEvent = null; await attempt(refresh); }
+}
+const mondayOf = (date) => addDays(date, -((new Date(date).getUTCDay() + 6) % 7));
+
 function turnWeek(n) {
   week = n === 0 ? 0 : week + n;
   chosenEvent = null;
@@ -926,6 +1214,7 @@ function drawCalendar(body) {
         el("button", { class: "plain", onclick: () => turnWeek(0) }, "Today"),
         el("button", { class: "plain", "aria-label": "Next week", onclick: () => turnWeek(1) }, icon("M9 5l7 7-7 7", 18)),
         el("h3", { id: "week-name", "aria-live": "polite" }),
+        data.plans && el("button", { class: "primary", id: "calendar-new", onclick: () => editEntry(null, week === 0 ? isoDay(data.now) : addDays(mondayOf(isoDay(data.now)), 7 * week)) }, "New entry"),
         el("button", { class: "plain", id: "calendar-pick", "aria-expanded": "false", onclick: () => $("calendar-pick").setAttribute("aria-expanded", String($("calendar-split").classList.toggle("picking"))) }, "Calendars")),
       el("div", { class: "split", id: "calendar-split" },
         el("div", { class: "calendars", id: "calendar-people", role: "group", "aria-label": "Whose calendars to show" }),
@@ -936,14 +1225,15 @@ function drawCalendar(body) {
   }
   drawCalendars();
   const today = isoDay(data.now);
-  const monday = addDays(today, -((new Date(today).getUTCDay() + 6) % 7) + 7 * week);
+  const monday = addDays(mondayOf(today), 7 * week);
   const days = Array.from({ length: 7 }, (_, i) => addDays(monday, i));
   if (!changed("calendar", [monday, today, clock(data.now), data.calendar, data.holidays, chosenEvent, shownCalendars(), data.people])) return;
 
   const year = dateText(days[6], { year: "numeric" });
   $("week-name").textContent = `${dateText(monday, { day: "numeric", month: "short" })} – ${dateText(days[6], { day: "numeric", month: "short" })} ${year}, week ${weekNumber(monday)}`;
   const columns = days.map((date) => {
-    const column = el("div", { class: "daycol" + (date === today ? " today" : "") + (data.holidays[date] || new Date(date).getUTCDay() % 6 === 0 ? " free" : "") });
+    const column = el("div", { class: "daycol" + (date === today ? " today" : "") + (data.holidays[date] || new Date(date).getUTCDay() % 6 === 0 ? " free" : ""),
+      onclick: (c) => { if (c.target === column && data.plans) editEntry(null, date, Math.min(47, Math.floor(c.offsetY / HOUR * 2)) * 30); } });
     for (const x of onDay(date)) {
       const block = el("button", { class: "meet" + (x.e.end <= data.now ? " past" : ""), "data-event": x.e.id, "aria-current": String(x.e.id === chosenEvent),
         title: `${clock(x.e.start)}–${clock(x.e.end)} ${x.e.title}\n${x.e.who.join(", ")}`, onclick: () => { chosenEvent = chosenEvent === x.e.id ? null : x.e.id; draw(); } },
@@ -961,7 +1251,13 @@ function drawCalendar(body) {
   });
   const hours = el("div", { class: "hours", "aria-hidden": "true" }, ...Array.from({ length: 24 }, (_, h) => el("span", {}, `${String(h).padStart(2, "0")}:00`)));
   const heads = days.map((date) => el("div", { class: "dayhead" + (date === today ? " today" : "") },
-    el("span", {}, dateText(date, { weekday: "short" })), el("b", {}, dateText(date, { day: "numeric" })), data.holidays[date] && el("small", { title: data.holidays[date] }, data.holidays[date])));
+    el("span", {}, dateText(date, { weekday: "short" })), el("b", {}, dateText(date, { day: "numeric" })), data.holidays[date] && el("small", { title: data.holidays[date] }, data.holidays[date]),
+    ...shownMeetings().filter((e) => e.allday && isoDay(e.start) === date).map((e) => {
+      const entry = el("button", { class: "allday", "data-event": e.id, "aria-current": String(e.id === chosenEvent), title: `${e.title}\n${e.who.join(", ")}`,
+        onclick: () => { chosenEvent = chosenEvent === e.id ? null : e.id; draw(); } }, e.title);
+      entry.style.setProperty("--whose", calendarColor(e.ids.find(isShown) ?? e.ids[0]));
+      return entry;
+    })));
   const view = $("weekview");
   const first = !view.firstChild;
   const scroll = view.scrollTop;
@@ -973,7 +1269,8 @@ function drawCalendar(body) {
 
   const picked = shownMeetings().find((e) => e.id === chosenEvent);
   $("picked").hidden = !picked;
-  if (picked) $("picked").replaceChildren(el("strong", {}, picked.title), ` ${longTime(picked.start)} – ${clock(picked.end)}. With ${picked.who.join(", ")}.`);
+  if (picked) $("picked").replaceChildren(el("strong", {}, picked.title), ` ${picked.allday ? dateText(isoDay(picked.start), { weekday: "long", day: "numeric", month: "long" }) : `${longTime(picked.start)} – ${clock(picked.end)}`}.` + (picked.who.join() === "You" ? "" : ` With ${picked.who.join(", ")}.`),
+    ...(picked.yours ? [el("span", { class: "buttons" }, el("button", { class: "plain", onclick: () => editEntry(picked) }, "Change"), el("button", { class: "plain", onclick: () => removeEntry(picked) }, "Remove"))] : []));
 }
 
 // --- start

@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from engine.hr import HIRE_SYSTEM  # noqa: E402
 from engine.vacancies import TEAM_SYSTEM  # noqa: E402
-from test_hr import dec, drain, go, shortlist  # noqa: E402
+from test_hr import dec, first_day, go, shortlist  # noqa: E402
 from test_world import make, run  # noqa: E402
 
 PERS = "Methodical person who distrusts gut feelings and wants every decision backed by data, which will annoy Nova."
@@ -76,6 +76,8 @@ class VacancyTests(unittest.TestCase):
         before = len(w.s.agents)
         out = dec(w, first, True)
         self.assertIn("is filled", out)
+        self.assertEqual(len(w.s.agents), before)
+        first_day(w)
         self.assertEqual(len(w.s.agents), before + 1)
         self.assertEqual(w.state.pending_proposals(), [])
         self.assertEqual(w.hr.vac.open_ones(), [])
@@ -119,6 +121,8 @@ class TeamHiringTests(unittest.TestCase):
         self.assertNotIn("filled", out1)  # two positions: one left
         out2 = dec(w, props[1]["id"], True)
         self.assertIn("is filled", out2)
+        self.assertEqual((t.size(nova), w.hr.monthly_payroll()), (14, pay0))
+        first_day(w)
         self.assertEqual(t.size(nova), 16)
         self.assertEqual(w.state.proposal(props[2]["id"])["status"], "declined")
         names = [p.name for p in t.staff_of("nova")]

@@ -314,7 +314,7 @@ class Social:
             pool = [m for m in pool if m.id not in recent] or pool
             if not pool:
                 return None
-            a = w.rng.choice(pool)
+            a = w.pick(pool)
         arc = await self.generate_arc(a)
         if arc:
             self._save_arc(arc)
@@ -346,6 +346,7 @@ class Social:
             lo, hi = arc["beats"][arc["beat"]]["delay_minutes"]
             arc["due"] = w.now() + w.rng.uniform(lo, hi) * 60
         self._save_arc(arc)  # saved first, so a crash can't replay the beat
+        w.happened("story", f"{a.name}, {arc['title']}: {beat['text']}", a.name)
         if self.s.settings.memory_enabled:
             self.state.add_memory(a.id, f"{arc['title']}: {beat['text']}", 2, w.now())
         ch = self._arc_channel(a)

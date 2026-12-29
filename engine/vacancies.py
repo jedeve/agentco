@@ -2,7 +2,7 @@
 
 Every hire (a new character, or people for a team) starts as a **vacancy**. HR opens it, applications come in one by
 one over the next days (`vacancy_days`, `vacancy_applicants`), and when enough have arrived, or the deadline passes,
-HR presents the shortlist: one proposal per applicant. Approving one fills the position; when all positions are
+HR presents the shortlist: one proposal per applicant. Approving one sends them the offer (engine/offers.py) and fills the position; when all positions are
 filled the rest are turned down. Declining all of them closes the vacancy with nobody hired.
 
 As elsewhere, the model only invents the applicants (checked by code: unique names, real channels and managers,
@@ -54,15 +54,16 @@ class Vacancies:
     # --- opening -----------------------------------------------------------------------------
     def open(self, kind: str, role: str, manager: Agent | None = None, count: int = 1) -> tuple[dict | None, str]:
         st = self.s.settings
-        if len(self.open_ones()) >= st.max_vacancies:
+        own = kind == "team" and self.hr.lead.on  # a supervisor's own business: not limited by what you have open
+        if not own and sum(not (v["kind"] == "team" and self.hr.lead.on) for v in self.open_ones()) >= st.max_vacancies:
             return None, f"There are already {st.max_vacancies} open vacancies (`max_vacancies`). Wait for those or close one with `/closevacancy`."
         if kind == "agent":
             pending = sum(v["count"] - v["filled"] for v in self.open_ones() if v["kind"] == "agent")
-            if len(self.s.agents) + pending + count > st.max_staff:
+            if self.hr.headcount() + self.hr.offers.count() + pending + count > st.max_staff:
                 return None, f"The company is at its limit of {st.max_staff} people (`max_staff`), counting open vacancies."
         else:
             queued = sum(v["count"] - v["filled"] for v in self.open_ones() if v["manager"] and self._manager(v) is manager)
-            if self.w.teams.size(manager) + queued + count > st.max_team_size:
+            if self.w.teams.size(manager) + self.hr.offers.count(manager) + queued + count > st.max_team_size:
                 return None, f"{manager.name}'s team would pass its limit of {st.max_team_size} people (`max_team_size`)."
         now = self.w.now()
         n = max(1, st.vacancy_applicants)
@@ -75,6 +76,8 @@ class Vacancies:
             "arrivals": sorted(now + self.w.rng.uniform(0.08, 0.8) * days * DAY for _ in range(n)),
         }
         self._save(self.all() + [vac])
+        if not own:  # a supervisor's own vacancy is in the log as their decision
+            self.w.happened("hiring", f"A vacancy opened: {self.describe(vac)}", manager.name if manager else "")
         return vac, ""
 
     def describe(self, vac: dict) -> str:
@@ -157,6 +160,10 @@ class Vacancies:
                 did = True
                 continue
             if len(vac["applicants"]) >= max(1, st.vacancy_applicants) or (now >= vac["deadline"] and vac["seen"] >= len(vac["arrivals"])):
+                if vac["kind"] == "team" and self.hr.lead.on:  # their supervisor chooses, you are not asked
+                    if not w.absence((m := self._manager(vac)).id):
+                        await self.hr.lead.choose(vac, m)
+                    continue
                 if w.absence(self.hr.agent.id) and now < vac["deadline"] + DAY:
                     continue  # HR is out: the shortlist waits for them (up to a day past the deadline)
                 if vac["applicants"]:
@@ -178,6 +185,16 @@ class Vacancies:
         if (home := self.hr.dm()):
             self.w.tell(home, self.hr.agent, f"You closed the vacancy for {vac['role']}: that team no longer exists.")
         return True
+
+    def again(self, vac: dict) -> None:
+        """Nobody (or not enough) was found: a new round of applications."""
+        for pid in vac["proposals"]:
+            if (row := self.state.proposal(pid)) and row["status"] == "pending":
+                self.state.decide_proposal(pid, "declined", self.w.now())
+        now, length = self.w.now(), max(0.01, self.s.settings.vacancy_days) * DAY
+        vac |= {"status": "open", "applicants": [], "proposals": [], "seen": 0, "deadline": now + length,
+                "arrivals": sorted(now + self.w.rng.uniform(0.08, 0.8) * length for _ in range(max(1, self.s.settings.vacancy_applicants)))}
+        self._update(vac)
 
     # --- the shortlist -----------------------------------------------------------------------------
     def _proposal_for(self, vac: dict, spec: dict) -> tuple[str, str, dict, str]:

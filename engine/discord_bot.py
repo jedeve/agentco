@@ -481,7 +481,15 @@ class CompanyBot(discord.Client):
             cid = o.chan_key_by_discord_id.get(interaction.channel_id) or o.chan_key_by_discord_id.get(parent, "")
             await send_long(interaction, rit.remove(remove) if remove else rit.add(cid, when, title, what, vote) if what or when else rit.text())
 
-        @self.tree.command(name="closechannel", description="Stop using a channel you added (its history stays in Discord)")
+        @self.tree.command(name="dm", description="Open a private chat with someone you don't have one with yet")
+        @app_commands.autocomplete(person=person_choices)
+        async def dm(interaction: discord.Interaction, person: str):
+            if (o := await guard(interaction)):
+                await interaction.response.defer(ephemeral=True)
+                a = o.world.hr.find(person)
+                await interaction.followup.send(await o.world.chans.open_dm(a) if a else "I don't know that person.", ephemeral=True)
+
+        @self.tree.command(name="closechannel", description="Stop using a channel you added or a private chat you opened (its history stays)")
         async def closechannel(interaction: discord.Interaction, name: str):
             if (o := await guard(interaction)):
                 await interaction.response.send_message(o.world.chans.close(name), ephemeral=True)
@@ -620,6 +628,11 @@ class CompanyBot(discord.Client):
         async def hr_overview(interaction: discord.Interaction):
             if (o := await guard(interaction)):
                 await send_long(interaction, o.world.hr.dashboard_text())
+
+        @self.tree.command(name="tasks", description="What everyone is working on, and what is stuck")
+        async def tasks(interaction: discord.Interaction):
+            if (o := await guard(interaction)):
+                await send_long(interaction, o.world.tasks.text())
 
         @self.tree.command(name="hire", description="Ask HR to find a candidate (you approve or decline)")
         @app_commands.describe(role="What kind of person, e.g. 'a data analyst who loves spreadsheets'")
