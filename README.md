@@ -516,4 +516,3 @@ The loader checks for bad references and reporting cycles. Write conflicting goa
   personal subscription is acceptable for you; the `api` backend is the officially metered route.
 - The CLI is run with no tools, no session saving and from an empty directory, so agents can only produce text.
 - Tests (no Discord or API needed): `python -m unittest discover -s tests`
-- Not built yet: decision buttons (use `/approve` and `/decline` for now).

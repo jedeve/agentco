@@ -88,6 +88,7 @@ Discord code is unchanged apart from neutral wording in a few shared texts.
 Checked against a real Synapse with a stand-in AI (not Docker, not the real model). **Not checked:** a run under Docker, meetings played out
 to the end, pictures from the phone app.
 
-Left over: `matrix/testbot.py` and `matrix/docker-compose.yml` (the step 1 test) can be removed once the owner agrees.
+The step 1 test (`matrix/testbot.py` and its own `docker-compose.yml`) has been removed; the commands under step 1 are history.
+
 ## Step 3: built 2026-12-29
 The Chat window in the office PC shows Element in a frame. `engine/web.py` allows exactly that one address (`frame-src`).

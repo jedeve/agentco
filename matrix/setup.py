@@ -1,4 +1,4 @@
-"""Write the settings for the Matrix test: keys, passwords and config files, all in matrix/data/ (not in git).
+"""Write the settings for the Matrix chat server: keys, passwords and config files, all in matrix/data/ (not in git).
 
     python3 matrix/setup.py                                   # this machine only
     python3 matrix/setup.py --url https://pc.tailxxxx.ts.net --element-url https://pc.tailxxxx.ts.net:8443
@@ -25,7 +25,7 @@ def give(folder: Path, uid: int, gid: int) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Settings for the Matrix test")
+    p = argparse.ArgumentParser(description="Settings for the Matrix chat server")
     p.add_argument("--url", help="address your browser and phone use for the server (default: as last time, else http://localhost:8008)")
     p.add_argument("--element-url", help="address you open Element at")
     p.add_argument("--auto", action="store_true", help="for the container start: print the password only when it is new")
@@ -117,7 +117,6 @@ def main() -> None:
     })
     owner = HERE.stat()
     ids = {"MATRIX_UID": owner.st_uid, "MATRIX_GID": owner.st_gid}
-    (HERE / ".env").write_text("".join(f"{k}={v}\n" for k, v in ids.items()))
     env = HERE.parent / ".env"  # docker compose in the project folder needs to know who owns the server's files
     if env.exists():
         text = env.read_text()
