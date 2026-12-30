@@ -310,7 +310,7 @@ def build(a: dict, d: dict) -> dict:
 
 def to_yaml(data: dict) -> str:
     return (
-        "# Made by the setup script. Edit anything you like, then run `make restart`. The README explains every field.\n"
+        "# Made by the setup script. Edit anything you like, then run `make restart`. docs/GUIDE.md explains every field.\n"
         + yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=110)
     )
 

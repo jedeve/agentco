@@ -53,7 +53,7 @@ class Founder:
         if self.status != "form":
             raise SetupError("There is already a new company in the making.")
         if not os.access(self.root / "scenarios", os.W_OK):  # before the minutes of waiting, not after
-            raise SetupError("The scenarios folder can't be written to, so a new company can't be saved. See 'A new company' in the README.")
+            raise SetupError("The scenarios folder can't be written to, so a new company can't be saved. See 'A new company' in docs/GUIDE.md.")
         self.answers = check_answers(given, self.root)
         self._start("busy", self._draft())
 

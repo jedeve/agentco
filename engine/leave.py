@@ -451,7 +451,7 @@ class Leave:
         return ""
 
     def adopt(self) -> None:
-        """Somebody wrote your day off down as an ordinary date ("Jasper out, day off"), and then it is theirs. It belongs with the days off, under your name."""
+        """Somebody wrote your day off down as an ordinary date ("John out, day off"), and then it is theirs. It belongs with the days off, under your name."""
         if not self.on or not self.w.cal.enabled:
             return
         you = re.compile(rf"^\W*(?:the )?(?:{re.escape(self.s.player_name)}|boss)\b", re.I)

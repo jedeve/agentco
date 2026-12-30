@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="agentco">
+<path d="M30 8h68a22 22 0 0 1 22 22v52a22 22 0 0 1-22 22H58L36 122a3 3 0 0 1-5-2.300V104h-1A22 22 0 0 1 8 82V30A22 22 0 0 1 30 8z" fill="#1c56bd"/>
+<path d="M64 38v20M34 74v-6a10 10 0 0 1 10-10h40a10 10 0 0 1 10 10v6M64 58v16" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round"/>
+<circle cx="64" cy="33" r="13" fill="#ff8a5c"/>
+<circle cx="34" cy="78" r="10" fill="#fff"/><circle cx="64" cy="78" r="10" fill="#fff"/><circle cx="94" cy="78" r="10" fill="#fff"/>
+</svg>

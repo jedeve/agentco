@@ -11,8 +11,8 @@ setting: |
 # language: Dutch  # optional: what everyone writes in, in chat and documents (default: English)
 
 player:
-  name: Jasper  # what everyone calls you in chat: your first name
-  last_name: de Vries  # optional: documents then use your first and last name
+  name: John  # what everyone calls you in chat: your first name
+  last_name: Doe  # optional: documents then use your first and last name
   title: Founder & CEO
 
 stats:

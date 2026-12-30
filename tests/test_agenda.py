@@ -348,7 +348,7 @@ class ChangeTests(AskedFor):
         nova = self.w.s.agent("nova")
         e = self.cal.add_event(self.w.s.agent("vera"), self.ch, "friday 10:00", "Budget spreadsheet cleanup")
         self.assertNotIn(e["id"], [x["id"] for x in self.cal.changeable(nova, self.ch)])
-        self.w.state.add_message(self.ch.id, "player", "Jasper", "boss", "Remove that spreadsheet cleanup", False, ts=self.w.now())
+        self.w.state.add_message(self.ch.id, "player", "John", "boss", "Remove that spreadsheet cleanup", False, ts=self.w.now())
         self.assertIn(e["id"], [x["id"] for x in self.cal.changeable(nova, self.ch)])
 
     def test_in_ordinary_chatter_nothing_is_removed(self):
