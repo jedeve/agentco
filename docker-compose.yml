@@ -7,6 +7,7 @@ services:
       TZ: ${TZ:-UTC}
       PC_BIND: 0.0.0.0        # inside the container; who can reach it is decided by "ports" below
       PC_PORT: "8080"
+      WORKSHOP_URL: http://gate:8091   # where real work is made; delete this line and the two services below to go without
     ports:
       - "${PC_BIND:-127.0.0.1}:${PC_PORT:-8765}:8080"   # the office PC
     dns:                      # look up internet addresses here, not through the host's own DNS (which containers can't always reach)
@@ -16,6 +17,40 @@ services:
       - ./data:/app/data               # saved chat + stats, one .db per company
       - ./scenarios:/app/scenarios     # edit a scenario.yaml, then just restart (no rebuild); the office PC saves new companies here
       - ./matrix:/app/matrix:ro        # the Matrix keys, only used with CHAT=matrix
+
+  # Real work (websites, posters, programs...) is made by a Claude Code session in the workshop. It has no way to the internet, your files, your passwords or the company's data;
+  # the gate is its only neighbour, and puts the Claude token on its calls to Claude so the workshop never holds it.
+  gate:
+    build: ./workshop
+    image: agentco-workshop
+    command: [python, /srv/gate.py]
+    restart: unless-stopped
+    environment:              # only these, not the whole .env
+      LLM_BACKEND: ${LLM_BACKEND:-claude-cli}
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    networks: [default, shop]
+    dns: [1.1.1.1, 9.9.9.9]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+  workshop:
+    build: ./workshop
+    image: agentco-workshop
+    restart: unless-stopped
+    environment:
+      LLM_BACKEND: ${LLM_BACKEND:-claude-cli}   # which kind of login the gate fills in; no token here
+      TZ: ${TZ:-UTC}
+    networks: [shop]
+    read_only: true           # only these two folders can be written to, and they are gone when it stops
+    tmpfs:
+      - /work:size=2g,mode=0700,uid=1000,gid=1000
+      - /tmp:size=512m,mode=1777
+    shm_size: 512m
+    mem_limit: 4g
+    pids_limit: 1024
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
 
   # Only started with CHAT=matrix and COMPOSE_PROFILES=$${CHAT} in .env. 
   matrix-setup:               # writes the chat server's settings, then stops. Your keys, password and addresses are kept.
@@ -53,3 +88,8 @@ services:
       - ./matrix/data/element.json:/app/config.json:ro
     ports:
       - "127.0.0.1:8081:80"
+
+networks:
+  default:
+  shop:
+    internal: true            # nothing on it can reach the internet

@@ -27,6 +27,10 @@ def apply_env(scenario) -> None:
         st.daily_call_cap = int(os.environ["DAILY_CALL_CAP"])
     if os.getenv("COUNTRY"):  # one setting for every company: whose public holidays to follow
         st.country = os.environ["COUNTRY"].strip().upper()
+    if os.getenv("WORKSHOP_DAILY_CAP"):
+        st.max_works_per_day = int(os.environ["WORKSHOP_DAILY_CAP"])
+    if os.getenv("WORKSHOP_MODEL"):
+        st.work_model = os.environ["WORKSHOP_MODEL"].strip()
     if os.getenv("MAX_AGENT_STREAK"):
         st.max_agent_streak = int(os.environ["MAX_AGENT_STREAK"])
 
@@ -86,6 +90,11 @@ def main() -> int:
     print(f"LLM backend: {backend}")
     companies = [(s, State(str(HERE / "data" / f"{s.key}.db"))) for s in scenarios]
     llm = make_llm(backend, os.getenv("ANTHROPIC_API_KEY"))
+    secret = os.getenv("ANTHROPIC_API_KEY" if backend == "api" else "CLAUDE_CODE_OAUTH_TOKEN", "").strip()
+    if (workshop := os.getenv("WORKSHOP_URL", "").strip()) and secret:
+        from engine.works import Works, Workshop
+
+        Works.client = Workshop(workshop, secret)  # people here can really make things
     element = ""
     if chat == "matrix":
         from engine.matrix_api import Matrix, load_keys

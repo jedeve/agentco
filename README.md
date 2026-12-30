@@ -138,7 +138,9 @@ is the boss: they can answer mail and so decide on proposals.
   turn up the volume; then new mail chimes. Click a new-mail notice to open the mail, and the clock to open the calendar.
 - **Notifications:** the bell keeps the last 30 notices of each company: new mail, your meetings five minutes ahead, and work that waits for your
   decision. Click one to go there. They are noticed only while the page is visible.
-- **Intranet:** the company's own home page, phone book, projects and days off, in a browser window. It shows what the PC already knows; nothing comes from the internet.
+- **Internet:** the company's own home page, phone book, projects and days off, in a browser window. It shows what the PC already knows; nothing comes from the real internet.
+  It also opens the websites that people here made for you ([Real work](#real-work)): under *Websites*, or by typing the address, such as `www.` and the domain of the company's mail. Such an address
+  works only in this browser, stays the same when the site is changed, and always shows the newest version. The real internet doesn't open in it.
 - **Wallpaper and lock screen:** right-click the desktop (or use the start menu) to choose a wallpaper for each company. The PC locks after five quiet
   minutes, which you can switch off there. The lock is for the look: any click or key opens it, and you stay logged in.
 - **Effects:** a welcome screen, loading splashes and window animations. Switch them off in the start menu; they are off by default if your device asks for less motion.
@@ -322,6 +324,28 @@ Files are not sent back and forth in versions. A file is there once, in *Files* 
 - **Change it yourself:** download it, then right-click > *Upload a new version*. Or post it in the chat under the same name, where the people who have it are.
 - **Who can open it:** whoever it was given to. Right-click > *Share with everyone* lets the whole company in.
 - **Earlier versions** are kept: right-click a file to download one of the last five before it.
+
+### Real work
+
+Whatever you would normally ask Claude for, you can ask somebody here, and you get a real file: a website, web app or game, a poster, flyer or logo, a presentation, a program, research with sources, a
+translation, an analysis of a file you give them.
+
+- **Just ask**, in the chat or by mail: "@priya make a poster for the launch in May", "can someone build us a company website?". Whoever takes it on may pass it to the colleague it suits. They hand it over
+  by themselves when it is ready, usually after some minutes and at most `work_minutes` (30). One job is made at a time; others wait their turn.
+- **Files and pictures** you were just talking about go along: "translate this", "use this photo on the poster".
+- **Open it on the office PC**, in *Files*: a drawing opens in a window, and a website in the browser (*Internet*) on an address of its own. In the chat you get the file, with a picture of it when there is something to see. A website of several files is a zip.
+- **Changes:** "make the title bigger" continues from what is there. "Never mind the poster" calls it off.
+- **Through a supervisor:** when you give a supervisor something bigger ([Work goes down the line](#work-goes-down-the-line)), up to two of the tasks can end in a real file. Such a task is only finished when the file is there.
+- **Hiring a web developer** works as it always did, vacancy and all, and afterwards you can give them the website. You don't have to: anybody here can make it.
+- **Not possible:** photographs, putting something online, sending or buying anything in the real world, and getting into your own accounts (your mail, Drive, GitHub).
+
+How it works: characters themselves still can't do anything but write. The job goes to the **workshop**, a container of its own (`workshop/`) where a full Claude Code session makes it. Only your own words start a job.
+The workshop has no internet (Claude can search the web, but nothing can be downloaded or sent), none of your files or passwords, and no access to the company's data; it gets the job, the last messages and the files that go
+with it. Its only neighbour is the **gate**, which passes on calls to Claude and adds the token, so the workshop never has it. A finished website runs in a sandbox: it can't see the office PC or reach the internet.
+Docker does let a container talk to the machine it runs on, so a service on that machine that listens on all addresses and has no password could be reached from the workshop.
+
+**It uses much more of your Claude limit than chat**, which is why there are at most `max_works_per_day` (6) jobs a day; set `WORKSHOP_DAILY_CAP` in `.env` to change that. `WORKSHOP_MODEL` chooses the model. The first
+start takes longer, because the workshop is a big image (it has a browser and office tools). To go without: `works_enabled: false` under `settings:`, or remove `gate`, `workshop` and `WORKSHOP_URL` from `docker-compose.yml`.
 
 ## What makes it feel alive
 
@@ -555,12 +579,16 @@ Meetings come out of the conversation, no command needed, and open at their star
 prepare in the five minutes before). On Matrix each one gets **a channel of its own**, 🗓️ and the title, with only the people who attend in it. On
 Discord it is a **thread** in a work channel (a one-to-one agreed in a DM stays there).
 
+**A meeting you are not part of happens in the background**: no channel, no thread, nothing posted. People really talk it through, decisions and to-dos count as
+usual, and the notes come by mail (the whole talk is in the Debug window). Without the office PC you get the notes in the chat, only of meetings you asked for. After an
+interview without you, HR tells you about it in your private chat. Want to be at one after all? Say so before it starts.
+
 - **You want one:** say so. "Nova, let's sit down with Vera at 3 about the budget", "can we talk now?", "Marcus and Teo, sort this out together,
   without me". No time named: they pick one. "I can't make it", "move it to 4" and "cancel that" work too.
 - **They want one:** when something needs a proper talk, someone calls a meeting in a work channel (`meeting_chance`, at most `max_own_meetings` a
   day), sometimes with you invited (`meeting_invite_chance`). A meeting mentioned in passing may be held as well (`meeting_play_chance`).
-- If you are expected you are called in with a mention. They wait `meeting_wait_minutes` (default 5) and then start without you. You can walk into any
-  other meeting too: just write there.
+- If you are expected you are called in with a mention. They wait `meeting_wait_minutes` (default 5) and then start without you; the channel is
+  there, so you can still walk in later: just write there.
 - Everyone comes with their own interest. Whoever you name (or reply to) answers, otherwise the last speaker. The others hold back while you talk.
 - Everybody is in the room, so answers come within seconds, without the reading and typing time of the chat: they take a moment to think, and you see them typing while the line is really being written. Whoever is spoken to answers first. After a
   question that may be for you they wait half a minute.
@@ -764,5 +792,5 @@ The loader checks for bad references and reporting cycles. Write conflicting goa
   4 in a row) are deliberately gentle. If you hit a limit, calls fail, the log says so, and agents stay quiet
   until it resets. `/pause` stops all usage. Check Anthropic's current terms that an always-on bot on a
   personal subscription is acceptable for you; the `api` backend is the officially metered route.
-- The CLI is run with no tools, no session saving and from an empty directory, so agents can only produce text.
+- For everything people say and write, the CLI is run with no tools, no session saving and from an empty directory, so agents can only produce text. Only the workshop has tools; see [Real work](#real-work).
 - Tests (no Discord or API needed): `python -m unittest discover -s tests`

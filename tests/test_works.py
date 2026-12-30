@@ -1,0 +1,376 @@
+"""Real work: from what you ask to a file you can open, and what the workshop and its gate let through."""
+import asyncio
+import base64
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestClient, TestServer
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from engine.works import Workshop, WorkshopError, contents, entry, inside  # noqa: E402
+from test_mail import inbox, write  # noqa: E402
+from test_tasks import by_title, rounds, steady, world as task_world  # noqa: E402
+from test_web import WebTests as _Web  # noqa: E402
+from test_world import make, run  # noqa: E402
+
+CH = "mission-control"
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(f"workshop_{name}", ROOT / "workshop" / f"{name}.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+gate, server = load("gate"), load("server")
+b64 = lambda data: base64.b64encode(data).decode()  # noqa: E731
+SITE = {"index.html": b"<h1>Stellar</h1><script src='js/a.js'></script>", "js/a.js": b"1"}
+
+
+def result(files, title="Launch poster", say="Here it is, boss.", summary="A poster for the launch in May.", **more):
+    return {"text": f"Done!\n{json.dumps({'title': title, 'say': say, 'summary': summary})}", "error": "", "late": False, "preview": "",
+            "files": [{"name": n, "data": b64(d)} for n, d in files.items()], **more}
+
+
+class Shop:
+    def __init__(self, *results):
+        self.results, self.jobs = list(results), []
+
+    async def run(self, job):
+        self.jobs.append(job)
+        r = self.results.pop(0) if len(self.results) > 1 else self.results[0]
+        if isinstance(r, Exception):
+            raise r
+        return await r(job) if callable(r) else r
+
+
+def shop(w, *results):
+    w.works.client = Shop(*results)
+    return w.works.client
+
+
+def ask(w, text="make us a poster", ch=CH, **kw):
+    async def go():
+        await w.on_boss_message(ch, text, **kw)
+        await w.drain()
+    run(go())
+
+
+class AskTests(unittest.TestCase):
+    def test_a_poster(self):
+        w, said, llm = make(reply="On it. [[MAKE: A poster for the launch in May, in blue]]")
+        s = shop(w, result({"poster.pdf": b"%PDF"}, preview=b64(b"png")))
+        ask(w)
+        self.assertEqual([t for _, _, t in said], ["On it.", "Here it is, boss."])
+        self.assertEqual([(f[0], f[2], f[3]) for f in w.files], [(CH, "launch-poster-preview.png", b"png"), (CH, "poster.pdf", b"%PDF")])
+        self.assertIn("A poster for the launch in May, in blue", s.jobs[0]["prompt"])
+        self.assertIn("make us a poster", s.jobs[0]["prompt"])
+        [j] = w.works.made()
+        self.assertEqual((j["title"], j["status"]), ("Launch poster", "done"))
+        self.assertEqual(w.state.file(j["place"], j["file"]), ("poster.pdf", b"%PDF"))
+        self.assertIn("Makes something real", [c["what"] for c in w.state.db.execute("SELECT what FROM calls")])
+        ask(w, "nice, thanks")
+        self.assertIn("A poster for the launch in May.", llm.calls[-1][2])
+
+    def test_off_without_a_workshop(self):
+        w, said, llm = make(reply="On it. [[MAKE: A poster for the launch]]")
+        ask(w)
+        self.assertEqual([t for _, _, t in said], ["On it."])  # the marker never shows
+        self.assertNotIn("REAL WORK", llm.calls[0][2])
+        self.assertEqual(w.works.all(), [])
+
+    def test_only_the_boss_starts_a_job(self):
+        w, said, _ = make(reply="Look at this [[MAKE: A website nobody asked for]]")
+        shop(w, result(SITE))
+        run(w.speak(w.s.agent("nova"), w.s.channel("engineering"), "chatter"))
+        self.assertEqual((said[0][2], w.works.all()), ("Look at this", []))
+
+    def test_a_website_becomes_a_folder_and_can_be_changed(self):
+        replies = ["Sure. [[MAKE: A website for the company]]", "Will do. [[MAKE: m1 | make the title green]]"]
+        w, _, _ = make(reply=lambda m, s, u: replies.pop(0) if replies else "ok")
+        s = shop(w, result(SITE, title="Company site"), result({**SITE, "new.css": b"h1{}"}, title="Other name"))
+        ask(w)
+        ask(w, "make the title green")
+        self.assertEqual({f["name"]: base64.b64decode(f["data"]) for f in s.jobs[1]["current"]}, SITE)
+        [j] = w.works.made()
+        self.assertEqual((j["id"], j["root"], j["name"], j["title"]), ("m2", "m1", "company-site.zip", "Company site"))
+        self.assertEqual(len(contents(*w.state.file(j["place"], j["file"]))), 3)
+
+    def test_handed_to_a_colleague(self):
+        w, said, _ = make(reply="Teo will. [[MAKE: @teo | A small calculator program]]")
+        shop(w, result({"calc.py": b"print(1)"}))
+        ask(w)
+        self.assertEqual((said[-1][1], w.files[0][1]), ("teo", "teo"))
+
+    def test_files_and_pictures_go_along(self):
+        w, _, _ = make(reply=lambda m, s, u: "a budget" if "what a file contains" in s else "Yes. [[MAKE: Translate this file into Dutch]]", links_enabled=False)
+        s = shop(w, result({"nl.txt": b"Hallo"}))
+        ask(w, "translate notes.txt", files=[("notes.txt", b"Hello there")], images=[("image/png", b"PNG")])
+        self.assertEqual({f["name"]: base64.b64decode(f["data"]) for f in s.jobs[0]["given"]}, {"notes.txt": b"Hello there", "picture-1.png": b"PNG"})
+
+    def test_what_a_private_chat_made_stays_there(self):
+        w, _, _ = make(reply="Yes. [[MAKE: A secret plan as a website]]")
+        shop(w, result(SITE))
+        private = next(c for c in w.s.channels if c.private)
+        ask(w, ch=private.id)
+        self.assertTrue(w.works.made()[0]["readers"])
+        outsider = next(a for a in w.s.agents if a.id not in w.works.made()[0]["readers"])
+        self.assertEqual(w.works.section(outsider, ""), "")
+
+    def test_failure_is_told_honestly(self):
+        for bad in (WorkshopError("the workshop can't be reached"), result({}), result({}, error="The result is too big")):
+            w, said, llm = make(reply=lambda m, s, u: "Sorry, it failed." if "did not work out" in u else "Yes. [[MAKE: A poster for the launch]]")
+            shop(w, bad)
+            ask(w)
+            self.assertEqual(([t for _, _, t in said], w.files), (["Yes.", "Sorry, it failed."], []))
+            self.assertEqual(w.works.all()[0]["status"], "failed")
+
+    def test_out_of_time_says_so(self):
+        w, said, _ = make(reply="Yes. [[MAKE: A huge website]]")
+        shop(w, {**result(SITE), "text": "", "late": True, "error": "it was not finished"})
+        ask(w)
+        self.assertIn("isn't finished", said[-1][2])
+        self.assertIn("UNFINISHED", w.works.made()[0]["summary"])
+
+    def test_the_daily_limit(self):
+        n = iter(range(9))
+        w, _, llm = make(reply=lambda m, s, u: f"Yes. [[MAKE: Poster number {next(n)} for the launch]]", max_works_per_day=1)
+        s = shop(w, result({"a.pdf": b"%PDF"}))
+        ask(w)
+        ask(w, "another one")
+        self.assertEqual(len(s.jobs), 1)
+        self.assertIn("It has NOT been started", llm.calls[-1][2])
+
+    def test_a_restart_picks_the_job_up_again_but_not_forever(self):
+        w, _, _ = make(reply="Yes. [[MAKE: A poster for the launch]]")
+        s = shop(w, result({"a.pdf": b"%PDF"}))
+
+        async def go(tries):
+            w.works._save({**w.works.all()[-1], "status": "working", "tries": tries})
+            w.works.step()
+            await w.drain()
+        ask(w)
+        run(go(1))
+        self.assertEqual((len(s.jobs), w.works.all()[-1]["status"]), (2, "done"))
+        run(go(2))
+        self.assertEqual((len(s.jobs), w.works.all()[-1]["status"]), (2, "failed"))
+
+    def test_called_off(self):
+        w, _, _ = make(reply=lambda m, s, u: "Stopped. [[MAKE: stop | m1]]" if "never mind" in u else "Yes. [[MAKE: A poster for the launch]]")
+
+        async def forever(job):
+            await asyncio.Event().wait()
+        shop(w, forever)
+
+        async def go():
+            await w.on_boss_message(CH, "poster please")
+            await asyncio.sleep(0)
+            await w.on_boss_message(CH, "never mind")
+            await w.drain()
+        run(go())
+        self.assertEqual((w.works.all()[0]["status"], w.files), ("stopped", []))
+
+    def test_by_mail(self):
+        w, _, _ = make(reply="Sure.\nVera [[MAKE: A flyer for the open day]]", dm_channels=True)
+        w.mail.open = True
+        shop(w, result({"flyer.pdf": b"%PDF"}))
+        write(w, to="vera", subject="A flyer?", body="Can you make one for the open day")
+        got = [m for m in inbox(w) if m["file_name"]]
+        self.assertEqual([(m["file_name"], m["body"], m["person"]) for m in got], [("flyer.pdf", "Here it is, boss.", "vera")])
+        self.assertEqual(w.files, [])
+
+
+class TaskWorkTests(unittest.TestCase):
+    def world(self, *results):
+        w, said, llm = task_world(work=steady(50))
+        s, base = shop(w, *results), llm.reply
+
+        def reply(model, system, user):
+            text = base(model, system, user)
+            if '"tasks"' in text:
+                d = json.loads(text)
+                d["tasks"][0]["make"] = "A poster about the hot-fire test"
+                text = json.dumps(d)
+            return text
+        llm.reply = reply
+
+        async def go():
+            await w.on_boss_message("dm-nova", "Get the hot-fire back on schedule before Friday")
+            await w.drain()
+        run(go())
+        return w, s
+
+    def test_a_task_is_finished_when_the_file_is_there(self):
+        w, s = self.world(result({"poster.pdf": b"%PDF"}))
+        rounds(w, 6)
+        self.assertEqual(len(s.jobs), 1)
+        self.assertIn("A poster about the hot-fire test", s.jobs[0]["prompt"])
+        k = by_title(w, "Fix the valve")
+        self.assertEqual(k["status"], "done")
+        self.assertIn("poster.pdf", k["last"])
+        self.assertIn("poster.pdf", [f[2] for f in w.files])
+        self.assertEqual(w.tasks.orders(), [])
+
+    def test_a_task_that_fails_is_not_called_finished(self):
+        w, _ = self.world(WorkshopError("the workshop can't be reached"))
+        rounds(w, 6)
+        self.assertEqual((by_title(w, "Fix the valve")["status"], w.files), ("dropped", []))
+
+
+class OpenTests(_Web):
+    """In the office PC: everything of WebTests, and what was made here."""
+
+    async def made(self, files=SITE):
+        shop(self.w, result(files, title="Site"))
+        self.w.works.start(self.w.s.agent("vera"), self.w.s.channel(CH), "A website for the company")
+        await self.w.drain()
+        return self.w.works.made()[0]
+
+    async def test_a_website_opens_in_a_sandbox_without_the_login(self):
+        j = await self.made()
+        self.assertEqual((await self.c.get(f"/api/files/chat/{j['file']}/live")).status, 401)
+        await self.login()
+        state = await (await self.c.get("/api/state")).json()
+        self.assertEqual([(f["name"], f["live"]) for f in state["files"]], [("site.zip", True)])
+        d = await (await self.c.get(f"/api/files/chat/{j['file']}/live")).json()
+        self.assertEqual((d["entry"], sorted(d["files"])), ("index.html", sorted(SITE)))
+        stranger = await self.client(self.pc)  # the address is the key: a sandboxed page sends no cookie
+        r = await stranger.get(d["base"] + "index.html")
+        body = await r.read()
+        self.assertEqual((r.status, body[:len(SITE["index.html"])]), (200, SITE["index.html"]))
+        self.assertIn(b'madePage: "index.html"', body)  # so the browser of the office PC knows where you are
+        csp = r.headers["Content-Security-Policy"]
+        self.assertTrue(csp.startswith("sandbox "))
+        self.assertNotIn("allow-same-origin", csp)
+        self.assertIn(d["base"], csp)
+        self.assertEqual((await stranger.get(d["base"] + "js/a.js")).content_type, "text/javascript")
+        self.assertEqual((await stranger.get(d["base"] + "nope.js")).status, 404)
+        forged = d["base"].replace(f"/{j['file']}/", f"/{j['file'] + 1}/")
+        self.assertEqual((await stranger.get(forged + "index.html")).status, 404)
+        old = d["base"].split("/")
+        old[5] = "1"
+        self.assertEqual((await stranger.get("/".join(old) + "index.html")).status, 404)
+
+    async def test_a_website_has_an_address_that_stays(self):
+        self.w.mail.open = True
+        host = self.w.mail.company_email().split("@")[1]
+
+        async def build(files, title, address=None, old=None):
+            r = result(files, title=title)
+            if address:
+                r["text"] = json.dumps({**json.loads(r["text"].split("\n")[1]), "address": address})
+            shop(self.w, r)
+            j = self.w.works.start(self.w.s.agent("vera"), self.w.s.channel(CH), f"Make this: {title}", old=old)
+            await self.w.drain()
+            return self.w.works.get(j["id"])
+        first = await build(SITE, "Company website", "www")
+        game = await build({"index.html": b"x"}, "Moon Lander", "https://evil.com/[[x]]")
+        poster = await build({"p.svg": b"<svg/>"}, "Poster")
+        self.assertEqual((first["address"], poster.get("address")), (f"www.{host}", None))
+        self.assertRegex(game["address"], rf"^[a-z0-9-]+\.{host}$")
+        self.assertEqual((await build(SITE, "Second website", "www"))["address"], f"second-website.{host}")
+        self.assertIn(f"`www.{host}`", self.said[0][2])
+        newer = await build({**SITE, "b.html": b"b"}, "Whatever", "other", old=first)
+        await self.login()
+        sites = (await (await self.c.get("/api/state")).json())["sites"]
+        self.assertEqual([(s["id"], s["title"]) for s in sites if s["address"] == f"www.{host}"], [(newer["file"], "Company website")])
+        self.assertEqual(len(sites), 3)
+
+    async def test_your_own_files_are_not_run(self):
+        fid = self.w.state.add_file(1, "player", "Boss", "x", "x.html", b"<script>1</script>")
+        await self.login()
+        self.assertEqual((await self.c.get(f"/api/files/chat/{fid}/live")).status, 404)
+
+
+class PieceTests(unittest.TestCase):
+    def test_paths_stay_inside(self):
+        for bad in ("../x", "/etc/passwd", "a/../../b", "", "..\\x"):
+            self.assertIsNone(inside(bad), bad)
+            self.assertIsNone(server.safe(bad), bad)
+        self.assertEqual(inside("css/./a.css"), "css/a.css")
+
+    def test_what_opens_first(self):
+        self.assertEqual(entry(["about.html", "index.html", "sub/index.html"]), "index.html")
+        self.assertEqual(entry(["site/index.html", "site/a.css"]), "site/index.html")
+        self.assertEqual(entry(["README.md", "logo.svg"]), "logo.svg")
+        self.assertEqual(entry(["a.py", "b.py"]), "")
+
+    def test_both_sides_make_the_same_key(self):
+        self.assertEqual(Workshop("http://x", "s").key, gate.shared_key("s"))
+
+    def test_only_real_files_come_back(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = Path(t, "out")
+            (out / "node_modules").mkdir(parents=True)
+            (out / "node_modules" / "x.js").write_text("x")
+            (out / "ok.txt").write_text("ok")
+            (out / "link").symlink_to("/etc/passwd")
+            (out / "dir").symlink_to("/etc")
+            self.assertEqual([f["name"] for f in server.collect(out)[0]], ["ok.txt"])
+            (out / "big").write_bytes(b"0" * (server.MAX_OUT + 1))
+            files, wrong = server.collect(out)
+            self.assertEqual(files, [])
+            self.assertIn("too big", wrong)
+
+
+class GateTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.seen = []
+
+        async def claude(request):
+            self.seen.append((request.path, dict(request.headers)))
+            return web.Response(text="hello")
+
+        async def job(request):
+            async with ClientSession() as http:  # the workshop calls Claude while it works
+                async with http.post(self.shop_side.make_url("/v1/messages?beta=true"), json={}, headers={"Authorization": "Bearer at-the-gate", "Cookie": "x=1"}) as r:
+                    return web.json_response({"claude": await r.text(), "status": r.status})
+        up, work = web.Application(), web.Application()
+        up.router.add_route("*", "/{x:.*}", claude)
+        work.router.add_post("/run", job)
+        self.up, self.work = TestServer(up), TestServer(work)
+        await self.up.start_server()
+        await self.work.start_server()
+        self.gate = gate.Gate("claude-cli", "real-token", str(self.work.make_url("")), str(self.up.make_url("")))
+        self.office_side, self.shop_side = TestClient(TestServer(self.gate.office())), TestClient(TestServer(self.gate.claude()))
+        await self.office_side.start_server()
+        await self.shop_side.start_server()
+        for x in (self.office_side, self.shop_side, self.up, self.work):
+            self.addAsyncCleanup(x.close)
+
+    async def test_the_token_is_put_on_at_the_gate(self):
+        r = await Workshop(str(self.office_side.make_url("")), "real-token").run({"prompt": "x"})
+        self.assertEqual(r, {"claude": "hello", "status": 200})
+        path, headers = self.seen[0]
+        self.assertEqual((path, headers["Authorization"]), ("/v1/messages", "Bearer real-token"))
+        self.assertNotIn("Cookie", headers)
+
+    async def test_nothing_else_gets_through(self):
+        self.assertEqual((await self.shop_side.post("/v1/messages", json={})).status, 403)  # no job is running
+        self.gate.running = 1
+        for path in ("/v1/files", "/v1/organizations", "/run", "/api/oauth/profile"):
+            self.assertIn((await self.shop_side.post(path, json={})).status, (404, 405), path)
+        self.assertEqual((await self.office_side.post("/run", json={}, headers={"X-Key": "wrong"})).status, 403)
+        self.assertEqual(self.seen, [])
+
+    async def test_a_wrong_token_or_no_gate_is_an_error_in_words(self):
+        with self.assertRaises(WorkshopError):
+            await Workshop(str(self.office_side.make_url("")), "other").run({})
+        with self.assertRaises(WorkshopError):
+            await Workshop("http://127.0.0.1:1", "x").run({})
+
+
+del _Web  # or its tests would run once more under this name
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -52,6 +52,7 @@ from .records import Records
 from .sheets import build_workbook, sanitize_sheet
 from .state import State
 from .upkeep import Upkeep, number_list
+from .works import MAKE_RE, Works
 
 log = logging.getLogger("agentco.world")
 TOO_LONG = "That file is too long for me to write out again in full. Tell me which part should change and I'll do that part."  # also in language.LABELS
@@ -245,6 +246,7 @@ class World:
         self.mail = Mail(self)
         self.projects = Projects(self)
         self.papers = Papers(self)
+        self.works = Works(self)
         self.contacts = Contacts(self)
         self.away = Away(self)
         self.private = Private(self)
@@ -1110,11 +1112,13 @@ class World:
             + (f"{heads}\n\n" if (heads := self.feeds.prompt_section(ch, mode)) else "")
             + (f"{picks}\n\n" if (picks := self.rituals.prompt_section(ch)) else "")
             + (f"{papers}\n\n" if mode in BOSS_MODES | MEETING_MODES | {"group"} and (papers := self._papers(a, ch, mode, sick)) else "")
+            + (f"{real}\n\n" if mode in BOSS_MODES and not sick and (real := self.works.section(a, self.transcript(ch))) else "")
             + f"{self.task_text(a, mode, subject, addressee, quiet, ch.social)}\n"
             f"LENGTH for this message: {hint}"
             + (f"\n{self.BRIEFING_EXCEPTION}" if mode in BOSS_MODES and not sick else "")
             + (f"\n{self.FILE_RULE}" if mode in BOSS_MODES and not sick and self.send_file and self.s.settings.sheets_enabled else "")
             + (f"\n{self.DOC_RULE}" if mode in BOSS_MODES and not sick and self.send_file and self.s.settings.docs_enabled else "")
+            + (f"\n{real}" if mode in BOSS_MODES and not sick and (real := self.works.rule(a)) else "")
             + (f"\n{VIA_CHAT_RULE}" if mode in BOSS_MODES and not sick and self.send_file and self.mail.open else "")
             + (f"\n{self.DOC_OFFER_RULE}" if not sick and not ch.social and self.doc_offer_open(mode) else "")
             + (f"\n{shared}" if self.edit_allowed(mode, a, ch) and (shared := self.papers.edit_rule(a, ch)) else "")
@@ -1317,6 +1321,8 @@ class World:
         text = PTO_RE.sub("", text)
         shows = SHOW_RE.findall(text) if mode in BOSS_MODES and not self.absence(a.id) else []
         text = SHOW_RE.sub("", text)
+        makes = MAKE_RE.findall(text) if mode in BOSS_MODES and self.works.on and not self.absence(a.id) else []  # only what the boss asks for
+        text = MAKE_RE.sub("", text)
         if (edit := EDIT_RE.search(text)) and self.edit_allowed(mode, a, ch):  # also when they have nothing to say about it
             self.schedule(self._edit_file(a, ch, edit.group(1)))
         text = EDIT_RE.sub("", text)
@@ -1355,7 +1361,7 @@ class World:
                 ("Let me dig it out of the files." if doc_kind == "external" else "Give me a minute, I'll put it together.")
                 if mode in BOSS_MODES else ("This just came in, have a look." if doc_kind == "external" else "Here, thought you'd want to see this.")
             )
-        if (hr_actions or policies or decisions or chan_requests or ritual_requests or meeting or asks or team_acts or work or days_off or shows or wanted or (out or {}).get("focus") or cal_markers and (mode in BOSS_MODES or mode == "meeting_boss")) and not text.strip():
+        if (hr_actions or policies or decisions or makes or chan_requests or ritual_requests or meeting or asks or team_acts or work or days_off or shows or wanted or (out or {}).get("focus") or cal_markers and (mode in BOSS_MODES or mode == "meeting_boss")) and not text.strip():
             text = "On it."
         if (share or link) and not text:
             text = "👀"
@@ -1420,6 +1426,8 @@ class World:
             self.schedule(self.hr.run_actions(ch, hr_actions, waiting))
         if shows:
             self.papers.run_shows(a, shows)
+        if makes:
+            self.works.run_requests(a, ch, makes)
         if wanted:
             self.contacts.run_requests(a, wanted)
         if team_acts:
@@ -1564,6 +1572,7 @@ class World:
         if not self.paused and not self.cap_reached():
             self.meetings.reopen(ch.id)
         self.meetings.boss_here(ch.id)
+        self.works.saw(ch, images or [])
         if (typing := self._interruptible.pop(ch.id, None)):
             typing.cancel()
         self._quiet.pop(ch.id, None)  # you are here, so the conversation is alive again
@@ -1703,6 +1712,7 @@ class World:
         self.mail.step()
         self.private.check()
         self.upkeep.step()
+        self.works.step()
         if phase != "night" and await self._untold_step():
             return True
         if phase == "work":

@@ -23,6 +23,7 @@ from .projects import PROJECT_RE
 from .leave import PTO_RE
 from .tasks import TASK_RE
 from .scenario import PLAYER, Agent
+from .works import MAKE_RE
 
 if TYPE_CHECKING:
     from .world import World
@@ -388,6 +389,8 @@ class Mail:
             self.state.add_memory(a.id, f"{self.s.player_name} mailed me ('{row['subject']}'): {_one_line(row['body'], 180)} I mailed back: {_one_line(body, 180)}", 2, self.w.now())
         if a:
             self.w.papers.run_shows(a, SHOW_RE.findall(text))
+            if self.w.works.on and (dm := self.w.hr.dm(a)):
+                self.w.works.run_requests(a, dm, MAKE_RE.findall(text), mail=row)
             self.w.contacts.run_requests(a, CONTACT_RE.findall(text))
         return True
 
@@ -436,6 +439,10 @@ class Mail:
                 task += " Nothing is decided in this conversation; for a decision the boss should answer your mail about it."
             if w.send_file and (st.docs_enabled or st.sheets_enabled):
                 task += f"\n{FILE_RULE}"
+            if w.works.on and w.hr.dm(a):
+                task += f"\n{w.works.rule(a)}\nThe result comes to the boss in a later mail of its own, so nothing is attached to this one."
+                if (real := w.works.section(a, chat)):
+                    task = f"{real}\n\n{task}"
             for rule in (w.tasks.rule(a), w.projects.rule(a), w.leave.rule(a), w.contacts.rule(a)):
                 task += f"\n{rule}" if rule else ""
         else:

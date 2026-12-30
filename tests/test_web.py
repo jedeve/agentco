@@ -55,7 +55,7 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await (await self.c.get("/api/state")).json())["chat"], "")
         self.assertNotIn("frame-src", (await self.c.get("/")).headers["Content-Security-Policy"])
         c = await self.client(OfficePC(self.pc.bot, PASSWORD, chat="https://atlas.example.ts.net:8443"))
-        self.assertTrue((await c.get("/")).headers["Content-Security-Policy"].endswith("; frame-src https://atlas.example.ts.net:8443"))
+        self.assertTrue((await c.get("/")).headers["Content-Security-Policy"].endswith("; frame-src 'self' https://atlas.example.ts.net:8443"))
         await c.post("/api/login", json={"password": PASSWORD})
         self.assertEqual((await (await c.get("/api/state")).json())["chat"], "https://atlas.example.ts.net:8443")
         for bad in ("javascript:alert(1)", "atlas:8443", "http://a b", "http://x; script-src *"):

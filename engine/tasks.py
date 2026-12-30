@@ -35,6 +35,8 @@ DAY = 86400
 
 
 class Tasks:
+    OPEN = OPEN
+
     def __init__(self, world: "World"):
         self.w = world
         self.s = world.s
@@ -240,6 +242,7 @@ class Tasks:
         t |= {"status": "dropped", "ended": self.w.now(), "problem": ""}
         self._note(t, why)
         self._save(t)
+        self.w.works.drop(t["id"])
         self._remember(t["owner"], f"We stopped working on '{t['title']}': {why}.", 2)
 
     def _go_on(self, t: dict, who: str, what: str) -> None:
@@ -327,9 +330,60 @@ class Tasks:
             + f"\nTHEIR PEOPLE\n{self._people(a)}\n\n"
             f"How does {a.name} divide this, in character? 1 to 5 concrete tasks, each with a result you can see, for whoever fits best and is not too busy or out; not everyone needs a task. "
             f"{a.name} may keep something ({a.id}) if it really is their own job. Only what follows from the work above: no invented figures, customers or incidents.\n"
+            + (self.MAKE_RULE if self._real(t) else "") +
             f'Output {{"title": "<name for the whole, 2-6 words>", "days": <work days for the whole, 0-15>, "tasks": [{{"who": "<id>", "title": "<2-7 words>", "about": "<what has to be delivered, one '
-            f'sentence>", "days": <work days, 0 = today>, "say": "<the message {a.name.split()[0]} sends them, in their own voice, one or two sentences>"}}]}}'
+            f'sentence>", "days": <work days, 0 = today>, "say": "<the message {a.name.split()[0]} sends them, in their own voice, one or two sentences>"' + (', "make": ""' if self._real(t) else "") + "}]}"
         )
+
+    # --- real work (engine/works.py) ------------------------------------------------------------------------------------
+    MAKE_RULE = ("If what a task has to deliver can really be made on a computer (a website, poster, presentation, program, research, a longer text), fill \"make\" with the complete job for whoever makes it: "
+                 "what it is, for whom, what has to be in it, and every wish and fact the boss gave. It is then really made and the boss gets the file. At most two tasks have one, and only when the work asks for "
+                 "something like that; leave it empty for everything else, such as talking to people, checking or arranging.\n")
+
+    def _real(self, t: dict) -> bool:
+        """Only what the boss asked for is really made."""
+        return self.w.works.on and self._order(t)["by"] == PLAYER
+
+    def _make(self, k: dict, text: str) -> None:
+        """Somebody's task is as good as done: now the real thing is made, and the task is finished when that is there."""
+        k["progress"] = 99.0
+        ch, _ = self.boss_channel(self._order(k))
+        p = self.s.agent(k["owner"])
+        if p is None or ch is None or self.w.works.full():
+            return self._note(k, "everything is ready, but it still has to be made" + (" (today's limit for that is reached)" if self.w.works.full() else ""), detail=text, call=True)
+        k["job"] = True
+        self._note(k, f"{text} (now it is being made)", call=True)
+        self._save(k)
+        order = self._order(k)
+        beside = [x for x in self.kids(self.get(k["parent"])) if x["id"] != k["id"] and x["status"] == "done"] if k["parent"] else []
+        brief = (f"{k['make']}\nIt is part of: {order['about']}" + ("\nDecided since: " + "; ".join(order["wishes"]) if order["wishes"] else "")
+                 + ("\nWhat colleagues finished for it: " + " ".join(f"{x['title']}: {x['last']}" for x in beside) if beside else ""))
+        self.w.works.start(p, ch, brief, task=k["id"], given=[x["file"] for x in beside if x.get("file")])
+
+    def made(self, tid: str, job: dict | None, text: str) -> None:
+        """The workshop is done with a task. No `job`: it didn't work out, and `text` says why."""
+        k = self.get(tid)
+        if k is None or k["status"] not in OPEN:
+            return
+        k["job"] = False
+        if job:
+            k["file"] = [job["place"], job["file"]]
+            self._finish(k, _line(f"{job['title']} ({job['name']}) is ready. {text}", 250))
+            self._save(k)
+        else:
+            self._stop(k, text)
+        order = self._order(k)
+        self._roll_up(k["parent"] or tid)
+        if job is None and k["parent"] and order["by"] == PLAYER and self.get(order["id"])["status"] != "dropped":
+            self._tell_boss(order, f"One part of '{order['title']}' did not work out: {k['title']}: {text}. There is no file for it. Say so honestly, and that they can ask for it again.")
+
+    def boss_channel(self, t: dict) -> tuple[Channel | None, Agent | None]:
+        """Where the boss hears about this work, and from whom."""
+        a, hr = self.s.agent(t["owner"]), self.w.hr
+        where = hr.dm(a) if a else hr.dm()
+        if where and a and where.agent != a.id and self.s.settings.dm_channels and hr.agent:
+            return hr.dm(), hr.agent
+        return where, a
 
     async def divide(self, tid: str) -> bool:
         t, w = self.get(tid), self.w
@@ -355,6 +409,8 @@ class Tasks:
             deeper = p is not a and self.leads(p) and self._level(t) + 1 < MAX_LEVEL
             k = self._new(title, _line(x.get("about"), 300) or title, p.id, a.id, min(max(t["due"], w.now() + 3600), self._due(round(_num(x.get("days"), 0, 15)))), t["id"],
                           "new" if deeper else "active", wait=w.rng.uniform(1200, 3600))
+            if not deeper and self._real(t) and len(job := _line(x.get("make"), 2000)) > 10 and sum(bool(y.get("make")) for y in pieces) < 2:
+                k["make"] = job
             pieces.append(k)
             if p is not a:
                 say = _line(x.get("say"), 300) or f"{title}. {k['about']}"
@@ -409,6 +465,7 @@ class Tasks:
             kids = self.kids(self.get(tid))
             out = [k for k in kids if k["status"] in OPEN and self.s.agent(k["owner"])] if kids else [self.get(tid)]
             # with people of their own under it, a task moves by their round; it only comes here when they are stuck. What went up is no longer theirs to decide.
+            out = [k for k in out if not k.get("job")]  # the real thing is being made: that takes as long as it takes
             return [k for k in out if (k["status"] == "stuck" and t["status"] == "active") or k["status"] == "active" and (k["id"] == tid or not self.kids(k))]
         mine = movable()
         if not any(not w.absence(k["owner"]) or k["status"] == "stuck" and not w.absence(a.id) for k in mine):  # nobody is here to do anything
@@ -440,6 +497,8 @@ class Tasks:
                 self._note(k, f"stuck: {problem}", detail=text, call=True)
                 if (p := self.s.agent(k["owner"])) and p is not a:
                     w.private.keep(p, a, [(p, problem)])
+            elif k["progress"] >= 100 and k.get("make") and self._real(k):
+                self._make(k, text)
             elif k["progress"] >= 100:
                 self._finish(k, text)
             else:

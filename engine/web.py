@@ -7,10 +7,12 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import re
 import secrets
 import time
+import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -26,6 +28,7 @@ from .policy import clock
 from .reading import MAX_FILE, Unreadable, file_name, read_file
 from .scenario import PLAYER
 from .tasks import OPEN
+from .works import contents, entry, is_page, media_type
 
 log = logging.getLogger("agentco.web")
 
@@ -58,10 +61,11 @@ class OfficePC:
         self.chat = chat.strip() if ok else ""
         self._headers = dict(HEADERS)
         if self.chat:
-            self._headers["Content-Security-Policy"] += f"; frame-src {url.scheme}://{url.netloc}"
+            self._headers["Content-Security-Policy"] += f"; frame-src 'self' {url.scheme}://{url.netloc}"
         elif chat.strip():
             log.warning("No Chat window: %r is not a web address", chat)
         self._wrong: dict[str, list[float]] = {}
+        self._opened: dict[tuple, dict[str, bytes]] = {}  # the last things made here that were opened, unpacked
         self._shown: dict[str, bytes] = {}  # the last files that were opened, as PDF
         self._runner: web.AppRunner | None = None
         # The login cookie is signed with this. It is kept, so a restart doesn't log you out; a new password does.
@@ -105,6 +109,8 @@ class OfficePC:
         app.router.add_get("/api/files/{place:chat|mail}/{id:[0-9]{1,15}}/pages", self._pages)
         app.router.add_get("/api/files/{place:chat|mail}/{id:[0-9]{1,15}}/pages/{page:[0-9]{1,4}}", self._page_picture)
         app.router.add_post("/api/files/{place:chat|mail}/{id:[0-9]{1,15}}/{what:share|replace}", self._change_file)
+        app.router.add_get("/api/files/{place:chat|mail}/{id:[0-9]{1,15}}/live", self._live)
+        app.router.add_get("/made/{key}/{place:chat|mail}/{id:[0-9]{1,15}}/{until:[0-9]{1,12}}/{sig:[0-9a-f]{64}}/{path:.*}", self._made)
         app.router.add_post("/api/calendar", self._plan)
         app.router.add_post("/api/calendar/{id:(?:c|leave)[0-9]{1,15}}/delete", self._unplan)
         app.router.add_get("/api/debug", self._calls)
@@ -138,7 +144,8 @@ class OfficePC:
         except web.HTTPException as e:
             e.headers.update(self._headers)
             raise
-        response.headers.update(self._headers)
+        if not request.path.startswith("/made/"):  # those have stricter ones of their own
+            response.headers.update(self._headers)
         if request.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         return response
@@ -195,6 +202,7 @@ class OfficePC:
     async def _state(self, request: web.Request) -> web.Response:
         w = self._world(request)
         limits = w.s.stat_limits
+        live = w.works.places()
         answer = web.json_response({
             "companies": [{"key": o.scenario.key, "name": o.scenario.company} for o in self.bot.offices],
             "setup": self.founder.status if self.founder else None,
@@ -210,8 +218,10 @@ class OfficePC:
             "contacts": w.contacts.view(), "press": w.contacts.press() if w.s.settings.contacts_enabled else [], "money": w.projects.money(),
             "calendar": self._calendar(w), "mails": w.mail.view(), "employees": self._employees(w), "tree": self._tree(w),
             "files": [{"place": f["place"], "id": f["id"], "ts": f["ts"], "from": f["author"] or w.s.player_full_name, "title": f["title"], "name": f["name"], "size": f["size"],
-                       "outside": bool(f["outside"]), "root": f["root"], "shared": f["shared"],
+                       "live": (f["place"], f["id"]) in live, "outside": bool(f["outside"]), "root": f["root"], "shared": f["shared"],
                        "versions": [{**v, "by": v["by"] or w.s.player_full_name} for v in f["versions"]]} for f in w.state.files()],
+            "sites": [{"address": j["address"], "title": j["title"], "place": j["place"], "id": j["file"], "ts": j["ended"], "by": a.name if (a := w.s.agent(j["who"])) else "A former colleague"}
+                      for j in w.works.sites()],
             "groups": [{"id": f"group:{g}", "name": f"{g}@", "email": w.mail.email(f"group:{g}"), "size": len(m)} for g, m in w.mail.groups().items()],
         })
         answer.enable_compression()  # it is asked for every ten seconds, and full calendars are long
@@ -423,6 +433,54 @@ class OfficePC:
             stem, dot, ext = found[0].rpartition(".")
             found = (f"{stem or ext} (version {p['version']}){dot}{ext if stem else ''}", found[1])
         return self._download(found)
+
+    # --- what was made here: a website simply opens (engine/works.py) ---------------------------
+    # It is code nobody checked, so it runs in a sandbox: it isn't the office PC, has no login, and can fetch nothing but its own files. A sandboxed page sends no cookie, so
+    # the address itself is the key: signed, for one file, for a day.
+    def _made_sig(self, *what) -> str:
+        return hmac.new(self._key, ("made\0" + "\0".join(map(str, what))).encode(), hashlib.sha256).hexdigest()
+
+    async def _live(self, request: web.Request) -> web.Response:
+        w, place, fid = self._world(request), request.match_info["place"], int(request.match_info["id"])
+        if (place, fid) not in w.works.places() or (found := w.state.file(place, fid)) is None:
+            raise web.HTTPNotFound()
+        try:
+            names = [n for n, _ in await asyncio.to_thread(contents, *found)]
+        except (Unreadable, zipfile.BadZipFile):
+            return self._no("This file can't be opened. Download it instead.")
+        until = int(time.time()) + 86400
+        return web.json_response({"base": f"/made/{quote(w.s.key, safe='')}/{place}/{fid}/{until}/{self._made_sig(w.s.key, place, fid, until)}/", "entry": entry(names), "files": names})
+
+    async def _made(self, request: web.Request) -> web.Response:
+        m = request.match_info
+        key, place, fid, until = m["key"], m["place"], int(m["id"]), int(m["until"])
+        w = next((o.world for o in self.bot.offices if o.world.s.key == key), None)
+        if w is None or until < time.time() or not hmac.compare_digest(m["sig"], self._made_sig(key, place, fid, until)) or (place, fid) not in w.works.places():
+            raise web.HTTPNotFound()
+        if (got := self._opened.get((key, place, fid))) is None:
+            try:
+                got = dict(await asyncio.to_thread(contents, *w.state.file(place, fid)))
+            except (TypeError, Unreadable, zipfile.BadZipFile):
+                raise web.HTTPNotFound() from None
+            self._opened[(key, place, fid)] = got
+            while len(self._opened) > 4:
+                self._opened.pop(next(iter(self._opened)))
+        path = m["path"]
+        if path not in got and (path == "" or path.endswith("/")):
+            path += "index.html"
+        if path not in got:
+            raise web.HTTPNotFound()
+        host = request.host if re.fullmatch(r"[A-Za-z0-9.\-]+(:\d+)?|\[[0-9A-Fa-f:]+\](:\d+)?", request.host or "") else "invalid.invalid"
+        own = f"{host}{request.path[:request.path.index(m['sig']) + 65]}"
+        kind, body = media_type(path), got[path]
+        if is_page(path):  # the browser of the office PC can't look into a sandbox, so the page tells it where it is
+            where = json.dumps(path).replace("<", "\\u003c")
+            body += f"\n<script>if (parent !== window) parent.postMessage({{ madePage: {where} }}, '*');</script>".encode()
+        return web.Response(body=body, content_type=kind, charset="utf-8" if kind.startswith("text/") or kind == "image/svg+xml" else None, headers={
+            "Content-Security-Policy": f"sandbox allow-scripts allow-forms allow-modals allow-popups allow-pointer-lock allow-downloads; default-src {own} 'unsafe-inline' 'unsafe-eval' data: blob:; "
+                                       "form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
+            "Access-Control-Allow-Origin": "*",  # a sandboxed page is a stranger to its own files; whoever has the address may read them anyway
+            "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "private, no-cache"})
 
     async def _as_pdf(self, request: web.Request) -> tuple[str, bytes]:
         """(a mark that is different for every content, the file as PDF). Raises Unreadable."""

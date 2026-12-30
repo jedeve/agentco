@@ -273,6 +273,11 @@ class Settings:
     doc_offer_chance: float = 0.05  # chance an unprompted message offers to attach a document (0 = only when you ask)
     doc_gap_minutes: float = 180  # minimum time between two documents nobody asked for
     max_docs_per_day: int = 3  # unprompted documents per day
+    # real work: whatever you would ask Claude for, made in the workshop (engine/works.py; needs WORKSHOP_URL, which docker-compose.yml sets)
+    works_enabled: bool = True
+    max_works_per_day: int = 6  # jobs per day, all companies together; one job is a whole Claude Code session, so it uses far more than a chat message
+    work_minutes: float = 30  # a job that takes longer is handed over as far as it got
+    work_model: str = ""  # empty = the main model
     # the shared drive: colleagues change files on their own when something makes them out of date (engine/papers.py; only while the office PC is on)
     max_file_edits_per_day: int = 6  # one call to the main model each; 0 = files only change when you ask
     file_edit_gap_minutes: float = 45  # minimum time between two of those

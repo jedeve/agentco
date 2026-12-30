@@ -2,7 +2,7 @@
 const $ = (id) => document.getElementById(id);
 const COLORS = ["#9a3f5c", "#8a5a12", "#23744a", "#5b4a9c", "#1f6f86", "#a34a22", "#52606f"];
 const APPS = {
-  intranet: { name: "Intranet", color: "#2b6f77", icon: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c-6 6-6 12 0 18M12 3c6 6 6 12 0 18" },
+  intranet: { name: "Internet", color: "#2b6f77", icon: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c-6 6-6 12 0 18M12 3c6 6 6 12 0 18" },
   chat: { name: "Chat", color: "#1f6f86", icon: "M4 5h16v11H11l-5 4v-4H4z" },
   mail: { name: "Mail", color: "#1c56bd", icon: "M3 6h18v13H3zM3 7l9 7 9-7" },
   employees: { name: "Employees", color: "#5b4a9c", icon: "M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM2 21v-1a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v1M16 3.5a4 4 0 0 1 0 7M18.500 14.500a6 6 0 0 1 3.500 5.500v1" },
@@ -600,10 +600,71 @@ function lookOut() {
   if (told.size !== before) memory.set("told:" + data.key, [...told].slice(-200));
 }
 
-// --- the intranet: the company's own pages, made from what the PC already knows. Nothing comes from the internet.
-const PAGES = { home: "Home", people: "Phone book", projects: "Projects", days: "Days off" };
-let pages = ["home"], pageAt = 0, loadingPage;
-const site = () => `intranet://${data.key}/${pages[pageAt]}`;
+// --- the browser (called Internet on the screen, intranet in here): the company's own pages, made from what the PC already knows. Nothing comes from the real internet.
+// It also opens the websites that were made here, on an address of their own. Those run in a sandbox, and the page is then "site:<address>/<path>".
+const PAGES = { home: "Home", people: "Phone book", projects: "Projects", days: "Days off", sites: "Websites" };
+const SANDBOX = "allow-scripts allow-forms allow-modals allow-popups allow-pointer-lock allow-downloads";
+let pages = ["home"], pageAt = 0, loadingPage, web = null; // web: the website that is open
+const site = () => (pages[pageAt].startsWith("site:") ? pages[pageAt].slice(5).replace(/\/$/, "") : pages[pageAt].startsWith("lost:") ? pages[pageAt].slice(5) : `internet://${data.key}/${pages[pageAt]}`);
+function browse(text) { // what you typed in the address bar
+  const typed = text.trim();
+  if (!typed) return;
+  const [, own] = typed.match(/^int(?:er|ra)net:\/\/(?:[^/]*\/)?(\w*)\/?$/i) || [];
+  const [, host, path] = typed.match(/^(?:https?:\/\/)?([^/?#]+)\/?([^?#]*)/i) || [];
+  const name = host?.toLowerCase().replace(/^www\./, "");
+  const found = data.sites.find((s) => s.address === host?.toLowerCase()) || data.sites.find((s) => s.address.replace(/^www\./, "") === name);
+  const page = own !== undefined ? own.toLowerCase() || "home" : !path && Object.keys(PAGES).find((id) => id === typed.toLowerCase() || PAGES[id].toLowerCase() === typed.toLowerCase());
+  $("web-address").blur();
+  visit(PAGES[page] ? page : found ? `site:${found.address}/${path}` : "lost:" + typed.slice(0, 200));
+}
+function openSite(address) {
+  setOpen("intranet", true);
+  visit(`site:${address}/`);
+}
+addEventListener("message", (e) => { // a page of the website says which one it is, after you clicked a link in it
+  const path = e.data?.madePage, now = pages[pageAt];
+  if (!web?.frame || e.source !== web.frame.contentWindow || !web.files?.includes(path) || path === web.at || !now.startsWith(`site:${web.address}/`)) return;
+  web.at = path;
+  pages = [...pages.slice(0, pageAt + 1), `site:${web.address}/${shortPath(path)}`];
+  pageAt = pages.length - 1;
+  draw();
+});
+const siteRoot = () => web.entry.slice(0, web.entry.lastIndexOf("/") + 1);
+const shortPath = (path) => (path === web.entry ? "" : path.startsWith(siteRoot()) ? path.slice(siteRoot().length) : "/" + path);
+function longPath(path) { // the file behind an address, or undefined
+  if (path === "") return web.entry;
+  const at = path.startsWith("/") ? path.slice(1) : siteRoot() + path;
+  let plain = at;
+  try { plain = decodeURIComponent(at); } catch { /* then it is a name with a % in it */ }
+  return [at, plain].flatMap((x) => [x, x.replace(/\/$/, "") + "/index.html", x.replace(/\/$/, "") + ".html"]).find((x) => web.files.includes(x));
+}
+function lostPage(title, text) {
+  return [el("h3", {}, title), el("p", {}, text), el("div", { class: "buttons" }, el("button", { class: "plain", onclick: () => visit("sites") }, "Websites"), el("button", { class: "plain", onclick: () => visit("home") }, "Home"))];
+}
+function drawSite(view, page) {
+  const slash = page.indexOf("/"), address = page.slice(5, slash), path = page.slice(slash + 1);
+  const s = data.sites.find((x) => x.address === address);
+  const say = (...what) => { if (web) web.frame = null; view.classList.remove("site"); if (changed("intranet", [page, web?.id, web?.error, what.length])) view.replaceChildren(...what); };
+  if (!s) return say(...lostPage("This site can't be reached", `There is no website at ${address}.`));
+  if (web?.key !== data.key || web.address !== address || web.id !== s.id || web.place !== s.place) { // the first time, or there is a new version
+    const asked = web = { key: data.key, address, place: s.place, id: s.id };
+    say(el("p", { class: "empty" }, "Opening..."));
+    call(`${fileUrl(s)}/live`).then((d) => Object.assign(asked, d), (e) => { asked.error = e.message; }).finally(() => { if (web === asked) draw(); });
+    return;
+  }
+  if (web.error) return say(...lostPage("This site can't be opened", web.error));
+  if (!web.base) return;
+  const at = longPath(path);
+  if (!at) return say(...lostPage("Page not found", `${address} has no page called ${path}.`));
+  const url = web.base + at.split("/").map(encodeURIComponent).join("/");
+  if (!web.frame?.isConnected) {
+    delete drawn.intranet;
+    view.classList.add("site");
+    web.frame = el("iframe", { src: url, title: s.title, sandbox: SANDBOX });
+    view.replaceChildren(web.frame);
+  } else if (web.at !== at) web.frame.contentWindow.location.replace(new URL(url, location.href).href); // back or forward: not one more step in the history of the real browser
+  web.at = at;
+}
 function visit(page) {
   if (page === pages[pageAt]) return reload();
   pages = [...pages.slice(0, pageAt + 1), page];
@@ -613,11 +674,13 @@ function visit(page) {
 function turnPage(n) {
   if (pages[pageAt + n] === undefined) return;
   pageAt += n;
-  reload();
+  if (web?.frame && pages[pageAt].startsWith(`site:${web.address}/`)) draw(); // another page of the same website
+  else reload();
 }
 function reload() { // a moment of loading, as a browser has
   clearTimeout(loadingPage);
   delete drawn.intranet;
+  web = null;
   const view = $("web-page");
   if (!view) return;
   view.scrollTop = 0;
@@ -637,6 +700,10 @@ function intranetPage(page) {
     el("progress", { max: 100, value: p.progress, "aria-label": p.title }), el("p", { class: "small" }, `${p.owner}${p.customer ? `, for ${p.customer}` : ""}`));
   if (page === "people") return [el("h3", {}, "Phone book"), el("div", { class: "book" }, ...[...data.employees].sort((a, b) => a.name.localeCompare(b.name)).map((p) =>
     el("button", { class: "item", onclick: () => { person = p.id; setOpen("employees", true); } }, face(p.name), el("div", {}, el("strong", {}, p.name), el("div", { class: "sub" }, p.role)))))];
+  if (page === "sites") return [el("h3", {}, "Websites"), ...(data.sites.length ? data.sites.map((s) => el("button", { class: "item", onclick: () => visit(`site:${s.address}/`) },
+    el("div", {}, el("strong", {}, s.title), el("div", { class: "sub" }, `${s.address}, made by ${s.by}, ${fileDate(s.ts)}`))))
+    : [el("p", { class: "small" }, "No websites yet. Ask somebody in the company to make one.")])];
+  if (page.startsWith("lost:")) return lostPage("This site can't be reached", `${page.slice(5)} is not one of the company's websites. This browser opens only sites that were made here, not the real internet.`);
   if (page === "projects") return [el("h3", {}, "Projects"), ...(data.projects.length ? data.projects.map(project) : [el("p", { class: "small" }, "No projects are running.")])];
   if (page === "days") {
     const holidays = Object.entries(data.holidays).filter(([d]) => d >= today).sort().slice(0, 12);
@@ -661,21 +728,25 @@ function drawIntranet(body) {
         nav("web-back", "Back", "M20 12H4M11 5l-7 7 7 7", () => turnPage(-1)),
         nav("web-forward", "Forward", "M4 12h16M13 5l7 7-7 7", () => turnPage(1)),
         nav("web-reload", "Reload", "M20 12a8 8 0 1 1-2.300-5.600M20 3v5h-5", reload),
-        el("input", { id: "web-address", class: "path", readonly: "", "aria-label": "Address" })),
+        el("input", { id: "web-address", class: "path", "aria-label": "Address", autocomplete: "off", spellcheck: "false", onfocus: (e) => e.target.select(), onblur: () => { $("web-address").value = site(); },
+          onkeydown: (e) => { if (e.key === "Enter") browse(e.target.value); if (e.key === "Escape") e.target.blur(); } })),
       el("div", { id: "web-bar", hidden: "" }),
-      el("nav", { class: "web-menu", id: "web-menu", "aria-label": "Intranet pages" }, ...Object.entries(PAGES).map(([id, name]) => el("button", { "data-page": id, onclick: () => visit(id) }, name))),
+      el("nav", { class: "web-menu", id: "web-menu", "aria-label": "Company pages" }, ...Object.entries(PAGES).map(([id, name]) => el("button", { "data-page": id, onclick: () => visit(id) }, name))),
       el("div", { id: "web-page" }));
     delete drawn.intranet;
     clearTimeout(loadingPage);
     loadingPage = null;
   }
   if (loadingPage) return;
+  if (web && web.key !== data.key) { web = null; pages = ["home"]; pageAt = 0; delete drawn.intranet; } // another company has other websites
   const page = pages[pageAt];
-  $("web-address").value = site();
+  if (document.activeElement !== $("web-address")) $("web-address").value = site(); // not while you are typing
   $("web-back").disabled = pageAt === 0;
   $("web-forward").disabled = pageAt === pages.length - 1;
   for (const b of $("web-menu").children) b.setAttribute("aria-current", String(b.dataset.page === page));
-  if (!changed("intranet", [data.key, page, data.company, day(data.now), data.ongoing, data.out, data.projects, data.holidays, data.leave, data.holiday,
+  if (page.startsWith("site:")) return drawSite($("web-page"), page);
+  $("web-page").classList.remove("site");
+  if (!changed("intranet", [data.key, page, data.sites, data.company, day(data.now), data.ongoing, data.out, data.projects, data.holidays, data.leave, data.holiday,
     data.employees.map((p) => [p.id, p.name, p.role]), data.calendar.filter((e) => e.mine && e.end > data.now)])) return;
   const view = $("web-page"), scroll = view.scrollTop;
   view.replaceChildren(...intranetPage(page));
@@ -1047,7 +1118,9 @@ function foldAll() {
 // A folder is "" (the company), "all", "doc", "sheet", "outside", "people" or "people/<name>".
 const FOLDERS = { all: "Recent files", doc: "Documents", sheet: "Spreadsheets", outside: "From outside", people: "People" };
 const TYPES = { doc: "Word document", sheet: "Excel workbook", outside: "Outside letter" };
-const typeOf = (f) => (f.outside ? TYPES.outside : { docx: TYPES.doc, xlsx: TYPES.sheet, pdf: "PDF file", csv: "CSV file" }[f.name.split(".").pop().toLowerCase()] || "Text file");
+const LIVE = { zip: "Website or folder", html: "Web page", htm: "Web page", svg: "Drawing", png: "Picture", jpg: "Picture", jpeg: "Picture", gif: "Picture", webp: "Picture", avif: "Picture",
+  pptx: "Presentation", mp3: "Sound", wav: "Sound", ogg: "Sound", m4a: "Sound", mp4: "Film", webm: "Film" };
+const typeOf = (f) => (f.outside ? TYPES.outside : { docx: TYPES.doc, xlsx: TYPES.sheet, pdf: "PDF file", csv: "CSV file", ...LIVE }[f.name.split(".").pop().toLowerCase()] || "Text file");
 const COLUMNS = { name: "Name", from: "From", ts: "Date", type: "Type", size: "Size" };
 const kindOf = (f) => (f.outside ? "outside" : /\.(xls[xm]|csv|tsv)$/i.test(f.name) ? "sheet" : "doc");
 const fileKey = (f) => (f.root ? "root" + f.root : f.place + f.id); // the same file when it has changed
@@ -1115,7 +1188,8 @@ function openEntry(key) { // a folder opens, and so does a file
   if (f) openFile(f);
 }
 const canShow = (name) => /\.(pdf|docx|docm|xlsx|xlsm|csv|tsv|txt|md|log|json|ya?ml|xml|html?|ini|py|js|css|sql|srt|eml)$/i.test(name); // as in engine/pages.py and grid.py
-const openFile = (f) => (canShow(f.name) ? view(f) : download(f, f.name));
+const siteOf = (f) => data.sites.find((s) => s.place === f.place && s.id === f.id); // the newest version; an earlier one opens in the document window
+const openFile = (f) => (siteOf(f) ? openSite(siteOf(f).address) : f.live ? viewLive(f) : canShow(f.name) ? view(f) : download(f, f.name));
 const fileUrl = (f) => `/api/files/${f.place}/${f.id}`;
 const download = (f, name) => el("a", { href: `${fileUrl(f)}?c=${encodeURIComponent(data.key)}`, download: name }).click();
 const changedBy = (f) => (f.versions.length > 1 ? `Version ${f.versions[0].version}, changed by ${f.versions[0].by}, ${fileDate(f.versions[0].ts)}. ` : "");
@@ -1186,7 +1260,7 @@ function fileMenu(e) {
   const m = mailOf(f);
   const item = (name, action) => el("button", { role: "menuitem", onclick: () => { closeFileMenu(); action(); } }, name);
   const box = el("div", { id: "file-menu", role: "menu" },
-    (!f || canShow(f.name)) && item("Open", () => openEntry(key)),
+    (!f || f.live || canShow(f.name)) && item("Open", () => openEntry(key)),
     f && item("Download", () => download(f, f.name)),
     f && item("Send by mail", () => write({ to: [], cc: [], subject: f.title || f.name, body: "", file: { place: f.place, id: f.id, name: f.name } })),
     f?.root && !f.outside && item("Upload a new version", () => replaceFile(f)),
@@ -1288,8 +1362,8 @@ function drawFileInfo() { // the bar at the bottom: what is selected, or how muc
     art(kindOf(f), 40),
     el("div", {}, el("strong", {}, f.title || f.name), el("span", {}, `From ${f.from}, ${(f.versions.at(-1) || f).place === "mail" ? "by mail" : "in the chat"}, ${fileDate((f.versions.at(-1) || f).ts)}. ${changedBy(f)}${f.shared ? "Shared with everyone. " : ""}${typeOf(f)}, ${size(f.size)}`)),
     m && el("button", { class: "plain", onclick: () => showMail(m) }, "Show the mail"),
-    canShow(f.name) && el("button", { class: "plain", onclick: () => download(f, f.name) }, "Download"),
-    el("button", { class: "primary", onclick: () => openEntry(fileKey(f)) }, canShow(f.name) ? "Open" : "Download"),
+    (f.live || canShow(f.name)) && el("button", { class: "plain", onclick: () => download(f, f.name) }, "Download"),
+    el("button", { class: "primary", onclick: () => openEntry(fileKey(f)) }, f.live || canShow(f.name) ? "Open" : "Download"),
   ].filter(Boolean) : [el("span", {}, `${count} ${count === 1 ? "item" : "items"}`)]));
 }
 
@@ -1306,12 +1380,43 @@ async function view(f) {
   }
   if (viewing === asked) draw();
 }
+async function viewLive(f) { // something that was made here: a website, a drawing, a game. It runs in a sandbox of its own.
+  const asked = viewing = { key: data.key, place: f.place, id: f.id, name: f.name, live: true };
+  delete drawn.viewer;
+  if (minimized.has("viewer")) setMinimized("viewer", false);
+  setOpen("viewer", true);
+  try {
+    Object.assign(asked, await call(`${fileUrl(f)}/live`));
+  } catch (e) {
+    asked.error = e.message;
+  }
+  if (viewing === asked) draw();
+}
+function drawLive(body) {
+  if (!changed("viewer", ["live", viewing.key, viewing.place, viewing.id, viewing.base, viewing.entry, viewing.error])) return;
+  body.dataset.live = "1";
+  const at = (name) => viewing.base + name.split("/").map(encodeURIComponent).join("/");
+  const looks = (name) => /\.(html?|svg|png|jpe?g|gif|webp|avif|mp3|wav|ogg|m4a|mp4|webm|txt|md|json|css|js|py|csv)$/i.test(name);
+  const show = (name) => { viewing.entry = name; draw(); };
+  body.replaceChildren(...[
+    el("div", { class: "tools paper-tools" },
+      viewing.files?.length > 1 && viewing.entry && el("button", { class: "plain", onclick: () => show("") }, "All files"),
+      el("span", {}, viewing.entry && viewing.files.length > 1 ? viewing.entry : ""),
+      viewing.entry && el("a", { class: "plain", href: at(viewing.entry), target: "_blank", rel: "noopener noreferrer" }, "Open in a new tab"),
+      el("button", { class: "plain", onclick: () => download(viewing, viewing.name) }, "Download")),
+    viewing.entry ? el("iframe", { class: "live", src: at(viewing.entry), title: viewing.name, sandbox: "allow-scripts allow-forms allow-modals allow-popups allow-pointer-lock allow-downloads" })
+      : viewing.files ? el("ul", { class: "live-files" }, ...viewing.files.map((name) => el("li", {}, looks(name) ? el("button", { class: "plain", onclick: () => show(name) }, name) : name)))
+        : el("p", { class: "empty" }, viewing.error || "Opening..."),
+  ]);
+}
 function zoom(to) {
   memory.set("page-zoom", pageZoom = Math.min(3, Math.max(.5, to)));
   draw();
 }
 function drawViewer(body) {
   $("w-viewer").querySelector("h2").textContent = viewing.name + (viewing.version ? ` (version ${viewing.version})` : "");
+  if (viewing.live) { drawLive(body); return; }
+  if (body.dataset.live) { body.replaceChildren(); delete body.dataset.live; }
   if (!body.firstChild) {
     const tool = (label, path, action) => el("button", { class: "nav", "aria-label": label, title: label, onclick: action }, icon(path));
     const sheets = el("div", { class: "sheets", id: "sheets", tabindex: "0", role: "region", "aria-label": "Pages" });
