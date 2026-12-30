@@ -1040,7 +1040,7 @@ const TYPES = { doc: "Word document", sheet: "Excel workbook", outside: "Outside
 const typeOf = (f) => (f.outside ? TYPES.outside : { docx: TYPES.doc, xlsx: TYPES.sheet, pdf: "PDF file", csv: "CSV file" }[f.name.split(".").pop().toLowerCase()] || "Text file");
 const COLUMNS = { name: "Name", from: "From", ts: "Date", type: "Type", size: "Size" };
 const kindOf = (f) => (f.outside ? "outside" : /\.(xls[xm]|csv|tsv)$/i.test(f.name) ? "sheet" : "doc");
-const fileKey = (f) => f.place + f.id;
+const fileKey = (f) => (f.root ? "root" + f.root : f.place + f.id); // the same file when it has changed
 const size = (n) => (n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
 const fileDate = (ts) => format(ts, { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
 const ART = {
@@ -1102,7 +1102,33 @@ function setView(view) {
 function openEntry(key) { // a folder opens; a file is downloaded, because a browser can't show it
   if (key.startsWith("folder:")) { goTo(key.slice(7)); $("file-list").querySelector(".entry")?.focus(); return; }
   const f = data.files.find((x) => fileKey(x) === key);
-  if (f) el("a", { href: `/api/files/${f.place}/${f.id}?c=${encodeURIComponent(data.key)}`, download: f.name }).click();
+  if (f) download(f, f.name);
+}
+const fileUrl = (f) => `/api/files/${f.place}/${f.id}`;
+const download = (f, name) => el("a", { href: `${fileUrl(f)}?c=${encodeURIComponent(data.key)}`, download: name }).click();
+const changedBy = (f) => (f.versions.length > 1 ? `Version ${f.versions[0].version}, changed by ${f.versions[0].by}, ${fileDate(f.versions[0].ts)}. ` : "");
+function shareFile(f) {
+  attempt(async () => {
+    await call(fileUrl(f) + "/share", { shared: !f.shared });
+    await refresh();
+    toast(f.shared ? `Only the people who were given ${f.name} can open it now.` : `Everyone in the company can open and change ${f.name} now.`);
+  });
+}
+function replaceFile(f) { // you changed it on your own computer
+  const chooser = el("input", { type: "file", accept: "." + f.name.split(".").pop(), onchange: () => {
+    const file = chooser.files[0];
+    if (!file) return;
+    if (file.size > MAX_FILE) { toast("That file is too big (at most 10 MB)."); return; }
+    const reader = new FileReader();
+    reader.onload = () => attempt(async () => {
+      await call(fileUrl(f) + "/replace", { name: file.name, data: reader.result.split(",")[1] || "" });
+      await refresh();
+      toast(`Everyone who has ${f.name} now has your version.`);
+    });
+    reader.onerror = () => toast("That file could not be opened.");
+    reader.readAsDataURL(file);
+  } });
+  chooser.click();
 }
 const mailOf = (f) => (f?.place === "mail" ? data.mails.find((m) => m.id === f.id) : null);
 function showMail(m) {
@@ -1150,6 +1176,9 @@ function fileMenu(e) {
   const box = el("div", { id: "file-menu", role: "menu" },
     item(f ? "Download" : "Open", () => openEntry(key)),
     f && item("Send by mail", () => write({ to: [], cc: [], subject: f.title || f.name, body: "", file: { place: f.place, id: f.id, name: f.name } })),
+    f?.root && !f.outside && item("Upload a new version", () => replaceFile(f)),
+    f?.root && item(f.shared ? "Stop sharing with everyone" : "Share with everyone", () => shareFile(f)),
+    ...(f ? f.versions.slice(1, 6).map((v) => item(`Version ${v.version}, ${fileDate(v.ts)}`, () => download(v, ""))) : []),
     m && item("Show the mail", () => showMail(m)),
     f && !f.outside && here() !== "people/" + f.from && item(`More from ${f.from}`, () => goTo("people/" + f.from)));
   box.addEventListener("keydown", (k) => {
@@ -1244,7 +1273,7 @@ function drawFileInfo() { // the bar at the bottom: what is selected, or how muc
   if (!changed("files-read", [data.key, f, !!m, count])) return;
   $("file-info").replaceChildren(...(f ? [
     art(kindOf(f), 40),
-    el("div", {}, el("strong", {}, f.title || f.name), el("span", {}, `From ${f.from}, ${f.place === "mail" ? "by mail" : "in the chat"}, ${fileDate(f.ts)}. ${typeOf(f)}, ${size(f.size)}`)),
+    el("div", {}, el("strong", {}, f.title || f.name), el("span", {}, `From ${f.from}, ${(f.versions.at(-1) || f).place === "mail" ? "by mail" : "in the chat"}, ${fileDate((f.versions.at(-1) || f).ts)}. ${changedBy(f)}${f.shared ? "Shared with everyone. " : ""}${typeOf(f)}, ${size(f.size)}`)),
     m && el("button", { class: "plain", onclick: () => showMail(m) }, "Show the mail"),
     el("button", { class: "primary", onclick: () => openEntry(fileKey(f)) }, "Download"),
   ].filter(Boolean) : [el("span", {}, `${count} ${count === 1 ? "item" : "items"}`)]));

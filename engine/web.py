@@ -98,6 +98,7 @@ class OfficePC:
         app.router.add_post("/api/mail/{id:[0-9]{1,15}}/{what:seen|delete}", self._mark)
         app.router.add_get("/api/mail/{id:[0-9]{1,15}}/file", self._file)
         app.router.add_get("/api/files/{place:chat|mail}/{id:[0-9]{1,15}}", self._any_file)
+        app.router.add_post("/api/files/{place:chat|mail}/{id:[0-9]{1,15}}/{what:share|replace}", self._change_file)
         app.router.add_post("/api/calendar", self._plan)
         app.router.add_post("/api/calendar/{id:(?:c|leave)[0-9]{1,15}}/delete", self._unplan)
         app.router.add_get("/api/debug", self._calls)
@@ -201,7 +202,8 @@ class OfficePC:
             "contacts": w.contacts.view(), "press": w.contacts.press() if w.s.settings.contacts_enabled else [], "money": w.projects.money(),
             "calendar": self._calendar(w), "mails": w.mail.view(), "employees": self._employees(w), "tree": self._tree(w),
             "files": [{"place": f["place"], "id": f["id"], "ts": f["ts"], "from": f["author"] or w.s.player_full_name, "title": f["title"], "name": f["name"], "size": f["size"],
-                       "outside": bool(f["outside"])} for f in w.state.files()],
+                       "outside": bool(f["outside"]), "root": f["root"], "shared": f["shared"],
+                       "versions": [{**v, "by": v["by"] or w.s.player_full_name} for v in f["versions"]]} for f in w.state.files()],
             "groups": [{"id": f"group:{g}", "name": f"{g}@", "size": len(m)} for g, m in w.mail.groups().items()],
         })
 
@@ -347,7 +349,9 @@ class OfficePC:
             if (found := w.state.file(d["place"], d["id"])) is None:
                 raise ValueError("That file isn't there any more.")
             name, data = found
-            old = next((p for p in w.state.papers() if p["name"] == name), None)
+            old = w.state.paper_of(d["place"], d["id"])
+            if old is not None and old["version"] != w.state.latest_paper(old["root"])["version"]:
+                old = None  # an earlier version: that must not become the newest one again
         else:
             try:
                 name, data = file_name(d.get("name")), base64.b64decode(str(d.get("data") or ""), validate=True)
@@ -403,7 +407,35 @@ class OfficePC:
         return self._download(self._world(request).state.mail_file(int(request.match_info["id"])))
 
     async def _any_file(self, request: web.Request) -> web.Response:
-        return self._download(self._world(request).state.file(request.match_info["place"], int(request.match_info["id"])))
+        state, place, fid = self._world(request).state, request.match_info["place"], int(request.match_info["id"])
+        found, p = state.file(place, fid), state.paper_of(place, fid)
+        if found and p and p["version"] < state.latest_paper(p["root"])["version"]:  # an earlier version must not be taken for the file as it is now
+            stem, dot, ext = found[0].rpartition(".")
+            found = (f"{stem or ext} (version {p['version']}){dot}{ext if stem else ''}", found[1])
+        return self._download(found)
+
+    async def _change_file(self, request: web.Request) -> web.Response:
+        """The shared drive: let the whole company in a file (or not any more), or put your own new version in its place."""
+        w, what = self._world(request), request.match_info["what"]
+        d = await self._json(request.clone(client_max_size=MAX_FILE * 4 // 3 + 64 * 1024) if what == "replace" else request)
+        if (p := w.state.paper_of(request.match_info["place"], int(request.match_info["id"]))) is None:
+            return self._no("Nobody can read that file, so it can't be shared or changed.")
+        p = w.papers.latest(p["id"])
+        if what == "share":
+            if not isinstance(d.get("shared"), bool):
+                raise web.HTTPBadRequest()
+            w.state.update_paper(p["id"], shared=int(d["shared"]))
+            return web.json_response({"ok": True})
+        try:
+            name, data = file_name(d.get("name")), base64.b64decode(str(d.get("data") or ""), validate=True)
+        except ValueError:
+            raise web.HTTPBadRequest() from None
+        try:
+            pid = await w.papers.replace(p, name, data)
+        except ValueError as e:  # also Unreadable
+            return self._no(str(e))
+        w.schedule(w.papers.sum_up(pid))
+        return web.json_response({"ok": True})
 
     @staticmethod
     def _download(found: tuple[str, bytes] | None) -> web.Response:

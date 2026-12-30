@@ -157,6 +157,13 @@ class State:
         for col, kind in (("gist", "TEXT"), ("idle", "INTEGER NOT NULL DEFAULT 0")):  # databases from before the calls were summed up
             if col not in have:
                 self.db.execute(f"ALTER TABLE calls ADD COLUMN {col} {kind}")
+        have = {r["name"] for r in self.db.execute("PRAGMA table_info(papers)")}
+        if "shared" not in have:  # 1 = the whole company may open it, not only its readers
+            self.db.execute("ALTER TABLE papers ADD COLUMN shared INTEGER NOT NULL DEFAULT 0")
+        if "file" not in have:  # which of `files` holds it; databases from before the shared drive: the one that was saved at the same moment
+            self.db.execute("ALTER TABLE papers ADD COLUMN file INTEGER")
+            for pid, name, ts in self.db.execute("SELECT id, name, ts FROM papers WHERE mail IS NULL").fetchall():
+                self.db.execute("UPDATE papers SET file=(SELECT id FROM files WHERE name=? AND ABS(ts-?)<120 ORDER BY ABS(ts-?) LIMIT 1) WHERE id=?", (name, ts, ts, pid))
         self.db.commit()
 
     # --- what went on in the background --------------------------------
@@ -338,13 +345,36 @@ class State:
         self.db.commit()
         return cur.lastrowid
 
-    def files(self, limit: int = 500) -> list[sqlite3.Row]:
-        """Newest first, without the contents. A file stays when you delete the mail it came with. No author: you mailed it yourself."""
-        return self.db.execute(
+    def files(self, limit: int = 500) -> list[dict]:
+        """Newest first, without the contents. A file stays when you delete the mail it came with. No author: you mailed it yourself.
+        A file that was changed is one entry, the newest version, with the others under `versions` (newest first)."""
+        rows = self.db.execute(
             """SELECT 'chat' AS place, id, ts, author, title, name, LENGTH(data) AS size, outside FROM files
                UNION ALL
                SELECT 'mail', id, ts, CASE direction WHEN 'in' THEN name END, subject, file_name, LENGTH(file_data), direction='in' AND (person='' OR person LIKE 'contact:%') FROM mails WHERE file_data IS NOT NULL
-               ORDER BY ts DESC, id DESC LIMIT ?""", (limit,)).fetchall()
+               ORDER BY ts DESC, id DESC""").fetchall()
+        papers = {}
+        for p in self.db.execute("SELECT id, root, version, shared, file, mail FROM papers ORDER BY id"):
+            papers |= {(place, p[place_id]): p for place, place_id in (("chat", "file"), ("mail", "mail")) if p[place_id]}
+        out, seen = [], {}
+        for r in rows:
+            f, p = dict(r), papers.get((r["place"], r["id"]))
+            if p is None:
+                out.append({**f, "root": None, "shared": False, "versions": []})
+                continue
+            if (top := seen.get(p["root"])) is None:
+                seen[p["root"]] = top = {**f, "root": p["root"], "paper": p["id"], "shared": False, "versions": []}
+                out.append(top)
+            elif p["id"] > top["paper"]:  # saved in the same second
+                top |= {**f, "paper": p["id"]}
+            top["author"], top["outside"] = f["author"], f["outside"]  # in the end those of the oldest: who it is from
+            top["versions"].append({"version": p["version"], "place": f["place"], "id": f["id"], "ts": f["ts"], "by": f["author"]})
+        shared = {r[0] for r in self.db.execute("SELECT root FROM papers WHERE shared=1 AND id IN (SELECT MAX(id) FROM papers GROUP BY root)")}
+        for f in out:
+            f["shared"] = f["root"] in shared
+            by = {v["version"]: v for v in f["versions"]}  # the same version sent to several people is one version, and the oldest says who made it
+            f["versions"] = [by[n] for n in sorted(by, reverse=True)]
+        return out[:limit]
 
     def file(self, place: str, fid: int) -> tuple[str, bytes] | None:
         query = "SELECT name, data FROM files WHERE id=?" if place == "chat" else "SELECT file_name, file_data FROM mails WHERE id=? AND file_data IS NOT NULL"
@@ -363,14 +393,22 @@ class State:
         """Newest first."""
         return self.db.execute("SELECT * FROM papers ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
 
+    def drive(self, limit: int = 300) -> list[sqlite3.Row]:
+        """Every file once, as it is now. The last changed first."""
+        return self.db.execute("SELECT * FROM papers WHERE id IN (SELECT MAX(id) FROM papers GROUP BY root) ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+    def latest_paper(self, root: int) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM papers WHERE root=? ORDER BY id DESC LIMIT 1", (root,)).fetchone()
+
+    def paper_of(self, place: str, fid: int) -> sqlite3.Row | None:
+        """What is in a file of the Files window."""
+        return self.db.execute(f"SELECT * FROM papers WHERE {'file' if place == 'chat' else 'mail'}=? ORDER BY id DESC LIMIT 1", (fid,)).fetchone()
+
     def paper(self, pid: int) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM papers WHERE id=?", (pid,)).fetchone()
 
-    def last_version(self, root: int) -> int:
-        return self.db.execute("SELECT MAX(version) FROM papers WHERE root=?", (root,)).fetchone()[0] or 1
-
     def update_paper(self, pid: int, **fields) -> None:
-        if not fields or set(fields) - {"gist", "readers"}:
+        if not fields or set(fields) - {"gist", "readers", "mail", "shared"}:
             raise ValueError(f"cannot update {sorted(fields)}")
         self.db.execute(f"UPDATE papers SET {','.join(f'{k}=?' for k in fields)} WHERE id=?", (*fields.values(), pid))
         self.db.commit()

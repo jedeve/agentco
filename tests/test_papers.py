@@ -194,7 +194,7 @@ class VersionTests(unittest.TestCase):
         w, _, llm = make(reply=answers("On it. [[SHEET: #1 | add rows]]", sheet=self.SHEET))
         post(w, "@vera add rows", [("Q3 budget.xlsx", xlsx())])
         _, who, name, data = w.files[0]
-        self.assertEqual((who, name), ("vera", "q3-budget-v2.xlsx"))
+        self.assertEqual((who, name), ("vera", "Q3 budget.xlsx"))  # it stays the same file
         ws = load_workbook(io.BytesIO(data))["Sheet"]
         self.assertEqual(ws["A1"].value, "Sheet")  # your own figures are not called an estimate
         self.assertEqual(ws.max_row, 83)  # nothing dropped
@@ -203,8 +203,12 @@ class VersionTests(unittest.TestCase):
         self.assertNotIn("#1 |", asked)
         two = w.state.papers()[0]
         self.assertEqual((two["root"], two["version"], two["owner"]), (1, 2, "vera"))
-        post(w, "@vera once more", [])  # from the first one again: still a number of its own
-        self.assertEqual(w.files[1][2], "q3-budget-v3.xlsx")
+        post(w, "@vera once more", [])  # they say #1, but the change is made in the file as it is now
+        self.assertEqual(w.files[1][2], "Q3 budget.xlsx")
+        self.assertIn("Fuel | 79", [c for c in llm.calls if "spreadsheet content" in c[1]][-1][2])
+        [f] = w.state.files()  # one file, from the boss, with what it was before; the last change changed nothing
+        self.assertEqual((f["author"], [(v["version"], v["by"]) for v in f["versions"]]), ("Boss", [(2, "Vera Okonkwo"), (1, "Boss")]))
+        self.assertEqual(w.state.file(f["versions"][-1]["place"], f["versions"][-1]["id"]), ("Q3 budget.xlsx", xlsx()))
 
     def test_new_version_of_their_own_document(self):
         doc = {"title": "Memo", "filename": "memo", "sections": [{"heading": "Costs", "paragraphs": ["Fuel is dear."], "bullets": []}]}
@@ -212,7 +216,7 @@ class VersionTests(unittest.TestCase):
         post(w, "@vera write a memo", [])
         llm.reply = answers("Sure. [[DOC: #1 | add figures]]", doc=doc)
         post(w, "@vera add figures to memo.docx", [])
-        self.assertEqual([f[2] for f in w.files], ["memo.docx", "memo-v2.docx"])
+        self.assertEqual([f[2] for f in w.files], ["memo.docx", "memo.docx"])
         self.assertIn("Fuel is dear.", [c for c in llm.calls if "write documents" in c[1]][-1][2])
 
     def test_too_long_to_write_again(self):
@@ -220,6 +224,111 @@ class VersionTests(unittest.TestCase):
         post(w, "@vera make it shorter", [("long.txt", b"word " * 5000)])
         self.assertEqual(w.files, [])
         self.assertIn("too long", said[-1][2])
+
+
+class DriveTests(unittest.TestCase):
+    """Files are changed in place, by whoever has them."""
+    DOC = {"title": "Plan", "filename": "plan", "sections": [{"heading": "Launch", "paragraphs": ["We launch in June."], "bullets": []}]}
+
+    def pc(self, reply, **settings):
+        w, said, llm = make(reply=reply, **settings)
+        w.mail.open = True
+        return w, said, llm
+
+    def speak(self, w, who="teo", mode="chatter", ch=CH):
+        async def go():
+            await w.speak(w.s.agent(who), w.s.channel(ch), mode)
+            await w.drain()
+        run(go())
+
+    def test_with_the_pc_on_a_change_is_not_sent(self):
+        w, said, _ = self.pc(answers("On it. [[DOC: #1 | launch in June]]", doc=self.DOC))
+        post(w, "@vera we launch in June", [("plan.docx", docx())])
+        self.assertEqual(w.files, [])
+        self.assertEqual(said[-1][1:], ("vera", "I've updated plan.docx on the shared drive."))
+        self.assertIn("We launch in June.", w.state.drive()[0]["text"])
+        self.assertIn("teo", w.papers.readers(w.state.drive()[0]))  # everybody who had it has the new one
+        w, _, _ = self.pc(answers("On it. [[DOC: #1 | launch in June]] [[VIA: chat]]", doc=self.DOC))
+        post(w, "@vera we launch in June, post it here", [("plan.docx", docx())])
+        self.assertEqual([f[2] for f in w.files], ["plan.docx"])
+
+    def test_a_colleague_changes_it_unasked(self):
+        w, said, llm = self.pc(answers(doc=self.DOC))
+        post(w, "@vera look", [("plan.docx", docx())])
+        said.clear()
+        llm.reply = answers("PASS [[EDIT: #1 | the launch is in June]]", doc=self.DOC)
+        self.speak(w)
+        self.assertEqual((said, w.files), ([], []))  # nobody is bothered with it
+        now = w.state.drive()[0]
+        self.assertEqual((now["version"], w.state.files()[0]["versions"][0]["by"]), (2, "Teo Lindqvist"))
+        self.assertIn("updated the shared file plan.docx", w.state.recent(CH, 1)[0]["text"])
+        self.assertIn("SHARED FILES", prompts(llm)[-1][2])
+        self.speak(w)  # too soon
+        self.assertNotIn("SHARED FILES", prompts(llm)[-1][2])
+        self.assertEqual(w.state.drive()[0]["version"], 2)
+        w.clock[0] += 3600
+        w.s.settings.max_file_edits_per_day = 1
+        self.speak(w)
+        self.assertEqual(w.state.drive()[0]["version"], 2)
+
+    def test_not_what_they_do_not_have_nor_without_the_pc(self):
+        w, _, llm = self.pc(answers())
+        post(w, "between us", [("secret.docx", docx())], ch="dm-vera")
+        llm.reply = answers("Hm. [[EDIT: #1 | x]]", doc=self.DOC)
+        self.speak(w)
+        self.assertEqual(w.state.drive()[0]["version"], 1)
+        w.mail.open = False
+        self.speak(w, "vera")
+        self.assertEqual(w.state.drive()[0]["version"], 1)
+        w.mail.open = True
+        w.state.update_paper(1, shared=1)  # you let everyone in
+        self.speak(w)
+        self.assertEqual((w.state.drive()[0]["version"], w.state.drive()[0]["shared"]), (2, 1))
+
+    def test_two_changes_at_once_are_both_kept(self):
+        w, _, llm = self.pc(answers())
+        post(w, "@vera look", [("plan.docx", docx())])
+        n = []
+
+        def reply(model, system, user):
+            n.append(user)
+            return json.dumps({**self.DOC, "sections": [{"heading": "", "paragraphs": [f"Change {len(n)}"], "bullets": []}]})
+        llm.reply = reply
+
+        async def go():
+            import asyncio
+            await asyncio.gather(*(w.revise(w.s.agent(i), w.s.channel(CH), w.state.paper(1), "x") for i in ("vera", "marcus")))
+        run(go())
+        self.assertIn("Change 1", n[1])  # the second starts from what the first made
+        self.assertEqual(w.state.drive()[0]["version"], 3)
+
+    def test_you_post_it_again(self):
+        w, _, _ = self.pc(answers())
+        post(w, "@vera look", [("plan.txt", b"May")])
+        post(w, "@vera changed it", [("plan.txt", b"June")])
+        self.assertEqual([(p["text"], p["version"]) for p in w.state.drive()], [("June", 2)])
+        post(w, "just you", [("plan.txt", b"July")], ch="dm-vera")  # the others must not get to read this one
+        self.assertEqual([(p["text"], p["version"]) for p in w.state.drive()], [("July", 1), ("June", 2)])
+
+    def test_database_from_before(self):
+        import tempfile
+
+        from engine.state import State
+        with tempfile.TemporaryDirectory() as d:
+            s = State(f"{d}/x.db")
+            for name, version in (("plan.docx", 1), ("plan-v2.docx", 2)):
+                fid = s.add_file(100.0 * version, "vera", "Vera", "Plan", name, b"x")
+                s.add_paper(ts=100.0 * version, owner="vera", title="Plan", name=name, text=name, cut=0, gist="", readers='["vera"]', mail=None, root=1 if version > 1 else None, version=version)
+            s.db.execute("ALTER TABLE papers DROP COLUMN file")
+            s.db.execute("ALTER TABLE papers DROP COLUMN shared")
+            s.db.commit()
+            s.db.close()
+            s = State(f"{d}/x.db")
+            [f] = s.files()
+            self.assertEqual((f["name"], f["id"], [v["version"] for v in f["versions"]]), ("plan-v2.docx", fid, [2, 1]))
+            from engine.papers import Papers
+            self.assertEqual(Papers.next_name(s.drive()[0], "docx"), "plan.docx")
+            s.db.close()
 
 
 class MeetingTests(unittest.TestCase):
@@ -245,11 +354,19 @@ class MailTests(unittest.TestCase):
         self.assertEqual([(f["place"], f["author"]) for f in w.state.files()], [("mail", None)])
         self.assertEqual(json.loads(w.state.papers()[0]["readers"]), ["vera"])
 
-    def test_new_version_comes_back_on_the_mail(self):
+    def test_change_by_mail_is_made_on_the_drive(self):
         w, _, _ = make(reply=answers("Here it is. [[SHEET: #1 | add crew]]", sheet=VersionTests.SHEET))
         write(w, to="vera", subject="Budget", body="Add the crew", file=self.FILE)
-        self.assertEqual(inbox(w)[0]["file_name"], "budget-v2.xlsx")
+        self.assertIsNone(inbox(w)[0]["file_name"])  # it is on the shared drive
+        self.assertIn("I've updated budget.xlsx on the shared drive.", inbox(w)[0]["body"])
         self.assertEqual([p["version"] for p in w.state.papers()], [2, 1])
+
+    def test_sent_only_if_you_ask(self):
+        w, _, _ = make(reply=answers("Here it is. [[SHEET: #1 | add crew]] [[VIA: mail]]", sheet=VersionTests.SHEET))
+        write(w, to="vera", subject="Budget", body="Add the crew and mail it to me", file=self.FILE)
+        self.assertEqual(inbox(w)[0]["file_name"], "budget.xlsx")
+        [f] = w.state.files()  # on the drive and on the mail: still one
+        self.assertEqual([v["version"] for v in f["versions"]], [2, 1])
 
     def test_outsider_only_gets_what_is_on_the_mail(self):
         w, _, llm = make(reply=answers("Thank you."))
@@ -280,6 +397,30 @@ class WebFileTests(_Web):
             self.assertEqual((await send(bad)).status, status, bad)
         self.assertIn("kind of file", (await (await send({"name": "a.zip", "data": "UEs="})).json())["error"])
         self.assertEqual((await self.c.post("/api/pause", json={"paused": True, "x": "x" * 100_000})).status, 413)  # the others stay small
+
+    async def test_share_and_replace(self):
+        await self.login()
+        self.llm.reply = answers()
+        b64 = lambda b: base64.b64encode(b).decode()  # noqa: E731
+        await self.c.post("/api/mail", json={"to": ["vera"], "subject": "x", "body": "x", "file": {"name": "plan.txt", "data": b64(b"May")}})
+        await self.w.drain()
+        files = lambda: self.c.get("/api/state")  # noqa: E731
+        [f] = (await (await files()).json())["files"]
+        at = f"/api/files/{f['place']}/{f['id']}"
+        self.assertEqual((await self.c.post(at + "/share", json={"shared": True})).status, 200)
+        self.assertEqual([p["name"] for p in self.w.papers.known("marcus")], ["plan.txt"])
+        self.assertEqual((await self.c.post(at + "/replace", json={"name": "my plan.txt", "data": b64(b"June")})).status, 200)
+        await self.w.drain()
+        [f] = (await (await files()).json())["files"]
+        self.assertEqual((f["name"], f["shared"], [v["version"] for v in f["versions"]]), ("plan.txt", True, [2, 1]))
+        self.assertEqual(await (await self.c.get(f"/api/files/{f['place']}/{f['id']}")).read(), b"June")
+        before = await self.c.get(at)
+        self.assertEqual(await before.read(), b"May")  # what it was before
+        self.assertIn("plan%20%28version%201%29.txt", before.headers["Content-Disposition"])
+        self.assertEqual((await self.c.post(at + "/share", json={"shared": False})).status, 200)
+        self.assertEqual(self.w.papers.known("marcus"), [])
+        for path, body in ((at + "/replace", {"name": "a.docx", "data": "eA=="}), (at + "/replace", {"name": "a.txt", "data": "!!"}), (at + "/share", {"shared": 1}), ("/api/files/chat/999/share", {"shared": True})):
+            self.assertEqual((await self.c.post(path, json=body)).status, 400, path)
 
 
 for name in [n for n in dir(_Web) if n.startswith("test_")]:  # those run in their own file

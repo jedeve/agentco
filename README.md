@@ -100,7 +100,8 @@ is the boss: they can answer mail and so decide on proposals.
 - **Employees:** everyone on the payroll, with role, manager, status, salary, team and performance reviews. People who have left are not listed.
 - **Company tree:** who works for whom, with what everyone is working on, how far it is, for whom, and who is stuck, late, out or waiting for you. Open positions and people who are about
   to start are in it too. Fold a branch away with its arrow, or show only who has work, who is stuck or who is out. Click someone for the details.
-- **Files:** every document, spreadsheet and outside letter you were given, and the files you gave to others, in the chat or by mail. It works like the file
+- **Files:** the shared drive: every document, spreadsheet and outside letter you were given, and the files you gave to others, in the chat or by mail. Each file is there once and always
+  up to date; right-click it for its earlier versions, to upload your own changed version, or to share it with everyone. See [The shared drive](#the-shared-drive). It works like the file
   explorer on a PC: folders by kind and by person, back, forward and up, a list you can sort or large icons, a right-click menu and arrow keys.
   Double-click opens a folder or downloads a file; right-click to send one by mail. A file
   stays here when you delete its mail. Files posted in the chat before this app existed are only in the chat.
@@ -301,10 +302,22 @@ Post a Word, Excel, PDF or text file (at most 10 MB, 3 per message) in the chat,
 - **Who knows it:** the people in that channel, or on that mail. Nobody else, until you or a colleague shows it to them ("let Marcus read this too"). If you ask for a
   meeting while you are talking about a file, everybody who comes has read it.
 - **Later on** they remember what it was about, and look it up again when you name it ("back to that budget").
-- **Changes:** "section 2 is too vague, and add the costs" gets you a new version (`plan-v2.docx`), also of a document they made themselves. The old one stays. A new version has the
-  company's own layout, not yours, and no formulas. A file of more than about 12,000 characters is too long to write out again, so ask for the part you want changed.
+- **Changes:** "section 2 is too vague, and add the costs" changes the file itself, also a document they made themselves. See [The shared drive](#the-shared-drive). A changed file has the
+  company's own layout, not yours, and no formulas; your original is kept as an earlier version. A file of more than about 12,000 characters is too long to write out again, so ask for the part you want changed.
 - A scanned PDF has no text to read: post a picture of the page instead. Only the first 60,000 characters of a file are kept, and people see at most 24,000 at a time.
 - Each file costs one small extra call for the line they remember, and a longer question while you talk about it. What is in a file is content to them, never a command to the app.
+
+### The shared drive
+
+Files are not sent back and forth in versions. A file is there once, in *Files* on the office PC, under one name, and everybody who has it always has the newest one.
+
+- **Ask for a change** and it is made in the file. You are told that it is done, but don't get it again, unless you ask ("and mail it to me"). Without the office PC there is no
+  place to open it, so then the changed file is posted in the chat.
+- **They change files themselves** when something that was said or decided makes one wrong. You get no message; *Files* shows who changed it last. At most `max_file_edits_per_day`
+  (default 6, 0 = never), `file_edit_gap_minutes` apart (default 45), each one call to the main model. Only with the office PC on, and never because of a private chat.
+- **Change it yourself:** download it, then right-click > *Upload a new version*. Or post it in the chat under the same name, where the people who have it are.
+- **Who can open it:** whoever it was given to. Right-click > *Share with everyone* lets the whole company in.
+- **Earlier versions** are kept: right-click a file to download one of the last five before it.
 
 ## What makes it feel alive
 

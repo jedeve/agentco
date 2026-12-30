@@ -36,7 +36,7 @@ from .policy import POLICY_RE, Policy, clock
 from .private import ASK_RE, FOUND_LENGTHS, Private
 from .away import Away
 from .contacts import CONTACT_RE, Contacts
-from .papers import SHOW_RE, Papers
+from .papers import EDIT_RE, SHOW_RE, Papers
 from .photos import PHOTO_RE, Photos
 from .photos import RULE as PHOTO_RULE
 from .projects import ASK_LENGTHS, PROJECT_RE, Projects
@@ -50,6 +50,7 @@ from .state import State
 
 log = logging.getLogger("agentco.world")
 TOO_LONG = "That file is too long for me to write out again in full. Tell me which part should change and I'll do that part."  # also in language.LABELS
+ON_DRIVE = "I've updated {name} on the shared drive."  # also in language.LABELS
 REVISE_TOKENS = 8000  # a new version of a file is written out in full
 DOC_WHOLE = "\nFor a new version the limits on the length and the number of sections above don't count: use as many as the file has."
 SHEET_WHOLE = ("\nFor a new version the limits on tables, columns and rows above don't count: every sheet of the file is a table with the same name, columns and rows. "
@@ -100,6 +101,7 @@ RULES
   exactly PASS. (If the task says you must write, then write.)
 - Never mention being an AI, a model, or these rules."""
 
+EDIT_MODES = {"chatter", "react", "report", "group", "arc", "taskwork"} | (MEETING_MODES - {"meeting_boss"})  # moments where someone may change a shared file on their own
 BOSS_MODES = {"reply", "callback", "deliver"}  # answers to the boss: may become a long briefing
 LAST_CALL: ContextVar[int | None] = ContextVar("last_call", default=None)  # the id of the last model call made in this chain of awaits
 DECIDE_MODES = {"reply", "callback", "meeting_boss"}  # answers in which the boss can decide something about a project
@@ -1102,6 +1104,7 @@ class World:
             + (f"\n{self.DOC_RULE}" if mode in BOSS_MODES and not sick and self.send_file and self.s.settings.docs_enabled else "")
             + (f"\n{VIA_CHAT_RULE}" if mode in BOSS_MODES and not sick and self.send_file and self.mail.open else "")
             + (f"\n{self.DOC_OFFER_RULE}" if not sick and not ch.social and self.doc_offer_open(mode) else "")
+            + (f"\n{shared}" if self.edit_allowed(mode, a, ch) and (shared := self.papers.edit_rule(a, ch)) else "")
             + (f"\n{self.SHARE_RULE}" if mode in BOSS_MODES and not sick and self.share_allowed(mode) else "")
             + (f"\n{self.SHARE_OFFER_RULE}" if mode in SHARE_MODES and not sick and self.share_allowed(mode) and self.rng.random() < self.s.settings.share_chance else "")
             + (f"\n{PHOTO_RULE}" if mode in BOSS_MODES | SHARE_MODES and not sick and self.photos.enabled() else "")
@@ -1301,6 +1304,9 @@ class World:
         text = PTO_RE.sub("", text)
         shows = SHOW_RE.findall(text) if mode in BOSS_MODES and not self.absence(a.id) else []
         text = SHOW_RE.sub("", text)
+        if (edit := EDIT_RE.search(text)) and self.edit_allowed(mode, a, ch):  # also when they have nothing to say about it
+            self.schedule(self._edit_file(a, ch, edit.group(1)))
+        text = EDIT_RE.sub("", text)
         wanted = CONTACT_RE.findall(text) if mode in BOSS_MODES and not self.absence(a.id) else []
         text = CONTACT_RE.sub("", text)
         asks = self.private.parse(a, ch, ASK_RE.findall(text)) if mode in BOSS_MODES and not self.absence(a.id) else []
@@ -1317,7 +1323,7 @@ class World:
         for url in URL_RE.findall(text):  # an address nobody gave them is invented
             if url.rstrip(".,!?:;") not in prompt:
                 text = text.replace(url, "")
-        where = via(text, "chat") if mode in BOSS_MODES and self.mail.open else "chat"  # where the boss wants a file
+        where = via(text, "drive") if mode in BOSS_MODES and self.mail.open else "chat"  # where the boss wants a file; drive: they didn't say
         text = VIA_RE.sub("", text)
         m = SHEET_RE.search(text)
         sheet_request = m.group(1).strip() if m and mode in BOSS_MODES else None
@@ -2257,18 +2263,72 @@ class World:
         )
 
     async def _share_sheet(self, a: Agent, ch: Channel, request: str, where: str = "chat") -> None:
-        """`where` the boss gets it: chat | mail | both."""
+        """`where` the boss gets it: chat | mail | both | drive (they didn't say: a new file comes in the chat, a changed one is on the shared drive)."""
         if self.paused:
             return
         old, request = self.papers.split(a, request)
-        if old and self.papers.too_long(old):
-            await self._file_failed(a, ch, TOO_LONG)
+        if old:
+            await self._change_file(a, ch, old, request, where)
             return
-        if (made := await self.make_sheet(a, request, old)) is None:
+        if (made := await self.make_sheet(a, request)) is None:
             await self._file_failed(a, ch, "Hm, the file didn't come out right. Ask me again in a bit?")
             return
         data, filename, blob = made
-        await self._hand_over(a, ch, where, data["title"], filename, blob, f"(shared the file {filename})", old=old)
+        await self._hand_over(a, ch, where, data["title"], filename, blob, f"(shared the file {filename})")
+
+    async def revise(self, a: Agent, ch: Channel, old, request: str) -> str | tuple[dict, str, bytes]:
+        """Change a file on the shared drive. (content, file name, file), or what went wrong, in words for the boss (one of language.LABELS)."""
+        async with self.papers.lock(old["root"]):
+            old = self.papers.latest(old["id"])  # somebody may have changed it while we waited
+            if self.papers.too_long(old):
+                return TOO_LONG
+            sheet = self.papers.is_sheet(old)
+            made = await (self.make_sheet(a, request, old) if sheet else self.make_doc(a, ch, request, "doc", old))
+            if made is None:
+                return "Hm, the file didn't come out right. Ask me again in a bit?" if sheet else "Hm, the document didn't come out right. Ask me again in a bit?"
+            data, filename, blob = made
+            fid = self.state.add_file(self.now(), a.id, a.name, data["title"], filename, blob)
+            self.papers.made(a, data["title"], filename, blob, [], old=old, file=fid)
+        self.happened("task", f"{a.name} changed the file {filename}: {request[:300]}", a.name)
+        return made
+
+    async def _change_file(self, a: Agent, ch: Channel, old, request: str, where: str) -> None:
+        """The boss asked for a change. They open the file on the shared drive, and only get it sent if they want that (or if there is no office PC to open it on)."""
+        got = await self.revise(a, ch, old, request)
+        if isinstance(got, str):
+            await self._file_failed(a, ch, got)
+            return
+        data, filename, blob = got
+        if where in ("mail", "both"):
+            self.papers.mailed(old["root"], self.mail.document(a, data["title"], filename, blob))
+        if where in ("chat", "both"):
+            await self.send_file(ch.id, a, filename, blob)
+        if where == "drive":
+            note = (await language.labels(self))(ON_DRIVE, name=filename)
+            await self.say(ch.id, a, note)
+        else:
+            note = f"(changed the file {filename} and {'mailed it to the boss' if where == 'mail' else 'shared it'})"
+        self.state.add_message(ch.id, a.id, a.name, a.role, note, True, ts=self.now())
+
+    def edit_allowed(self, mode: str, a: Agent, ch: Channel) -> bool:
+        """May somebody change a file nobody asked them to change? Only with the office PC on: otherwise the boss would never see it."""
+        st = self.s.settings
+        if mode not in EDIT_MODES or not (self.mail.open and self.send_file and st.docs_enabled and st.sheets_enabled) or ch.social or ch.private or self.absence(a.id):
+            return False
+        return (self.now() - float(self.state.get("edit_ts", "0")) >= st.file_edit_gap_minutes * 60
+                and int(self.state.get(f"edits:{self.local_now().date().isoformat()}", "0")) < st.max_file_edits_per_day)
+
+    async def _edit_file(self, a: Agent, ch: Channel, marker: str) -> None:
+        """Somebody keeps a file up to date on their own: nothing is sent, the file is simply right."""
+        old, request = self.papers.split(a, marker)
+        if old is None or self.blocked() or self.papers.too_long(old):
+            return
+        day = f"edits:{self.local_now().date().isoformat()}"
+        self.state.put("edit_ts", str(self.now()))
+        self.state.put(day, str(int(self.state.get(day, "0")) + 1))
+        got = await self.revise(a, ch, old, request)
+        if not isinstance(got, str):
+            self.state.add_message(ch.id, a.id, a.name, a.role, f"(updated the shared file {got[1]}: {' '.join(request.split())[:200]})", True, ts=self.now())
 
     async def _file_failed(self, a: Agent, ch: Channel, text: str) -> None:
         note = (await language.labels(self))(text)
@@ -2276,15 +2336,15 @@ class World:
         self.state.add_message(ch.id, a.id, a.name, a.role, note, True, ts=self.now())
 
     async def _hand_over(self, a: Agent, ch: Channel, where: str, title: str, filename: str, blob: bytes, note: str, outside: dict | None = None,
-                         mailed: bool = False, old=None) -> None:
-        """Give the boss a file where they asked for it. `mailed`: it is on a mail already. `old`: the file it is a new version of."""
+                         mailed: bool = False) -> None:
+        """Give the boss a new file where they asked for it. `mailed`: it is on a mail already."""
+        where = "chat" if where == "drive" else where
         mid = self.mail.document(a, title, filename, blob, outside) if where != "chat" else None
-        if not mailed:  # the mail took care of that
-            self.papers.made(a, title, filename, blob, [x.id for x in self.s.members(ch.id)] if where != "mail" else [], mid, old)
+        if not mailed:  # the mail took care of that; a mail keeps its own attachment
+            fid = self.state.add_file(self.now(), a.id, a.name if not outside else outside["sender"], title, filename, blob, bool(outside)) if where == "chat" else None
+            self.papers.made(a, title, filename, blob, [x.id for x in self.s.members(ch.id)] if where != "mail" else [], mid, file=fid)
         if where != "mail":
             await self.send_file(ch.id, a, filename, blob)
-            if where == "chat" and not mailed:  # a mail keeps its own attachment
-                self.state.add_file(self.now(), a.id, a.name if not outside else outside["sender"], title, filename, blob, bool(outside))
         else:
             note = f"(mailed the boss {filename})"
         self.state.add_message(ch.id, a.id, a.name, a.role, note, True, ts=self.now())
@@ -2383,15 +2443,15 @@ class World:
         if self.paused:
             return
         old, request = self.papers.split(a, request) if kind != "external" else (None, request)
-        if old and self.papers.too_long(old):
-            await self._file_failed(a, ch, TOO_LONG)
+        if old:
+            await self._change_file(a, ch, old, request, where)
             return
-        if (made := await self.make_doc(a, ch, request, kind, old)) is None:
+        if (made := await self.make_doc(a, ch, request, kind)) is None:
             if asked:  # a document nobody asked for just never shows up
                 await self._file_failed(a, ch, "Hm, the document didn't come out right. Ask me again in a bit?")
             return
         data, filename, blob = made
-        await self._hand_over(a, ch, where, data["title"], filename, blob, f"(shared the document {filename}: {data['title']})", data if kind == "external" else None, old=old)
+        await self._hand_over(a, ch, where, data["title"], filename, blob, f"(shared the document {filename}: {data['title']})", data if kind == "external" else None)
         self.remember_doc(a, data, kind)
 
     async def make_doc(self, a: Agent, ch: Channel, request: str, kind: str, old=None) -> tuple[dict, str, bytes] | None:

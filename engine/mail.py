@@ -58,7 +58,9 @@ FILE_RULE = (
     "FILES: only if the boss asks for a document or a spreadsheet, write your normal answer (the file will be attached to this very mail) and end with ONE marker: "
     "[[DOC: one line describing what the document should contain]], [[SHEET: one line describing what the spreadsheet should contain]], or for "
     "something that came from outside the company [[EXTERNAL: what it is, who it is from and what it says]]. The boss gets it by mail only. "
-    "Only if they explicitly ask for it in the chat instead, add [[VIA: chat]], and only if they explicitly ask for it in both places, add [[VIA: both]]."
+    "Only if they explicitly ask for it in the chat instead, add [[VIA: chat]], and only if they explicitly ask for it in both places, add [[VIA: both]]. "
+    "A CHANGE to a file that exists (a marker with its number) is different: it is made in the file on the shared drive and nothing is attached, so don't write that it is. "
+    "Only if they explicitly ask to have the changed file sent, add [[VIA: mail]]."
 )
 VIA_CHAT_RULE = (
     "WHERE A FILE GOES: a document or spreadsheet you send is posted here in the chat. Only if the boss explicitly asks to get it by mail instead, add "
@@ -325,10 +327,12 @@ class Mail:
         added = [x for m in CC_RE.findall(text) for x in self.addresses(m)] if a else []
         # reply to all: whoever was on your mail stays on it
         copies = [x for x in dict.fromkeys([*to, *cc, *added]) if x not in (sender, PLAYER, "")]
-        made_of = attached.pop("old", None)
+        root = attached.pop("root", None)  # a changed file, which is on the shared drive already
         mid = self.deliver(a, subject, body, name="" if a else row["name"], role="" if a else row["role"], cc=copies, thread=row["thread"], **attached)
-        if attached:
-            self.w.papers.made(a, attached["file_name"], attached["file_name"], attached["file_data"], [x.id for x in self.members(copies)], mid, made_of)
+        if root:
+            self.w.papers.mailed(root, mid, [x.id for x in self.members(copies)])
+        elif attached:
+            self.w.papers.made(a, attached["file_name"], attached["file_name"], attached["file_data"], [x.id for x in self.members(copies)], mid)
         for x in copies:
             if is_contact(x):  # whoever is in CC can read along
                 self.w.contacts.hear(x, f"{a.name if a else row['name']} of the company answered the boss with you in CC: {_one_line(body, 220)}")
@@ -421,11 +425,20 @@ class Mail:
         where = via(text, "mail") if ch.agent == a.id or not st.dm_channels else "mail"  # without a private chat it would land in public
         old, wanted = w.papers.split(a, found.group(2)) if kind != "external" else (None, found.group(2))
         request = f"{_one_line(wanted, 400)} (the boss asked for it by mail: \"{_one_line(row['body'], 300)}\")"
-        if old and w.papers.too_long(old):
-            from .world import TOO_LONG
+        if old:
+            from .world import ON_DRIVE
 
-            return (await language.labels(w))(TOO_LONG), {}
-        made = await (w.make_sheet(a, request, old) if kind == "sheet" else w.make_doc(a, ch, request, kind, old))
+            got, t = await w.revise(a, ch, old, request), await language.labels(w)
+            if isinstance(got, str):
+                return t(got), {}
+            where = via(text, "drive") if where == "mail" else where
+            if where in ("chat", "both"):
+                await w.send_file(ch.id, a, got[1], got[2])
+                w.state.add_message(ch.id, a.id, a.name, a.role, f"(changed the file {got[1]} and shared it)", True, ts=w.now())
+            if where in ("mail", "both"):
+                return text, {"file_name": got[1], "file_data": got[2], "root": old["root"]}
+            return (f"{text}\n\n{t(ON_DRIVE, name=got[1])}" if where == "drive" else text), {}
+        made = await (w.make_sheet(a, request) if kind == "sheet" else w.make_doc(a, ch, request, kind))
         if made is None:
             sorry = "Hm, the file didn't come out right. Ask me again in a bit?" if kind == "sheet" else "Hm, the document didn't come out right. Ask me again in a bit?"
             return (await language.labels(w))(sorry), {}
@@ -434,8 +447,8 @@ class Mail:
             w.remember_doc(a, data, kind)
         if where != "mail":
             w.schedule(w._hand_over(a, ch, "chat", data["title"], filename, blob, f"(shared the file {filename}: {data['title']})",
-                                       data if kind == "external" else None, mailed=where == "both", old=old))
-        return text, {} if where == "chat" else {"file_name": filename, "file_data": blob, "old": old}
+                                       data if kind == "external" else None, mailed=where == "both"))
+        return text, {} if where == "chat" else {"file_name": filename, "file_data": blob}
 
     # --- the scheduler --------------------------------------------------------
     def step(self) -> None:

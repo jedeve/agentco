@@ -259,6 +259,9 @@ class Settings:
     doc_offer_chance: float = 0.05  # chance an unprompted message offers to attach a document (0 = only when you ask)
     doc_gap_minutes: float = 180  # minimum time between two documents nobody asked for
     max_docs_per_day: int = 3  # unprompted documents per day
+    # the shared drive: colleagues change files on their own when something makes them out of date (engine/papers.py; only while the office PC is on)
+    max_file_edits_per_day: int = 6  # one call to the main model each; 0 = files only change when you ask
+    file_edit_gap_minutes: float = 45  # minimum time between two of those
     # the mailbox on the office PC (engine/mail.py, engine/web.py)
     mail_enabled: bool = True  # people write you a mail on their own now and then (only while the office PC is on)
     mail_chance: float = 0.05  # per scheduler tick, during work hours, once the gap has passed

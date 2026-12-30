@@ -29,6 +29,7 @@ LABELS = (
     "Hm, the file didn't come out right. Ask me again in a bit?", "Hm, the document didn't come out right. Ask me again in a bit?",
     "I'll message {name} in private.",
     "That file is too long for me to write out again in full. Tell me which part should change and I'll do that part.",
+    "I've updated {name} on the shared drive.",
     *DAYS, *MONTHS,
 )
 Translate = Callable[..., str]
