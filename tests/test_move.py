@@ -52,7 +52,7 @@ class MoveTests(unittest.TestCase):
     def test_what_can_not_be_done(self):
         w, _, _ = grown()
         for who, to, why in (("vera", "priya", "loop"), ("nova", "juno", "loop"), ("teo", "nova", "already"), ("nova", "me", "already"), ("nova", "nova", "own supervisor"),
-                             ("teo", "nova-lena", "is on a team"), ("teo", "zork", "don't know"), ("teo", "", "who the new")):
+                             ("teo", "zork", "don't know"), ("teo", "", "who the new")):
             self.assertIn(why, go(w, w.hr.cmd_move(who, to)))
         w.s.settings.max_team_size = 3
         self.assertIn("limit of 3", go(w, w.hr.cmd_move("nova-lena", "marcus")))
@@ -104,6 +104,46 @@ class MoveTests(unittest.TestCase):
             self.assertEqual((a.reports_to, a.staff, a.rank), ("player", False, 1))
         move(w, "nova-kai" if w.s.agent("nova-kai") else next(a.id for a in w.teams.agents_of(w.s.agent("nova"))), "nova-lena")  # and now they can lead
         self.assertEqual(w.teams.size(w.s.agent("nova-lena")), 1)
+
+    def test_somebody_on_a_team_gets_a_team_and_keeps_their_supervisor(self):
+        w, _, _ = grown()
+        nova, lena = w.s.agent("nova"), w.s.agent("nova-lena")
+        a, b = [x for x in w.teams.agents_of(nova) if x is not lena][:2]
+        pay, n = w.hr.monthly_payroll(), w.teams.size(nova)
+        out, done = move(w, f"@{a.handle}, {b.id} and {a.id}", "Lena")
+        self.assertIn(f"{a.name} ({a.role}) and {b.name} ({b.role}) report to Lena Brandt instead of Dr. Nova Reyes", out)
+        self.assertIn("Approved", done)
+        self.assertAlmostEqual(w.hr.monthly_payroll(), pay)
+        self.assertEqual(w.teams.size(nova), n - 3)
+        self.assertEqual(w.teams.pay(lena), w.teams.pay(nova))
+        for x in (w, again(w)):
+            lead = x.s.agent("nova-lena")
+            self.assertEqual((lead.reports_to, lead.staff, x.teams.size(lead)), ("nova", False, 2))
+            self.assertEqual({x.s.agent(i.id).reports_to for i in (a, b)}, {"nova-lena"})
+        self.assertIn("You report to Dr. Nova Reyes", w.system_prompt(lena))
+        w.s.settings.supervisors_decide = w.s.settings.team_agents = True
+        self.assertTrue(w.hr.lead.leads(lena))
+
+    def test_a_marker_for_each_is_still_one_decision_and_a_problem_is_said_once(self):
+        w, said, llm = grown()
+        a, b = [x.id for x in w.teams.agents_of(w.s.agent("nova")) if x.id != "nova-lena"][:2]
+        go(w, w.hr.run_actions(w.s.channel("dm-dana"), [f"move | {a} | nova-lena", f"move | {b} | nova-lena"]))
+        (p,) = w.state.pending_proposals()
+        self.assertIn(" and ", p["summary"])
+        self.assertIn("Already waiting", go(w, w.hr.cmd_move(b, "marcus")))
+        llm.calls.clear()
+        go(w, w.hr.run_actions(w.s.channel("dm-dana"), ["move | nova | juno", "move | vera | priya"]))
+        self.assertEqual(sum("loop" in u and "can't be done" in u.split("Recent messages")[-1].split("LENGTH")[0] for _, _, u in llm.calls), 1)
+
+    def test_what_was_settled_a_while_ago_is_found_again(self):
+        w, _, llm = hr_world()
+        w.s.settings.memory_enabled = True
+        w.state.add_memory("*", "Decided in a meeting: Juno and Priya move to Teo", 2, w.now())
+        for i in range(30):
+            w.state.add_memory("*", f"Something else happened, number {i}, at the pump", 3, w.now())
+        go(w, w.on_boss_message("dm-dana", "give Teo the people we discussed"))
+        self.assertIn("Juno and Priya move to Teo", next(u for _, _, u in llm.calls if "The boss just spoke" in u))
+        w.state.add_message("dm-dana", "player", "Boss", "boss", "ok", False, ts=w.now())
 
     def test_you_ask_dana_in_the_chat(self):
         w, _, llm = hr_world()

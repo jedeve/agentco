@@ -1,20 +1,26 @@
 """Regressions: one test per bug that was found in review."""
 import io
 import json
+import os
 import sys
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from engine.agenda import parse_when  # noqa: E402
-from engine.llm import THINKING_ROOM, thinking_options  # noqa: E402
+from engine.llm import ClaudeCLI, THINKING_ROOM, thinking_options  # noqa: E402
+from engine.scenario import PLAYER  # noqa: E402
 from engine.sheets import build_workbook, sanitize_sheet  # noqa: E402
 from engine.world import is_pass  # noqa: E402
 from test_hr import dec, first_day, go  # noqa: E402
+from test_llm import fake_claude  # noqa: E402
+from test_tasks import rounds, steady, world as tasks_world  # noqa: E402
+from test_team_agents import grown  # noqa: E402
 from test_vacancies import NAMED, world  # noqa: E402
 from test_world import make, run  # noqa: E402
 
@@ -212,6 +218,122 @@ class SmallerTests(unittest.TestCase):
         self.assertEqual(thinking_options("claude-sonnet-5-5", 250), {"max_tokens": 250, "thinking": {"type": "between_tools"}})
         self.assertEqual(thinking_options("claude-haiku-5-5", 250), {"max_tokens": 250, "thinking": {"type": "disabled"}})
         self.assertEqual(thinking_options("claude-opus-5-5", 250), {"max_tokens": 250 + THINKING_ROOM})
+
+
+class SecondReviewTests(unittest.TestCase):
+    def test_work_done_alone_is_reported(self):
+        w, said, llm = tasks_world(plans={"nova": [("nobody", "x", 0)]}, work=steady())
+        w.tasks.order(w.s.agent("nova"), "Write the plan", None, PLAYER)
+        rounds(w, 6)
+        self.assertEqual([(t["status"], t.get("told")) for t in w.tasks.all()], [("done", True)])
+        self.assertEqual([c for c, _, _ in said], ["dm-nova"])  # once
+        self.assertTrue(any("you did this yourself" in u for _, _, u in llm.calls))
+
+    def test_an_order_moves_on_when_there_is_nobody_left_to_divide_it_among(self):
+        w, said, _ = tasks_world(work=steady())
+        w.tasks.order(w.s.agent("nova"), "Write the plan", None, PLAYER)
+        for a in w.s.reports_of("nova"):
+            a.reports_to = "marcus"
+        w.teams.forget_cache()
+        rounds(w, 6)
+        self.assertEqual([t["status"] for t in w.tasks.all()], ["done"])
+        self.assertEqual(len(said), 1)
+
+    def test_a_deputy_who_did_it_alone_finishes_the_whole(self):
+        w, said, _ = tasks_world(plans={"nova": [("teo", "Fix the engine", 0)], "teo": [("nobody", "x", 0)]}, work=steady())
+        w.tasks.order(w.s.agent("nova"), "Write the plan", None, PLAYER)
+        rounds(w, 8)
+        self.assertEqual({t["status"] for t in w.tasks.all()}, {"done"})
+        self.assertEqual(len(said), 1)
+
+    def test_a_meeting_keeps_its_goal_when_you_move_it(self):
+        w, _, _ = make(calendar_enabled=True, meetings_enabled=True)
+        w.start_thread = lambda *_: None
+        nova, marcus = w.s.agent("nova"), w.s.agent("marcus")
+        live = {"kind": "meeting", "boss": True, "agenda": ["price"], "goal": "Pick a supplier", "from": "m1"}
+        e = w.cal.add_event(nova, None, "tomorrow 11:00-11:30", "Suppliers", source="boss", others=["marcus"], live=live)
+        start = w.local_now().replace(hour=14, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        self.assertEqual(w.cal.plan("Suppliers", start, start + timedelta(hours=1), [nova, marcus], eid=e["id"])["live"], live)
+        fresh = w.cal.plan("Lunch", start + timedelta(hours=2), start + timedelta(hours=3), [nova])
+        self.assertEqual(fresh["live"], {"kind": "meeting", "boss": True, "agenda": []})
+
+    def test_notes_for_a_character_are_never_posted_as_they_are(self):
+        w, said, llm = make(reply="We let Lena go today.")
+        ch, nova, answer = w.s.channel("dm-nova"), w.s.agent("nova"), llm.reply
+
+        def down(*_):
+            raise RuntimeError("no answer")
+        llm.reply = down
+        facts = "You let Lena go. You don't need anything from the boss."
+
+        async def tell():
+            w.tell(ch, nova, facts)
+        go(w, tell())
+        self.assertEqual(said, [])
+        w.clock[0] += 301
+        self.assertFalse(run(w._untold_step()))  # still down: they keep it, and wait longer
+        llm.reply = answer
+        w.clock[0] += 301
+        self.assertFalse(run(w._untold_step()))
+        w.clock[0] += 301
+        self.assertTrue(run(w._untold_step()))
+        self.assertEqual(said, [("dm-nova", "nova", "We let Lena go today.")])
+        self.assertIn(facts, llm.calls[-1][2])
+        w.clock[0] += 86400
+        self.assertFalse(run(w._untold_step()))  # and not again
+
+    def test_what_could_not_be_told_waits_for_the_end_of_a_pause(self):
+        w, said, _ = make(reply="Done.")
+        w.set_paused(True)
+
+        async def tell():
+            w.tell(w.s.channel("dm-nova"), w.s.agent("nova"), "It is on the calendar.")
+        go(w, tell())
+        w.clock[0] += 600
+        self.assertFalse(run(w.chatter_tick()))
+        self.assertEqual(said, [])
+        w.set_paused(False)
+        self.assertTrue(run(w.chatter_tick()))
+        self.assertEqual(said, [("dm-nova", "nova", "Done.")])
+
+    def test_a_team_nobody_takes_over_really_works_for_you(self):
+        w, _, _ = grown()
+        for a in w.s.agents:
+            if a.id == "teo" or a.reports_to == "teo":
+                a.reports_to = "marcus"
+        w.teams.forget_cache()
+        team = [a.id for a in w.teams.agents_of(w.s.agent("nova"))]
+        count = w.hr.headcount()
+        fire(w, "nova")
+        self.assertEqual({(w.s.agent(i).reports_to, w.s.agent(i).staff) for i in team}, {(PLAYER, False)})
+        self.assertEqual(w.hr.headcount(), count - 1 + len(team))
+        self.assertFalse(json.loads(w.state.person(team[0])["spec"])["staff"])  # also after a restart
+
+    def test_severance_is_their_own_pay(self):
+        w, _, _ = grown()
+        nova, lena = w.s.agent("nova"), w.s.agent("nova-lena")
+        lena.salary = 240000
+        last = w.teams.agents_of(nova)[-2:]
+        self.assertEqual(w.teams.pay_of(nova, 2), sum(a.salary for a in last))
+        cash = w.state.stats()["cash"]
+        go(w, w.hr.cmd_teamcut("nova", "Lena", "budget"))
+        self.assertIn("20,000", w.state.pending_proposals()[-1]["summary"])
+        dec(w, w.state.pending_proposals()[-1]["id"], True)
+        self.assertAlmostEqual(w.state.stats()["cash"], cash - 20000)
+
+    def test_an_agreed_action_can_be_further_away_than_a_promise(self):
+        w, _, _ = make(calendar_enabled=True)
+        nova, ch = w.s.agent("nova"), w.s.channel("engineering")
+        day = w.local_now() + timedelta(days=6)
+        when = f"{day:%A} 12:00".lower()
+        self.assertIsNone(w.cal.add_promise(nova, ch, when, "Send the test plan"))
+        p = w.cal.add_promise(nova, ch, when, "Send the test plan", always=True)
+        self.assertEqual(datetime.fromtimestamp(p["deadline"], w.tz).date(), day.date())
+
+    def test_the_subscription_backend_never_sees_the_api_key(self):
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "secret", "CLAUDE_CODE_OAUTH_TOKEN": "token"}):
+            out = run(ClaudeCLI(binary=fake_claude('echo "[$ANTHROPIC_API_KEY][$CLAUDE_CODE_OAUTH_TOKEN]"')).complete("m", "s", "u", 10))
+        self.assertEqual(out.strip(), "[][token]")
 
 
 if __name__ == "__main__":

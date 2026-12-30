@@ -69,6 +69,10 @@ class FakeServer(Matrix):
             room, what = parts[1], parts[2]
             if what == "joined_members":
                 return {"joined": {u: {} for u in self.members[room]}}
+            if what == "aliases":
+                return {"aliases": [a for a, r in self.aliases.items() if r == room]}
+            if parts[2:] == ["state"]:
+                return [{"type": k.split("/")[0], "state_key": k.partition("/")[2], "content": v} for (r, k), v in ((k, v) for k, v in self.state.items() if k != "direct") if r == room]
             if what == "leave":
                 self.members[room].discard(as_user)
             elif what == "event":
@@ -338,6 +342,17 @@ class InputTests(unittest.TestCase):
     def test_you_talk(self):
         deliver(self.b, event(self.o, "boardroom", "morning"))
         self.heard.assert_awaited_once_with("boardroom", "morning", to=None, quote="", ref="$boss")
+
+    def test_you_post_a_file(self):
+        ask = self.b.mx.request
+
+        async def request(method, path, body=None, as_user=None, **kw):
+            return b"hello" if "/media/download/test/abc" in path else await ask(method, path, body, as_user, **kw)
+        self.b.mx.request = request
+        deliver(self.b, event(self.o, "boardroom", "plan.txt", msgtype="m.file", url="mxc://test/abc", info={"size": 5}))
+        self.heard.assert_awaited_with("boardroom", "", to=None, quote="", ref="$boss", files=[("plan.txt", b"hello")])
+        deliver(self.b, event(self.o, "boardroom", "Is this right?", msgtype="m.file", filename="big.pdf", url="mxc://test/abc", info={"size": 10**9}))
+        self.heard.assert_awaited_with("boardroom", "Is this right?", to=None, quote="", ref="$boss", files=[("big.pdf", None)])
 
     def test_others_edits_and_old_messages_are_ignored(self):
         other = {**event(self.o, "boardroom", "hi"), "sender": NOVA}

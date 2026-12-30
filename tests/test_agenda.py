@@ -208,8 +208,8 @@ class LoosePromiseTests(unittest.TestCase):
         self.assertIn("You could not ask Vera", llm.calls[-1][2])
 
 
-class AskedForTests(unittest.TestCase):
-    """You ask people to put things on the calendar. It is Tuesday 29 December, 11:00."""
+class AskedFor(unittest.TestCase):
+    """It is Tuesday 29 December, 11:00."""
 
     def setUp(self):
         self.w, self.said, self.llm = world()
@@ -226,6 +226,10 @@ class AskedForTests(unittest.TestCase):
 
     def events(self):
         return {e["title"]: e for e in self.cal.entries() if e["kind"] == "event"}
+
+
+class AskedForTests(AskedFor):
+    """You ask people to put things on the calendar."""
 
     def test_several_entries_dates_and_somebody_else(self):
         self.answer("Added. [[EVENT: tomorrow morning | site visit]] [[DATE: 19 january | tentative slot]] [[DATE: tomorrow 13:00 | sign-off due | for @Nova]]")
@@ -302,6 +306,56 @@ class AskedForTests(unittest.TestCase):
             self.assertEqual(parse_when(text, now)[0].isoformat(), "2027-01-19T10:00:00+00:00", text)
         for text in ("31 february 10:00", "19 january", "45 january 10:00"):
             self.assertIsNone(parse_when(text, now), text)
+
+
+class ChangeTests(AskedFor):
+    """You ask to remove or change what is on it."""
+
+    def setUp(self):
+        super().setUp()
+        vera, teo = self.w.s.agent("vera"), self.w.s.agent("nova")
+        self.old = self.cal.add_event(vera, self.ch, "tomorrow 10:00", "Insurer site visit, time tentative", others=[teo.id])
+        self.real = self.cal.add_event(vera, self.ch, "tomorrow 08:30-09:30", "Insurer site walk-through")
+
+    def number(self, e):
+        return e["id"][-4:]
+
+    def status(self, e):
+        return self.cal.entry(e["id"])["status"]
+
+    def test_a_promise_to_delete_an_entry_really_deletes_it(self):
+        self.llm.reply = f"The 10:00 is gone. [[CHANGE: remove | {self.number(self.old)}]]"
+        go(self.w, self.w.speak(self.w.s.agent("vera"), self.ch, "deliver", subject="delete the stale insurer entry"))
+        self.assertIn(f"number {self.number(self.old)}: Insurer site visit", self.llm.calls[0][1] + self.llm.calls[0][2])
+        self.assertEqual((self.status(self.old), self.status(self.real)), ("cancelled", "pending"))
+        self.assertEqual(self.said[0][2], "The 10:00 is gone.")
+        self.assertNotIn("time tentative", self.cal.calendar_text())
+
+    def test_an_unknown_number_changes_nothing_and_you_hear_it(self):
+        self.answer("Gone. [[CHANGE: remove | 12]]")
+        self.assertEqual((self.status(self.old), self.status(self.real)), ("pending", "pending"))
+        self.assertIn("nothing was changed", self.told()[0])
+
+    def test_move_and_take_somebody_off(self):
+        self.answer(f"Done. [[CHANGE: move | {self.number(self.old)} | tomorrow 15:00]] [[CHANGE: without | {self.number(self.old)} | @Nova]]")
+        e = self.cal.entry(self.old["id"])
+        self.assertEqual((self.cal.when_text(e), e["with"], e["end"] - e["start"]), ("tomorrow 15:00", [], 3600))
+        self.answer(f"Done. [[CHANGE: move | {self.number(self.old)} | whenever]]")
+        self.assertEqual(self.cal.when_text(self.cal.entry(self.old["id"])), "tomorrow 15:00")
+        self.assertIn("stays tomorrow 15:00", self.told()[0])
+
+    def test_a_colleagues_entry_only_when_the_talk_is_about_it(self):
+        nova = self.w.s.agent("nova")
+        e = self.cal.add_event(self.w.s.agent("vera"), self.ch, "friday 10:00", "Budget spreadsheet cleanup")
+        self.assertNotIn(e["id"], [x["id"] for x in self.cal.changeable(nova, self.ch)])
+        self.w.state.add_message(self.ch.id, "player", "Jasper", "boss", "Remove that spreadsheet cleanup", False, ts=self.w.now())
+        self.assertIn(e["id"], [x["id"] for x in self.cal.changeable(nova, self.ch)])
+
+    def test_in_ordinary_chatter_nothing_is_removed(self):
+        self.llm.reply = f"Gone. [[CHANGE: remove | {self.number(self.old)}]]"
+        run(self.w.speak(self.w.s.agent("vera"), self.ch, "chatter"))
+        self.assertEqual(self.status(self.old), "pending")
+        self.assertEqual(self.said[-1][2], "Gone.")
 
 
 class EventTests(unittest.TestCase):

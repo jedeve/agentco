@@ -17,6 +17,7 @@ from aiohttp import ClientError
 
 from .matrix_api import Matrix, MatrixError, seg
 from .matrix_commands import run_command
+from .reading import MAX_FILE
 from .scenario import THREAD_SEP, Agent, Channel, Scenario, base_id
 from .state import State
 from .world import World
@@ -85,6 +86,7 @@ class Office:
         self._synced = None  # who was where when the rooms were last brought up to date
         self._ensure_lock = asyncio.Lock()
         self._user_lock = asyncio.Lock()
+        self.gone = False  # deleted
 
     async def open(self) -> None:
         await self._ensure_rooms()
@@ -213,6 +215,8 @@ class Office:
     # --- rooms --------------------------------------------------------
     async def _ensure_rooms(self) -> None:
         async with self._ensure_lock:  # two at once would make the same room twice
+            if self.gone:
+                return
             roster = self._roster()
             await self._ensure_space()
             for ch in list(self.scenario.channels):
@@ -438,6 +442,53 @@ class Office:
         self.members.pop(room, None)
         return True
 
+    # --- the company is deleted -----------------------------------------
+    async def clear_out(self) -> str:
+        """Everyone leaves every room, you included, and the addresses are freed. Returns what is left."""
+        failed = 0
+        async with self._ensure_lock:
+            await self.clear_statuses()
+            try:
+                space = self.space or await self.mx.alias(f"#ac_{self.key}:{self.mx.server}")
+                rooms = [*self.rooms.values(), *(rec["room"] for rec in self._meeting_rooms().values()), *(await self._listed(space) if space else []), space]
+                for room in dict.fromkeys(r for r in rooms if r):  # the space last: it is how the rest is found if this is cut short
+                    try:
+                        await self._vacate(room)
+                    except MatrixError as e:
+                        log.warning("Could not close the room %s: %s", room, e)
+                        failed += 1
+            except (ClientError, asyncio.TimeoutError, MatrixError) as e:
+                log.warning("Could not close the rooms of %s: %s", self.scenario.company, e)
+                failed += 1
+        return "Not all of its rooms could be closed; leave the ones you still see in Element." if failed else ""
+
+    async def _listed(self, space: str) -> list[str]:
+        """The rooms in the space, also those of channels that were closed before."""
+        events = await self.mx.request("GET", f"/_matrix/client/v3/rooms/{seg(space)}/state", as_user=self.mx.uid(BOT))
+        return [e["state_key"] for e in events if e["type"] == "m.space.child" and e.get("content")]
+
+    async def _vacate(self, room: str) -> None:
+        bot, boss = self.mx.uid(BOT), self.mx.uid(BOSS)
+        here: set[str] = set()
+        for viewer in [bot, boss, *(self.uid(a.id) for a in self.scenario.agents)]:  # only someone inside can look: the office isn't in your DMs
+            try:
+                here = await self._joined(room, viewer)
+            except MatrixError as e:
+                if e.errcode not in ("M_FORBIDDEN", "M_NOT_FOUND"):
+                    raise
+            if viewer in here:
+                break
+        else:
+            return  # nobody is left in it
+        found = await self.mx.request("GET", f"/_matrix/client/v3/rooms/{seg(room)}/aliases", as_user=viewer)
+        for alias in found["aliases"]:  # or a new company of the same name would end up in the old rooms
+            if alias.split(":")[0] == f"#ac_{self.key}" or alias.startswith(f"#ac_{self.key}."):
+                await self.mx.request("DELETE", f"/_matrix/client/v3/directory/room/{seg(alias)}")
+        ours = {u for u in here if u in (bot, boss) or u.startswith(f"@ac_{self.key}.")}
+        for uid in [*sorted(ours - {viewer}), viewer]:
+            await self.mx.request("POST", f"/_matrix/client/v3/rooms/{seg(room)}/leave", {}, as_user=uid)
+        self.members.pop(room, None)
+
     # --- output -------------------------------------------------------
     def _place(self, channel_id: str) -> tuple[str, str | None]:
         """(room, thread root) for a channel or a thread in it."""
@@ -552,6 +603,8 @@ class Office:
         if reply_id and (ref := await self._fetch(room, reply_id)):
             to, quoted = self.who_is(ref["sender"]) or to, f"replying to {self._quote(ref)}"
         extra = {"images": pics} if (pics := await self._pictures(content)) else {}
+        if kind == "m.file" and not pics:
+            extra["files"] = [await self._given_file(content)]
         await self.world.on_boss_message(cid, text, to=to, quote=quoted, ref=event["event_id"], **extra)
 
     async def _fetch(self, room: str, event_id: str) -> dict | None:
@@ -590,11 +643,26 @@ class Office:
             return []
         return [(kind, data)] if len(data) <= MAX_PICTURE else []
 
+    async def _given_file(self, content: dict) -> tuple[str, bytes | None]:
+        """A file you posted: (its name, what is in it). None: too big, or it could not be downloaded."""
+        name, url = str(content.get("filename") or content.get("body") or "file"), str(content.get("url") or "")
+        said = (content.get("info") or {}).get("size")
+        if not url.startswith("mxc://") or "/" not in url[6:] or isinstance(said, int) and said > MAX_FILE:
+            return name, None
+        server, media = url[6:].split("/", 1)
+        try:
+            data = await self.mx.request("GET", f"/_matrix/client/v1/media/download/{seg(server)}/{seg(media)}", as_user=self.mx.uid(BOSS), raw=True)
+        except MatrixError as e:
+            log.warning("Could not download the file %s: %s", name, e)
+            return name, None
+        return name, data
+
     async def guarded(self, coro):
         try:
             await coro
         except Exception:
-            log.exception("Unhandled error in %s", self.scenario.company)
+            if not self.gone:  # a deleted company has no database any more
+                log.exception("Unhandled error in %s", self.scenario.company)
 
     async def chatter_loop(self):
         while True:
@@ -618,7 +686,7 @@ class MatrixBot:
     """One application service that runs one or more companies. The room you are in decides which company you talk to."""
 
     def __init__(self, companies: list[tuple[Scenario, State]], llm, mx: Matrix, listen: tuple[str, int] = ("0.0.0.0", 8000)):
-        self.mx, self.listen = mx, listen
+        self.mx, self.listen, self.llm = mx, listen, llm
         self.direct_lock = asyncio.Lock()
         self.offices = [Office(self, scenario, state, llm) for scenario, state in companies]
         worlds = [o.world for o in self.offices]
@@ -649,6 +717,24 @@ class MatrixBot:
             except Exception:  # one company that can't open must not keep the others closed
                 log.exception("Could not open %s", office.scenario.company)
         self._ready.set()
+
+    async def add(self, scenario: Scenario, state: State) -> None:
+        """A company started from the office PC, while the others are running."""
+        office = Office(self, scenario, state, self.llm)
+        office.world.sharing = self.offices[0].world.sharing  # one list for all of them
+        office.world.sharing.append(office.world)
+        office.world.mail.open = self.pc is not None
+        self.offices.append(office)
+        await office.open()
+
+    async def remove(self, office: Office) -> str:
+        """A company deleted from the office PC, while the others keep running. Returns what is left of it in the chat."""
+        self.offices.remove(office)
+        office.world.sharing.remove(office.world)
+        office.gone = True
+        office.stop()
+        await office.world.stop()
+        return await office.clear_out()
 
     async def close(self) -> None:
         for office in self.offices:

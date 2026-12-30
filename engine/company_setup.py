@@ -8,6 +8,7 @@ import asyncio
 import getpass
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -104,11 +105,85 @@ def company_key(name: str) -> str:
     return slug(name, "company").replace("-", "_")
 
 
+def taken(root: Path, name: str) -> bool:
+    """Also when only the saved history is left: a new company must not inherit somebody else's past."""
+    keys, names = taken_companies(root / "scenarios")
+    key = company_key(name)
+    return name.lower() in names or key in keys or (root / "data" / f"{key}.db").exists()
+
+
+# Companies started from the office PC. The bot can't change .env from its container, so it keeps its own list, next to SCENARIO.
+def added_file(root: Path) -> Path:
+    return root / "data" / "companies.txt"
+
+
+def added(root: Path) -> list[str]:
+    f = added_file(root)
+    keys = [line.strip() for line in f.read_text(encoding="utf-8").splitlines()] if f.exists() else []
+    return [k for k in keys if k and (root / "scenarios" / k / "scenario.yaml").exists()]
+
+
+def remember_added(root: Path, key: str) -> None:
+    f = added_file(root)
+    f.parent.mkdir(exist_ok=True)
+    f.write_text("\n".join([*added(root), key]) + "\n", encoding="utf-8")
+
+
+# SCENARIO in .env may still name a company you deleted. These are skipped, as long as their folder is really gone.
+def deleted_file(root: Path) -> Path:
+    return root / "data" / "deleted.txt"
+
+
+def without_deleted(root: Path, names: str) -> list[str]:
+    """The companies in SCENARIO, except the ones deleted from the office PC."""
+    f = deleted_file(root)
+    gone = {line.strip() for line in f.read_text(encoding="utf-8").splitlines()} if f.exists() else set()
+    keys = [k for k in (n.strip() for n in names.split(",")) if k]
+    return [k for k in keys if k not in gone or (root / "scenarios" / k / "scenario.yaml").exists()]
+
+
+def erase(root: Path, key: str) -> None:
+    """Removes a company for good: its folder, its saved history and its place in the list."""
+    f = deleted_file(root)
+    gone = f.read_text(encoding="utf-8").split("\n") if f.exists() else []
+    f.write_text("\n".join([*(k for k in gone if k and k != key), key]) + "\n", encoding="utf-8")
+    if (rest := added(root)) and key in rest:
+        added_file(root).write_text("".join(f"{k}\n" for k in rest if k != key), encoding="utf-8")
+    shutil.rmtree(root / "scenarios" / key)
+    for name in (f"{key}.db", f"{key}.db-journal", f"{key}.db-wal", f"{key}.db-shm"):
+        (root / "data" / name).unlink(missing_ok=True)
+
+
+def save(folder: Path, key: str, data: dict) -> None:
+    (folder / key).mkdir(parents=True)  # fails rather than overwrite
+    f = folder / key / "scenario.yaml"
+    f.write_text(to_yaml(data), encoding="utf-8")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:  # in the container: whoever owns the folder must be able to edit it
+        owner = folder.stat()
+        for path in (f.parent, f):
+            os.chown(path, owner.st_uid, owner.st_gid)
+
+
+def check_answers(d: dict, root: Path) -> dict:
+    """The answers from the office PC, held to the same rules as those typed into `make setup`."""
+    a = {k: _line(d.get(k), limit) for k, limit in (("company", 60), ("about", 1000), ("language", 40), ("tone", 100), ("first", 40), ("last", 60), ("title", 60), ("wishes", 1000))}
+    for key, what in (("company", "the name of the company"), ("about", "what the company does"), ("first", "your first name")):
+        if not a[key]:
+            raise SetupError(f"Fill in {what}.")
+    if taken(root, a["company"]):
+        raise SetupError("You already have a company with that name; pick another one.")
+    if " " in a["first"]:
+        raise SetupError("Only your first name; the last name has its own field.")
+    people = d.get("people")
+    if type(people) is not int or not MIN_PEOPLE <= people <= MAX_PEOPLE:
+        raise SetupError(f"Choose between {MIN_PEOPLE} and {MAX_PEOPLE} people.")
+    return a | {"people": people, "language": a["language"] or "English", "tone": a["tone"] or "realistic with some humour", "title": a["title"] or "Founder & CEO"}
+
+
 def ask_company(folder: Path) -> dict:
-    keys, names = taken_companies(folder)
     print("\nNow the company. You can answer in any language.")
     return {
-        "company": ask("Company name", required=True, check=lambda v: v.lower() not in names and company_key(v) not in keys,
+        "company": ask("Company name", required=True, check=lambda v: not taken(folder.parent, v),
                        hint="You already have a company with that name; pick another one."),
         "about": ask("What does it do, and what is its situation? (a sentence or two)", required=True),
         "language": ask("Language everyone speaks", "English", check=lambda v: len(v) <= 40, hint="Just the name of the language, please."),
@@ -316,10 +391,10 @@ def run(root: Path, llm_factory=None) -> int:
             if change.lower() in ("", "y", "yes", "ok"):
                 break
         key = company_key(a["company"])
-        (folder / key).mkdir(parents=True)  # fails rather than overwrite
-        (folder / key / "scenario.yaml").write_text(to_yaml(data), encoding="utf-8")
+        save(folder, key, data)
         print(f"\nSaved scenarios/{key}/scenario.yaml")
         current = [k for k in (n.strip() for n in have.get("SCENARIO", "").split(",")) if k and (folder / k / "scenario.yaml").exists()]
+        current = list(dict.fromkeys([*current, *added(root)]))
         choice = "instead"
         if current:
             # Next to a company you have really been running; the untouched example in a fresh .env is simply replaced.
@@ -330,6 +405,7 @@ def run(root: Path, llm_factory=None) -> int:
             print(f"To use it later: add {key} to SCENARIO in .env, then run `make start`.")
         else:
             set_env(env, "SCENARIO", ",".join([*current, key] if choice == "next" else [key]))
+            added_file(root).unlink(missing_ok=True)  # .env has the whole list now
             print("Now run `make start`.")
         return 0
     except (KeyboardInterrupt, EOFError):

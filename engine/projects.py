@@ -230,8 +230,8 @@ class Projects:
     def _later(self) -> float:
         return self.w.now() + self.w.rng.uniform(*UPDATE_HOURS) * 3600
 
-    async def start(self, request: str = "") -> dict | None:
-        """`request`: what the boss asked for. Without it the model comes up with something, or with nothing."""
+    async def start(self, request: str = "", terms: dict | None = None) -> dict | None:
+        """`request`: what the boss asked for. Without it the model comes up with something, or with nothing. `terms`: what was agreed with somebody outside (contacts.py)."""
         try:
             p = self._clean_new(_json(await self.w.complete(self.s.settings.main_model, SYSTEM, self._new_prompt(request), 900, what="Thinks of a project")))
         except Exception:
@@ -239,6 +239,9 @@ class Projects:
             return None
         if p is None:
             return None
+        if terms:
+            p |= terms
+            p["budget"] = p["plan"] = min(p["budget"], round(p["income"] * 0.7)) if p["income"] else p["budget"]  # a job that was sold has to earn something
         self._save(p)
         await self.w._announce(p["ch"], p["last"], {}, p["owner"], memo=f"Project {p['title']} started: {p['about']}", kind="project")
         return p
@@ -339,7 +342,7 @@ class Projects:
         self._save(p)
         self._pay(p, -cost, "costs")
         if done or given_up:
-            await self._finish(p, reporter, text, done, late)
+            await self._finish(p, reporter, text, done, math.ceil(max(0.0, w.now() - p.get("promised", p["deadline"])) / 86400))  # moving your own deadline doesn't move what you promised
         elif ask:
             return await self._ask(p, a if a in w.present(crew) else reporter, text, ask)
         elif d.get("tell") is not False or was:
@@ -357,6 +360,22 @@ class Projects:
         if p["customer"] and p["income"]:
             facts += (f" {p['customer']} pays {paid:,.0f}" + (", less than agreed because it was late." if paid < p["income"] else ".")) if done else f" {p['customer']} will not pay."
         await self.w._announce(p["ch"], facts, self.w.clamp_effects(p["good" if done else "bad"]), reporter.id, kind="project")
+        self.w.contacts.project_over(p, "done" if done else "failed", late, paid)
+
+    def outside_help(self, pid: str, points: float, text: str) -> dict | None:
+        """Somebody outside delivered something for it, or is late with it."""
+        p = self.get(pid)
+        if p is None or p["status"] != "active":
+            return None
+        p["progress"] = max(0.0, min(95.0, p["progress"] + points))
+        p["last"], p["log"] = text, [*p["log"], text][-20:]
+        self._save(p)
+        return p
+
+    def call_off(self, pid: str, why: str) -> None:
+        if (p := self.get(pid)) and p["status"] == "active":
+            self._save(p | {"status": "stopped", "ask": None})
+            self._remember(f"The project {p['title']} was stopped: {why}.")
 
     # --- decisions ------------------------------------------------------------------------------------------------------------
     def _clean_ask(self, d) -> dict | None:
@@ -456,6 +475,7 @@ class Projects:
                 p |= {"status": "stopped", "ask": None}
                 self._save(p)
                 self._remember(f"{name} stopped the project {p['title']}.")
+                self.w.contacts.project_over(p, "stopped")
                 if ch is None or ch.id != p["ch"]:  # the people on it hear it too
                     await self.w._announce(p["ch"], f"{name} has decided to stop the project '{p['title']}'.", {}, a.id if p["ch"] in a.channels else p["owner"], kind="project")
             elif kind == "change" and len(rest) > 3:

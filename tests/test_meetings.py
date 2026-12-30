@@ -198,7 +198,8 @@ class MeetingTests(unittest.TestCase):
         self.assertFalse(run(w.meetings.on_boss(m["id"], "one more thing", None)))
         n = len(said)
         go(w, w.on_boss_message(m["thread"], "one more thing"))
-        self.assertEqual(len(said), n + 1)
+        self.assertEqual(said[n][1], "vera")  # it goes on, and what is new is noted
+        self.assertEqual(w.meetings.all()[-1]["status"], "done")
 
     def test_a_pause_interrupts_and_it_goes_on_later(self):
         w, said, _ = world()
@@ -445,6 +446,24 @@ class GoalTests(unittest.TestCase):
             self.assertEqual([x for _, x in turns[i:i + 3]], [True, "said", False])
             self.assertEqual(len({a for a, _ in turns[i:i + 3]}), 1)
 
+    def test_they_think_before_they_type_an_answer_to_you(self):
+        for human, least, most in ((True, 1.5, 4.0), (False, 0, 0)):
+            w, _, _ = world(human_latency=human)
+            waits, sleep = [], w.sleep
+            book(w, boss=True)
+            m = {"id": "m", "thread": "engineering", "title": "x", "people": ["nova"], "guest": None, "boss": True, "boss_ts": 1, "turn": 0, "stances": {}}
+
+            async def spy(seconds):
+                waits.append(seconds)
+                await sleep(seconds)
+
+            async def show(ch, a, on):
+                waits.append("typing" if on else "done")
+            w.sleep, w.show_typing = spy, show
+            run(w.meetings._speak(m, w.s.agent("nova"), "meeting_boss", "Answer."))
+            self.assertEqual(waits[-2:], ["typing", "done"])
+            self.assertTrue(least <= sum(waits[:-2]) <= most, waits)
+
     def test_a_question_for_you_gets_time(self):
         for line, least, most in (("Shall we do it?", 30, 31), ("We do it.", 4, 16)):
             w, _, _ = world(line)
@@ -480,6 +499,104 @@ class GoalTests(unittest.TestCase):
         asked = [u for _, s, u in llm.calls if "The boss just spoke" in u]
         self.assertTrue(asked)
         self.assertFalse(any("PLANNED MEETINGS" in u or "[[HR:" in u or "FOCUS" in u for u in asked))
+
+
+class TalkTests(unittest.TestCase):
+    """A talk with Juno about a promotion, with you there. Nobody argues, and it is not over before you are."""
+    PREP = {"work_meeting": True, "talk_with": "juno", "goal": "whether Juno wants to lead", "agenda": ["Does Juno want to lead"], "stances": {"juno": "Unsure."}}
+
+    def talk(self, *messages, lines="All right.", wait=0, **kw):
+        w, said, llm = world(lines, prep=self.PREP, memory_enabled=True, busy_chance=1.0, **{"notes": {**NOTES, "actions": []}, **kw})
+        w.state.add_memory("*", "Decided in the meeting 'teams': Juno leads five people if Juno wants to", 2, w.now())
+        w.state.add_memory("*", "The coffee machine is broken again", 2, w.now())
+        w.cal.add_event(w.s.agent("dana"), w.s.channel("boardroom"), "now", "Juno's promotion", source="boss", others=["juno"], live={"kind": "meeting", "boss": True, "agenda": []})
+
+        async def f():
+            await w.cal.step()
+            while not any(a for _, a, _ in said):
+                await asyncio.sleep(0)
+            for x in messages:
+                await w.on_boss_message(said[0][0], x)
+            await w.drain()
+        run(f())
+        return w, said, llm
+
+    def test_what_led_to_it_is_known_and_nobody_debates(self):
+        w, _, llm = self.talk("hi")
+        prep = next(u for _, s, u in llm.calls if s == PREP_SYSTEM)
+        self.assertIn("Juno leads five people", prep)
+        self.assertNotIn("coffee machine", prep)
+        turns = [(s, u) for _, s, u in llm.calls if "NOW: " in u]
+        self.assertEqual([s.split(",")[0].removeprefix("You are ") for s, _ in turns], ["Dana Whitfield", "Juno Park"] * 2 + ["Dana Whitfield"] * 2)
+        for _, u in turns:
+            self.assertIn("Juno leads five people", u)
+            self.assertIn("has to settle: whether Juno wants to lead", u)
+            self.assertNotIn("push back", u)
+            self.assertIn("not a negotiation", u)
+
+    def test_before_the_end_you_are_asked(self):
+        w, _, llm = self.talk("hi")
+        self.assertIn("Everything planned has been said", [u for _, _, u in llm.calls if "NOW: " in u][-1])
+        times = w.meetings.all()[-1]
+        self.assertGreaterEqual(times["ended"] - w.state.recent(times["thread"], 3)[0]["ts"], 180)
+
+    def test_a_question_to_you_waits_even_if_a_colleague_is_named_too(self):
+        w, _, _ = self.talk()
+        m = w.meetings.all()[-1]
+        for text, wait in (("@Juno fine. Boss, can you confirm that?", 90), ("@Juno fine, can you?", 0), ("Boss said yes. @Juno, can you?", 0), ("Shall we?", 30), ("We do it.", 0)):
+            w.state.add_message(m["thread"], "dana", "Dana", "HR", text, True, ts=w.now())
+            self.assertEqual(w.meetings._for_boss(m), wait, text)
+
+    def test_your_name_stays_in_the_line(self):
+        _, said, _ = self.talk("hi", lines="@Boss can you confirm?")
+        self.assertIn("Boss can you confirm?", [x for _, _, x in said])
+
+    def test_stop_means_silence(self):
+        def lines(model, system, user):
+            return "Ok. [[HOLD]]" if "The boss just spoke" in user else "All right."
+        w, said, llm = self.talk("stop", lines=lines)
+        m = w.meetings.all()[-1]
+        rows = [r for r in w.state.recent(m["thread"], 50) if r["is_agent"]]
+        i = next(i for i, r in enumerate(rows) if r["text"] == "Ok.")
+        self.assertGreaterEqual(rows[i + 1]["ts"] - rows[i]["ts"], 590)
+        self.assertFalse(any("HOLD" in x for _, _, x in said))
+
+    def test_writing_just_after_the_end_goes_on_and_nobody_is_busy(self):
+        def lines(model, system, user):
+            return "Back to it. [[FOCUS: does Juno want it]]" if "The boss just spoke" in user and "boss): we are here" in user else "All right."
+        w, said, llm = self.talk("hi", lines=lines)
+        n, calls, m = len(said), len(llm.calls), w.meetings.all()[-1]
+        self.assertEqual(m["status"], "done")
+        w.clock[0] += 60
+        go(w, w.on_boss_message(m["thread"], "we are here to talk about Juno"))
+        new = [u for _, _, u in llm.calls[calls:]]
+        self.assertEqual(said[n][2], "Back to it.")
+        self.assertTrue(any("This talk is about: does Juno want it" in u for u in new))
+        self.assertTrue(any("already sent" in u for u in new))
+        self.assertFalse(any("tied up" in u for u in new))
+        self.assertEqual(w.meetings.all()[-1]["status"], "done")
+
+    def test_thanks_after_the_end_is_just_answered(self):
+        def lines(model, system, user):
+            return "Bye! [[WRAP UP]]" if "boss): thanks" in user and "The boss just spoke" in user else "All right."
+        w, said, llm = self.talk("hi", lines=lines)
+        n = len(said)
+        notes = lambda: sum(s == NOTES_SYSTEM for _, s, _ in llm.calls)  # noqa: E731
+        before = notes()
+        go(w, w.on_boss_message(w.meetings.all()[-1]["thread"], "thanks"))
+        self.assertEqual(([x for _, _, x in said[n:]], notes()), (["Bye!"], before))
+
+    def test_long_after_the_end_it_is_an_ordinary_chat(self):
+        w, _, _ = self.talk("hi")
+        w.clock[0] += 3600
+        w.meetings.reopen(w.meetings.all()[-1]["thread"])
+        self.assertEqual(w.meetings.all()[-1]["status"], "done")
+
+    def test_a_meeting_planned_in_a_meeting_belongs_to_its_channel(self):
+        w, _, _ = self.talk("hi")
+        thread = w.meetings.all()[-1]["thread"]
+        go(w, w.meetings.run_request(w.s.agent("dana"), w.s.channel(thread), "tomorrow 11:00 | the next talk | @Dana @Teo | with boss"))
+        self.assertEqual(w.cal.entries()[-1]["ch"], "boardroom")
 
 
 class NaturalTests(unittest.TestCase):

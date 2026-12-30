@@ -49,6 +49,8 @@ class ClaudeCLI:
         if images:  # plain text input can't carry a picture
             cmd += ["--input-format", "stream-json", "--verbose"]
             user = json.dumps({"type": "user", "message": {"role": "user", "content": content_with(images, user)}}) + "\n"
+        # Without the API key: this backend is meant for your subscription, and the CLI might bill the key instead.
+        env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"} | {"DISABLE_AUTOUPDATER": "1"}
         async with self._sem:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -56,7 +58,7 @@ class ClaudeCLI:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self._cwd,
-                env={**os.environ, "DISABLE_AUTOUPDATER": "1"},
+                env=env,
             )
             try:
                 out, err = await asyncio.wait_for(proc.communicate(user.encode()), self.timeout)

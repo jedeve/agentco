@@ -17,6 +17,7 @@ from openpyxl.utils import get_column_letter
 from .language import Translate, english
 
 MAX_TABLES, MAX_ROWS, MAX_COLS, MAX_ITEMS = 2, 30, 8, 15
+WHOLE = (12, 1000, 40)  # tables, rows and columns in a new version of a file that exists: nothing may get lost
 HEAD = Font(bold=True, color="FFFFFF")
 HEAD_FILL = PatternFill("solid", fgColor="305496")
 NOTE = Font(italic=True, color="7F7F7F")
@@ -37,8 +38,9 @@ def _cell(v):
     return str(v)[:200]
 
 
-def sanitize_sheet(d, stat_names) -> dict | None:
-    """Never trust the model's JSON: bound sizes, drop junk, normalise shares to exactly 100."""
+def sanitize_sheet(d, stat_names, whole: bool = False) -> dict | None:
+    """Never trust the model's JSON: bound sizes, drop junk, normalise shares to exactly 100. `whole`: a new version of a file, which may be longer."""
+    n_tables, n_rows, n_cols = WHOLE if whole else (MAX_TABLES, MAX_ROWS, MAX_COLS)
     try:
         title = str(d.get("title") or "").strip()[:80] or "Report"
         alloc = None
@@ -56,11 +58,11 @@ def sanitize_sheet(d, stat_names) -> dict | None:
                 items[-1]["percent"] = round(100 - sum(i["percent"] for i in items[:-1]), 1)
                 alloc = {"base_stat": str(a["base_stat"]), "label": str(a.get("label", "")).strip()[:100], "items": items}
         tables = []
-        for t in (d.get("tables") or [])[:MAX_TABLES]:
-            cols = [str(c)[:40] for c in t["columns"][:MAX_COLS]]
-            rows = [([_cell(v) for v in list(r)[: len(cols)]] + [""] * len(cols))[: len(cols)] for r in t["rows"][:MAX_ROWS]]
+        for t in (d.get("tables") or [])[:n_tables]:
+            cols = [str(c)[:40] for c in t["columns"][:n_cols]]
+            rows = [([_cell(v) for v in list(r)[: len(cols)]] + [""] * len(cols))[: len(cols)] for r in t["rows"][:n_rows]]
             if cols and rows:
-                tables.append({"name": str(t.get("name", "Estimates"))[:31], "columns": cols, "rows": rows, "totals": bool(t.get("totals"))})
+                tables.append({"name": str(t.get("name", "Estimates"))[:31], "columns": cols, "rows": rows, "totals": bool(t.get("totals")), "given": whole})
         if not alloc and not tables:
             return None
         return {"title": title, "filename": slug(d.get("filename") or title), "allocation": alloc, "tables": tables}
@@ -144,7 +146,7 @@ def build_workbook(data: dict, *, company: str, author: str, role: str, when: st
 
     for tb in data["tables"]:
         sh = wb.create_sheet(_sheet_name(tb["name"], used))
-        sh["A1"], sh["A1"].font = t("{name} (ESTIMATE, illustrative)", name=tb["name"]), BOLD
+        sh["A1"], sh["A1"].font = tb["name"] if tb.get("given") else t("{name} (ESTIMATE, illustrative)", name=tb["name"]), BOLD
         _header(sh, 3, tb["columns"])
         for n, row in enumerate(tb["rows"], 4):
             for c, v in enumerate(row, 1):

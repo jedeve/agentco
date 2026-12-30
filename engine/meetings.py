@@ -27,6 +27,7 @@ if TYPE_CHECKING:  # pragma: no cover
 log = logging.getLogger("agentco.meetings")
 
 MEETING_RE = re.compile(r"\[\[\s*MEETING\s*:\s*(.*?)\]\]", re.I | re.S)
+HOLD_RE = re.compile(r"\[\[\s*HOLD\s*\]\]", re.I)
 FOCUS_RE = re.compile(r"\[\[\s*FOCUS\s*:\s*(.*?)\]\]", re.I | re.S)
 WRAP_RE = re.compile(r"\[\[\s*WRAP[ _-]?UP\s*\]\]", re.I)
 MARKER_RE = re.compile(r"\[\[.*?\]\]", re.S)
@@ -52,15 +53,21 @@ NOTES_SYSTEM = "You write the notes of a meeting in a workplace roleplay, only f
 GAP = (2.0, 6.0)  # seconds between two messages: everybody is in the room (writing the next line takes a few seconds as well)
 GAP_BOSS = (4.0, 9.0)  # a little slower when you are there, so you can read along and come in
 BOSS_QUIET = 15.0  # after you said something and got an answer the others wait this long before they go on by themselves
+THINK = (1.5, 4.0)  # you said something: they take it in before they start typing (between colleagues GAP does this)
 ANSWER_FIRST = 60.0  # you spoke: nobody goes on with the agenda before you have your answer (which ends this wait)
 ASKED_WAIT = 30.0  # somebody asked a question and named no colleague: it may be for you
+NAMED_WAIT = 90.0  # they asked you by name
+LAST_WAIT = 180.0  # all has been said and they asked whether you need anything else
+AGAIN = 1800.0  # write in the room this long after the end and the meeting goes on
+HOLD_WAIT = 600.0  # you said stop or wait
 SOLE_WAIT = 180.0  # a one-to-one with you: how long they wait for your answer before moving on
 OUT_LOUD = 3600.0  # passed as time already spent: what is said in a room is not typed first (they are seen typing while the line is written)
 KEEP = 20
 PREPARE_AHEAD = 300.0  # seconds before the start: people prepare then, so the meeting can open on time
 WRAP_RULE = (
-    "Only if the boss's LAST message clearly ends the meeting (\"that's all\", \"let's wrap up\", \"thanks, we'll be in touch\"): answer briefly "
-    "and end with the marker [[WRAP UP]]. Never add it otherwise."
+    "Only if the boss's LAST message clearly ends the meeting (\"that's all\", \"let's wrap up\", \"thanks, we'll be in touch\", or no when "
+    "asked whether there is anything else): answer briefly and end with the marker [[WRAP UP]]. Never add it otherwise. If the boss only says stop, wait or hold on, they want "
+    "silence, not the end: answer in a few words and end with [[HOLD]]."
 )
 FOCUS_RULE = (
     "Only if the boss's LAST message says that the talk is off topic, changes what this meeting is about, or says what they want to get out of it: go along with it at "
@@ -227,12 +234,16 @@ class Meetings:
         boss = "without" not in parts[3].lower()
         if len(people) == 1 and not boss:
             return "That meeting has only one person in it, so it was not planned."
-        here = self.live_at(ch.id)  # arranged in a meeting: it belongs to the channel that meeting came from
+        here = self.live_at(ch.id)
         live = {"kind": "meeting", "boss": boss, "agenda": [], **({"goal": goal} if (goal := _line(parts[4], 250)) else {}), **({"from": here["id"]} if here else {})}
-        e = cal.add_event(people[0], self.s.channel(here["ch"]) if here else ch, parts[0] or "in 15 minutes", _line(parts[1], 80) or "catch-up", source="chat" if own else "boss",
+        if not own and (papers := [p["id"] for p in self.w.papers.on_table(a, ch)][:2]):  # the file you were talking about: everybody who comes has read it
+            live["papers"] = papers
+        e = cal.add_event(people[0], self.s.channel(base_id(ch.id)) or ch, parts[0] or "in 15 minutes", _line(parts[1], 80) or "catch-up", source="chat" if own else "boss",
                           live=live, others=[p.id for p in people[1:]], movable=own)
         if e is None:
             return f"The meeting was not planned: the time wasn't clear, or {people[0].name} already has something then. Say another time."
+        for pid in live.get("papers") or []:
+            self.w.papers.show(pid, [p.id for p in people])
         cal.tell_clash(e, ch, a)
         self.soon(e)
         return ""
@@ -423,7 +434,7 @@ class Meetings:
             return None
         return {
             "id": f"m{e['id']}", "event": e["id"], "kind": kind, "title": e["title"], "people": people, "guest": guest, "boss": plan["boss"],
-            "asked": e["source"] == "boss", "agenda": plan.get("agenda") or [], "goal": plan.get("goal") or "", "ch": parent.id, "thread": None, "status": "active", "plan": [],
+            "asked": e["source"] == "boss", "agenda": plan.get("agenda") or [], "goal": plan.get("goal") or "", "papers": plan.get("papers") or [], "ch": parent.id, "thread": None, "status": "active", "plan": [],
             "turn": 0, "opened": 0.0, "next": 0.0, "boss_ts": 0.0, "closing": False, "stances": {},
         }
 
@@ -515,16 +526,21 @@ class Meetings:
         people = [a for i in m["people"] if (a := self.s.agent(i))]
         # You asked for it: only what you want settled. What else goes on at the company would end up on the agenda.
         ongoing = "" if m["asked"] else "\n".join(f"- {x}" for x in self.w.ongoing()) or "- nothing special"
-        given = "; ".join(m["agenda"])
+        given, background = "; ".join(m["agenda"]), self._background(m)
         try:
             d = _json(await self.w.complete(self.s.settings.chatter_model, PREP_SYSTEM, (
                 f"Company: {self.s.company}. {self.s.tagline}\n{self.s.setting}\n\n" + (f"Going on at the company:\n{ongoing}\n\n" if ongoing else "") + "In the meeting:\n"
                 + "\n".join(f"- {a.id}: {a.name}, {a.role}. {a.personality}" for a in people)
-                + f"\n\nMeeting: {m['title']}\n" + (f"What has to be settled: {m['goal']}\n" if m.get("goal") else "") + (f"Agenda (keep exactly this): {given}\n" if given else "")
+                + f"\n\nMeeting: {m['title']}\n" + (f"What has to be settled: {m['goal']}\n" if m.get("goal") else "")
+                + ("What led to it (facts):\n" + "\n".join(f"- {x}" for x in background) + "\n" if background else "") + (f"Agenda (keep exactly this): {given}\n" if given else "")
                 + "\nIs this a work meeting where things get discussed (not a lunch, a break or a private appointment)? Prepare it: 1-3 concrete agenda points "
                 "that need a decision, and for each person what they want out of it. Every point is a step towards what has to be settled (or, if that isn't given, the subject in the "
-                "title), in a sensible order. No side subjects: one point is fine. Their interests should really differ somewhere, about this subject.\n"
-                'Output {"work_meeting": true or false, "agenda": ["<at most 10 words>"], "stances": {"<person id>": "<one sentence>"}}'
+                "title), in a sensible order. No side subjects: one point is fine.\n"
+                "Is it a talk with somebody about themselves (a new role or promotion, their work, how they are doing)? Then \"talk_with\" is their id, the only point is what the boss "
+                "wants to know from them, such as whether they want the role, and their own sentence is how they honestly feel about it: keen, unsure or not interested, and why. No "
+                "demands or terms. Otherwise \"talk_with\" is null, and interests should really differ somewhere, about this subject.\n"
+                "\"goal\": what the boss wants to know or have settled when it ends, in one sentence, no bigger than the title and what led to it.\n"
+                'Output {"work_meeting": true or false, "talk_with": "<person id>" or null, "goal": "<one sentence>", "agenda": ["<at most 10 words>"], "stances": {"<person id>": "<one sentence>"}}'
             ), 500, what="Prepares a meeting", place=m["title"]))
         except Exception:
             log.warning("Could not prepare the meeting", exc_info=True)
@@ -535,7 +551,19 @@ class Meetings:
         return {
             "agenda": m["agenda"] or _lines(d.get("agenda"), 3, 100) or [m["title"]],
             "stances": {i: x for i in m["people"] if (x := _line(stances.get(i), 250))},
+            "goal": m.get("goal") or _line(d.get("goal"), 250), "background": background,
+            "about": about if len(m["people"]) > 1 and (about := d.get("talk_with")) in m["people"] else None,
         }
+
+    def _background(self, m: dict) -> list[str]:
+        """What the company remembers about the subject, such as what an earlier meeting decided: who wasn't there would not know why they were asked."""
+        words = lambda t: {x[:6] for x in re.findall(r"[^\W\d_]{4,}", t.lower())}  # noqa: E731
+        about = words(f"{m['title']} {m.get('goal') or ''}") - words("meeting with about talk plan their they that this from what whether")
+        found = [(len(about & words(r["text"])), r["id"], r["text"]) for r in self.state.memories("*", 80)]
+        best = sorted((x for x in found if x[0] >= min(2, len(about)) > 0), reverse=True)[:5]
+        if m["title"] and (first := {a.name.split()[0].lower()[:6] for i in m["people"][1:] if (a := self.s.agent(i))} & about):  # it is about somebody: also what was decided about them
+            best += [x for x in found if x not in best and first & words(x[2])][:4]
+        return [text for _, _, text in sorted(best, key=lambda x: x[1])]
 
     async def _prepare_interview(self, m: dict) -> dict:
         g = m["guest"]
@@ -564,7 +592,22 @@ class Meetings:
                          [g, "Answer the question you were asked."]]
             return plan + [[g, "It is your turn to ask: one real question about the job or the company."],
                            [people[0], "Answer the applicant's question honestly, without promising anything."]]
-        return self._discuss(people, m["agenda"])
+        return self._steps(m, m["agenda"])
+
+    def _steps(self, m: dict, points: list[str], k: int = 0) -> list[list[str]]:
+        who = m.get("about")
+        if not who:
+            return self._discuss(m["people"], points, k)
+        # A talk with somebody about themselves: no debate and no negotiating, they are asked something and may answer it.
+        lead = next(i for i in m["people"] if i != who)
+        name, what = self.s.agent(who).name.split()[0], "; ".join(points)
+        return [
+            [lead, f"This talk is about: {what}. Tell {name} in plain words why you are here and what the idea is, as far as it is known, and ask {name} the one question that matters."],
+            [who, "Answer that honestly, for yourself: do you want it or not, or are you unsure, and the main reason."],
+            [lead, f"Respond to what {name} said: explain something, or ask the one thing that is still unclear about how {name} feels about it."],
+            [who, "Answer. If you need to know one thing before you can decide, ask it."],
+            [lead, f"Say in one or two sentences where {name} stands now (yes, no, or wants to think about it) and what the next step is."],
+        ]
 
     def _discuss(self, people: list[str], points: list[str], k: int = 0) -> list[list[str]]:
         """`k`: whose turn it is first."""
@@ -593,6 +636,8 @@ class Meetings:
         out = [f"You are in a meeting, talking out loud: {m['title']}. With you: {others or 'nobody else'}. {boss}"]
         if not m["guest"]:
             out.append(f"What this meeting has to settle: {m.get('goal') or m['title']}. Talk only about that. Other work, however urgent, is not for this meeting.")
+            if m.get("background"):
+                out.append("What led to it:\n" + "\n".join(f"- {x}" for x in m["background"]))
         if (mine := m["stances"].get(a.id)):
             out.append(f"What you want out of it: {mine}")
         if (g := m["guest"]) and a.id != g["id"]:
@@ -605,7 +650,12 @@ class Meetings:
 
     RULE = (
         "Say something new and specific. No summary of what others said, no compliments, no agreeing just to be nice; disagree where you do. "
-        "If the boss called something off topic, settled or for later, leave it, whatever the agenda says. You must say something here; do not reply PASS."
+        "If the boss called something off topic, settled or for later, leave it, whatever the agenda says. No new demands or side matters: every line brings the answer closer. What only the boss can decide, ask them once, by name. "
+        "You must say something here; do not reply PASS."
+    )
+    TALK_RULE = (
+        "This is a personal conversation, not a negotiation: be open, kind and natural, one thing at a time. Don't bring up conditions, powers, documents, procedures or technical "
+        "matters that nobody asked about. What the boss last said goes before everything else. You must say something here; do not reply PASS."
     )
 
     async def _turn(self, m: dict) -> None:
@@ -614,7 +664,14 @@ class Meetings:
         late = e is not None and now > e["end"] + 1800  # the bot was off for a while: don't pick it up hours later
         staff = self.staff(m)
         no_show = len(staff) == 1 and not m["guest"] and not m["boss_ts"]
-        if m["closing"] or late or no_show or not staff or m["turn"] >= len(m["plan"]):
+        done = m["turn"] >= len(m["plan"])
+        if done and m["boss_ts"] and not (m["guest"] or m["closing"] or late or m.get("asked_last")) and staff:  # you are there: it doesn't just end
+            self._set(m["id"], asked_last=True)
+            await self._speak(m, staff[0], "meeting", f"NOW: Everything planned has been said. Ask {self.s.player_name}, by name and in one short sentence, whether this is settled or "
+                                                      "what they still want to talk about. Bring up nothing new.")
+            self._set(m["id"], next=max(self.get(m["id"])["next"], w.now() + LAST_WAIT))
+            return
+        if m["closing"] or late or no_show or not staff or done:
             await self._close(m, no_show)
             return
         w.cal.extend(m["event"], now + 600)
@@ -626,8 +683,8 @@ class Meetings:
         await self._speak(m, speaker, "meeting", f"NOW: {task}")
         lo, hi = GAP_BOSS if m["boss_ts"] else GAP
         gap = SOLE_WAIT if len(m["people"]) == 1 and not m["guest"] else w.rng.uniform(lo, hi) * self.s.settings.latency_scale
-        if m["boss_ts"] and not m["guest"] and self._for_boss(m):
-            gap = max(gap, ASKED_WAIT)
+        if m["boss_ts"] and not m["guest"]:
+            gap = max(gap, self._for_boss(m))
         fresh = self.get(m["id"])
         self._set(m["id"], next=max(fresh["next"], w.now() + gap))
 
@@ -639,29 +696,41 @@ class Meetings:
     def _asked(self, m: dict) -> Agent | None:
         """The colleague in the room to whom the last line was said."""
         last = self._last(m)
+        if last and self._names_boss(last["text"]):
+            return None  # you first
         return next(iter(self.w.mentioned_at([a for a in self.staff(m) if a.id != last["author_id"]], last["text"])), None) if last else None
 
-    def _for_boss(self, m: dict) -> bool:
-        """The last line ends with a question and names no colleague."""
+    def _names_boss(self, text: str) -> bool:
+        """A question with your name in it."""
+        return any(x.endswith("?") and re.search(rf"\b{re.escape(self.s.player_name)}\b", x, re.I) for x in re.findall(r"[^.!?]+[.!?]+", text))
+
+    def _for_boss(self, m: dict) -> float:
+        """How long the others wait because the last line asks you something (0 = it doesn't)."""
         last = self._last(m)
-        return bool(last and last["text"].rstrip().endswith("?") and not self._asked(m))
+        if not last:
+            return 0.0
+        if self._names_boss(last["text"]):
+            return NAMED_WAIT
+        return ASKED_WAIT if last["text"].rstrip().endswith("?") and not self._asked(m) else 0.0
 
     async def _speak(self, m: dict, a: Agent, mode: str, task: str) -> dict:
         """One line from someone in the room. Returns what they understood from you: "wrap" (you ended the meeting), "focus" (what it is about now)."""
         ch, info = self.s.channel(m["thread"]), {}
         wrap = f"\n{WRAP_RULE}" if mode == "meeting_boss" else ""
+        if mode == "meeting_boss" and self.s.settings.human_latency:
+            await self.w.sleep(self.w.rng.uniform(*THINK) * self.s.settings.latency_scale)
         async with self.w.typing(ch.id, a):
             if m["guest"] and a.id == m["guest"]["id"]:
                 await self._guest_line(m, a, ch, mode, f"{task}{wrap}", info)
                 return info
-            await self.w.speak(a, ch, mode, subject=f"{self._setting(m, a)}\n{task}\n{self.RULE}{wrap}" + (f"\n{FOCUS_RULE}" if wrap and not m["guest"] else ""), out=info)
+            await self.w.speak(a, ch, mode, subject=f"{self._setting(m, a)}\n{task}\n{self.TALK_RULE if m.get('about') else self.RULE}{wrap}" + (f"\n{FOCUS_RULE}" if wrap and not m["guest"] else ""), out=info)
         return info
 
     def refocus(self, m: dict, focus: str, spoke: str) -> None:
         """You said what it should be about: that replaces the rest of the agenda, for everyone."""
         people = m["people"]
         k = people.index(spoke) + 1 if spoke in people else 0
-        self._set(m["id"], goal=focus, plan=m["plan"][:m["turn"]] + self._discuss(people, [focus], k))
+        self._set(m["id"], goal=focus, asked_last=False, plan=m["plan"][:m["turn"]] + self._steps(m, [focus], k))
 
     async def _guest_line(self, m: dict, a: Agent, ch: Channel, mode: str, task: str, info: dict) -> None:
         """Guests have their own prompt: nothing from inside the company may get into it."""
@@ -705,6 +774,25 @@ class Meetings:
         self.state.call_shown(raw)
 
     # --- you ------------------------------------------------------------------------------------------------------------
+    def _ended_at(self, channel_id: str) -> dict | None:
+        """The meeting that ended in this room a moment ago."""
+        m = next((m for m in reversed(self.all()) if m["thread"] == channel_id), None)
+        return m if m and m["status"] == "done" and self.w.now() - m.get("ended", 0) <= AGAIN else None
+
+    def still_here(self, channel_id: str) -> bool:
+        """In the room of a meeting nobody is busy with something else."""
+        return self.live_at(channel_id) is not None or self._ended_at(channel_id) is not None
+
+    def reopen(self, channel_id: str) -> None:
+        """You write in the room just after the end: for you the meeting is not over, so it isn't."""
+        m, cal = self._ended_at(channel_id), self.w.cal
+        if m is None or m["guest"] or not (staff := self.staff(m)) or any(cal.in_meeting(a.id) for a in staff) or not (e := cal.entry(m["event"])):
+            return
+        held = m["turn"] > 0 or m["boss_ts"]
+        last = self.state.recent(channel_id, 2)  # the newest is what you wrote just now
+        self._set(m["id"], status="active", closing=False, asked_last=bool(held), turn=len(m["plan"]) if held else 0, again=last[0]["id"] if held and len(last) > 1 else 0)
+        cal._update({**e, "status": "active", "end": self.w.now() + 600})
+
     def boss_here(self, channel_id: str) -> None:
         """You wrote something: from now on you are in the room, and the others hold their next line."""
         if (m := self.live_at(channel_id)):
@@ -726,15 +814,16 @@ class Meetings:
             if not who and room:  # said to the room: the applicant answers, or whoever was speaking
                 last = self.state.last_agent_speaker(m["thread"])
                 who = [m["guest"]["id"] if m["guest"] else last if last in {a.id for a in room} else room[0].id]
-            wrap, focus = False, None
+            wrap, focus, hold = False, None, False
             for a in [x for i in who for x in room if x.id == i]:
                 got = await self._speak(m, a, "meeting_boss", "The boss just spoke. Answer them, from your own point of view.")
-                wrap = wrap or bool(got.get("wrap"))
+                wrap, hold = wrap or bool(got.get("wrap")), hold or bool(got.get("hold"))
                 if (new := _line(got.get("focus"), 250)) and not m["guest"]:
                     focus = (new, a.id)
             if focus and not wrap:
                 self.refocus(self.get(mid), *focus)
-            quiet = ASKED_WAIT if not m["guest"] and self._for_boss(m) else BOSS_QUIET
+            m = self.get(mid)
+            quiet = HOLD_WAIT if hold else max(BOSS_QUIET, 0 if m["guest"] else self._for_boss(m), NAMED_WAIT if m.get("asked_last") else 0)
             self._set(m["id"], next=w.now() + quiet, **({"closing": True} if wrap else {}))
         self._go(mid)
         return True
@@ -744,9 +833,13 @@ class Meetings:
         w = self.w
         said = [r for r in self.state.recent(m["thread"], 80) if r["author_id"] != "system"]
         talked = not no_show and any(r["is_agent"] for r in said) and (m["turn"] or m["boss_ts"])
-        d = await self._notes(m, said) if talked else {}
-        self._set(m["id"], status="done")
+        since = [r for r in said if r["id"] > m["again"]] if m.get("again") else []
+        only_bye = bool(since) and m["closing"] and sum(not r["is_agent"] for r in since) < 2  # "thanks!" after the end
+        d = await self._notes(m, said) if talked and not only_bye else {}
+        self._set(m["id"], status="done", ended=w.now())
         w.cal.finish(m["event"])
+        if m.get("again") and not any(d.get(k) for k in ("decisions", "not_done", "actions", "meetings")):
+            return  # it went on for a moment, but there is nothing to add to the notes
         chair = next(iter(self.staff(m)), None)
         if not talked:
             text = f"'{m['title']}' didn't happen" + (": you weren't there." if no_show else ".")
@@ -788,6 +881,7 @@ class Meetings:
                 "under decisions.\n"
                 + (f"\"meetings\": talks or meetings that {self.s.player_name} asked for and that are not on the calendar yet. One for each talk, not also as an action. Colleagues: "
                    + ", ".join(f"{a.id} = {a.name}" for a in self.s.agents) + ".\n" if m["boss_ts"] else "")
+                + (f"The meeting had ended and then went on. These notes were already sent, so write down only what is new or different since:\n{before}\n" if (before := self._sent(m)) else "")
                 + 'Output {"summary": "<1-2 sentences>", "not_done": ["<at most 20 words>"], "decisions": ["<at most 20 words>"], "actions": [{"who": "<person id>", "what": "<at most 15 words>", '
                 '"when": "<like: tomorrow 15:00 or friday 12:00, only if a time was named, else empty>"}], '
                 + ('"meetings": [{"who": ["<person id>"], "topic": "<at most 8 words>", "goal": "<what it has to settle>", "when": "<like: today 15:00, only if named, else empty>"}], ' if m["boss_ts"] else "")
@@ -837,6 +931,9 @@ class Meetings:
         if still:
             out += ["**Still open**", *(f"- {x}" for x in still)]
         return "\n".join(out)
+
+    def _sent(self, m: dict) -> str:
+        return next((r["text"] for r in reversed(self.state.recent(m["thread"], 80)) if r["author_id"] == "system" and r["text"].startswith("**Notes")), "") if m.get("again") else ""
 
     def _arranged(self, m: dict) -> list[str]:
         """Meetings that came out of this one."""

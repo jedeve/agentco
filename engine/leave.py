@@ -29,6 +29,7 @@ log = logging.getLogger("agentco.leave")
 
 PTO_RE = re.compile(r"\[\[\s*PTO\s*:\s*(.*?)\]\]", re.I | re.S)
 OFF_RE = re.compile(r"\boff\b|vacation|holiday|\bpto\b|\bleave\b|\bvrij|verlof|vakantie|urlaub|\bfrei|cong[ée]|vacances|vacaciones|\blibre", re.I)  # worth reading again
+DAY_OFF_RE = re.compile(r"\b(?:days?|time|week|morning|afternoon) off\b|\bvacation\b|\bpto\b|\bon (?:leave|holiday)\b|\bvrije? dag|\bvrij\b|verlof|vakantie|urlaub|\bfrei\b|cong[ée]|vacances|vacaciones|d[ií]a libre", re.I)
 CATCH_SYSTEM = "You read one message of the boss in a workplace roleplay and note days off. Output ONLY a JSON object, no prose."
 WISH_SYSTEM = "You decide for one employee in a workplace roleplay which days off they ask for. Output ONLY a JSON object, no prose."
 JUDGE_SYSTEM = "You decide for one supervisor in a workplace roleplay whether somebody on their team gets days off. Output ONLY a JSON object, no prose."
@@ -306,6 +307,7 @@ class Leave:
     # --- the clock ---------------------------------------------------------------------------------------
     def turn(self) -> None:
         """Every tick: who starts, who is back, and which requests nobody decided in time."""
+        self.adopt()
         today = self.today().isoformat()
         for e in self.all():
             if e["status"] not in OPEN + ("approved", "away"):
@@ -447,6 +449,26 @@ class Leave:
         if clash and ch is not None:
             self.w.tell(ch, a, f"The boss's time off {self.span(e)} is on the calendar, but the boss still has this then: {'; '.join(clash[:3])}. Ask what should happen with it.")
         return ""
+
+    def adopt(self) -> None:
+        """Somebody wrote your day off down as an ordinary date ("Jasper out, day off"), and then it is theirs. It belongs with the days off, under your name."""
+        if not self.on or not self.w.cal.enabled:
+            return
+        you = re.compile(rf"^\W*(?:the )?(?:{re.escape(self.s.player_name)}|boss)\b", re.I)
+        for e in self.w.cal.entries():
+            if not (e["kind"] == "event" and e.get("allday") and e["status"] == "pending" and e.get("source") != "boss" and you.search(e["title"]) and DAY_OFF_RE.search(e["title"])):
+                continue
+            if self.w.mentioned(self.s.agents, e["title"]):
+                continue  # it is about somebody else's days off
+            day = datetime.fromtimestamp(e["start"], self.w.tz).date().isoformat()
+            if not self.boss_off(self.s.agent(e["agent"]) or self.keeper, None, day):
+                self.w.cal.save([x for x in self.w.cal.entries() if x["id"] != e["id"]])
+
+    def coming(self) -> dict | None:
+        """Your own days off that are on now or come next: the first day, and the work day you are back."""
+        today = self.today().isoformat()
+        e = next((e for e in self._mine(PLAYER) if e["last"] >= today), None)
+        return e and {"start": e["first"], "back": datetime.fromtimestamp(self._back(date.fromisoformat(e["last"])), self.w.tz).date().isoformat()}
 
     def _boss_cancels(self, first: str) -> str:
         day = whole_day(first, self.w.local_now()) if first else None

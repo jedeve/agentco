@@ -313,6 +313,18 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([x["name"] for x in sent["to"]], ["Vera Okonkwo", "finance@"])
         self.assertEqual([x["id"] for x in sent["cc"]], ["teo"])
 
+    async def test_away_message(self):
+        await self.login()
+        back = (self.w.local_now().date() + web_module.timedelta(days=5)).isoformat()
+        self.assertEqual((await self.c.post("/api/away", json={"on": True, "back": "x"})).status, 400)
+        self.assertEqual((await self.c.post("/api/away", json={"back": back})).status, 400)
+        self.assertEqual((await self.c.post("/api/away", json={"on": True, "back": back, "who": "vera", "text": "", "start": ""})).status, 200)
+        away = (await (await self.c.get("/api/state")).json())["away"]
+        self.assertEqual((away["on"], away["back"], away["who"]), (True, back, "vera"))
+        self.assertIn("will help you", away["text"])
+        await self.c.post("/api/away", json={"on": False})
+        self.assertIsNone((await (await self.c.get("/api/state")).json())["away"])
+
     async def test_pause(self):
         await self.login()
         await self.c.post("/api/pause", json={"paused": True})

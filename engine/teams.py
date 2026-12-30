@@ -315,11 +315,20 @@ class Teams:
         self.set_size(m, self.rest(m) + 1)
         return None
 
+    def _leaving(self, m: Agent, count: int, who: Agent | None) -> list[Agent]:
+        """Which full employees go when `count` people (or `who`) are cut."""
+        agents = self.agents_of(m)
+        return [who] if who in agents else agents[len(agents) - max(0, count - self.rest(m)):] if who is None else []
+
+    def pay_of(self, m: Agent, count: int, who: Agent | None = None) -> float:
+        """What the people who would be cut cost a year: full employees their own salary, the others the usual pay on this team."""
+        out = self._leaving(m, count, who)
+        return sum(a.salary for a in out) + max(0, count - len(out)) * self.pay(m)
+
     def remove_people(self, m: Agent, count: int, who: Agent | None = None) -> list[Agent]:
         """Cut `count` people (a named one if `who` is given). Anonymous headcount goes first; if that is not enough,
         the most recent named people go too. Returns the named people who left."""
-        agents = self.agents_of(m)
-        out = [who] if who in agents else agents[len(agents) - max(0, count - self.rest(m)):] if who is None else []
+        out = self._leaving(m, count, who)
         for a in out:
             self._dismiss(a, "cut from the team")
         if out:

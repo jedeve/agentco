@@ -53,6 +53,20 @@ class State:
                 data BLOB NOT NULL,
                 outside INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS papers (          -- what is in the files people know (engine/papers.py)
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                owner TEXT NOT NULL,          -- 'player' or who made it
+                title TEXT NOT NULL,
+                name TEXT NOT NULL,
+                text TEXT NOT NULL,
+                cut INTEGER NOT NULL,         -- 1 = the file was longer than what is kept
+                gist TEXT NOT NULL,           -- one line about it, '' = not made yet
+                readers TEXT NOT NULL,        -- JSON list of who knows what is in it
+                mail INTEGER,                 -- the mail it was on
+                root INTEGER NOT NULL,        -- the first version of this file
+                version INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS stats (key TEXT PRIMARY KEY, value REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS people (
@@ -325,17 +339,41 @@ class State:
         return cur.lastrowid
 
     def files(self, limit: int = 500) -> list[sqlite3.Row]:
-        """Newest first, without the contents. A file stays when you delete the mail it came with."""
+        """Newest first, without the contents. A file stays when you delete the mail it came with. No author: you mailed it yourself."""
         return self.db.execute(
             """SELECT 'chat' AS place, id, ts, author, title, name, LENGTH(data) AS size, outside FROM files
                UNION ALL
-               SELECT 'mail', id, ts, name, subject, file_name, LENGTH(file_data), person='' FROM mails WHERE direction='in' AND file_data IS NOT NULL
+               SELECT 'mail', id, ts, CASE direction WHEN 'in' THEN name END, subject, file_name, LENGTH(file_data), direction='in' AND (person='' OR person LIKE 'contact:%') FROM mails WHERE file_data IS NOT NULL
                ORDER BY ts DESC, id DESC LIMIT ?""", (limit,)).fetchall()
 
     def file(self, place: str, fid: int) -> tuple[str, bytes] | None:
-        query = "SELECT name, data FROM files WHERE id=?" if place == "chat" else "SELECT file_name, file_data FROM mails WHERE id=? AND direction='in' AND file_data IS NOT NULL"
+        query = "SELECT name, data FROM files WHERE id=?" if place == "chat" else "SELECT file_name, file_data FROM mails WHERE id=? AND file_data IS NOT NULL"
         row = self.db.execute(query, (fid,)).fetchone()
         return (row[0], row[1]) if row else None
+
+    # --- what is in the files people know -----------------------------------
+    def add_paper(self, root: int | None = None, **f) -> int:
+        pid = self.db.execute(f"INSERT INTO papers({','.join(f)},root) VALUES({','.join('?' * len(f))},?)", (*f.values(), root or 0)).lastrowid
+        if root is None:
+            self.db.execute("UPDATE papers SET root=id WHERE id=?", (pid,))
+        self.db.commit()
+        return pid
+
+    def papers(self, limit: int = 300) -> list[sqlite3.Row]:
+        """Newest first."""
+        return self.db.execute("SELECT * FROM papers ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+    def paper(self, pid: int) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM papers WHERE id=?", (pid,)).fetchone()
+
+    def last_version(self, root: int) -> int:
+        return self.db.execute("SELECT MAX(version) FROM papers WHERE root=?", (root,)).fetchone()[0] or 1
+
+    def update_paper(self, pid: int, **fields) -> None:
+        if not fields or set(fields) - {"gist", "readers"}:
+            raise ValueError(f"cannot update {sorted(fields)}")
+        self.db.execute(f"UPDATE papers SET {','.join(f'{k}=?' for k in fields)} WHERE id=?", (*fields.values(), pid))
+        self.db.commit()
 
     def mails_due(self, now: float) -> list[int]:
         return [r[0] for r in self.db.execute("SELECT id FROM mails WHERE due<=? AND deleted=0 ORDER BY id", (now,))]

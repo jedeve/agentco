@@ -26,8 +26,8 @@ from .scenario import PLAYER, Agent, Channel
 
 log = logging.getLogger("agentco.agenda")
 
-CAL_RE = re.compile(r"\[\[\s*(EVENT|PROMISE|DATE|CALENDARS)\s*:\s*(.*?)\]\]", re.I | re.S)
-CAL_MODES = {"reply", "callback", "react", "group", "chatter"}  # moments where someone may commit to a time
+CAL_RE = re.compile(r"\[\[\s*(EVENT|PROMISE|DATE|CALENDARS|CHANGE)\s*:\s*(.*?)\]\]", re.I | re.S)
+CAL_MODES = {"reply", "callback", "deliver", "react", "group", "chatter"}  # moments where someone may commit to a time
 LEAD_RE = re.compile(r"^(?:at|by|before|around|on) ")  # "tomorrow at 15:00", "by friday"
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 DAY_RE = re.compile(
@@ -367,7 +367,8 @@ class Agenda:
         if allday:
             entry |= {"free": True, "allday": True}
         elif people and self.w.meetings.available:
-            entry["live"] = {"kind": "meeting", "boss": True, "agenda": ((old or {}).get("live") or {}).get("agenda") or []}
+            was = (old or {}).get("live") or {}
+            entry["live"] = {"kind": "meeting", "boss": True, "agenda": was.get("agenda") or [], **{k: was[k] for k in ("goal", "from") if was.get(k)}}
         self.save([e for e in entries if e is not old and e["id"] != eid] + [entry])
         return entry
 
@@ -377,6 +378,71 @@ class Agenda:
             return False
         self.save([x for x in self.entries() if x["id"] != eid])
         return True
+
+    # --- changing what is already on it ------------------------------------------------------------------------
+    def changeable(self, a: Agent, ch: Channel, about: str = "") -> list[dict]:
+        """Ordinary entries `a` can remove or change when the boss asks: their own, and colleagues' entries that the talk here is about.
+        Meetings that are held have markers of their own (meetings.py); what the boss wrote down is the boss's."""
+        now = self.w.now()
+        coming = sorted((e for e in self.entries() if e["kind"] == "event" and e["status"] == "pending" and e["end"] > now
+                         and not e.get("live") and e["agent"] != PLAYER), key=lambda e: e["start"])
+        mine = [e for e in coming if a.id in self.attending(e)]
+        said = self._subject(" ".join([about, *(r["text"] for r in self.state.recent(ch.id, 8))]))
+        return mine[:12] + [e for e in coming if e not in mine and self._subject(e["title"]) & said][:12]
+
+    def change_rule(self, a: Agent, ch: Channel, about: str = "") -> str:
+        if not self.enabled:
+            return ""
+        entries = self.changeable(a, ch, about)
+        if not entries:
+            return "CHANGING THE CALENDAR: there is no entry you can remove or change now, so never say that you removed or changed one."
+        names = {m.id: m.name for m in self.s.agents}
+        listed = "; ".join(f"number {e['id'][-4:]}: {e['title']}, {self._span(e)} ({', '.join(names[i] for i in [e['agent'], *e['with']] if i in names)})" for e in entries)
+        return (
+            f"CHANGING THE CALENDAR. These entries are on it right now: {listed}. If the boss asked to remove or change one, or you promised that, do it in THIS message with a "
+            "marker for each: [[CHANGE: remove | number]], [[CHANGE: move | number | new time]] or [[CHANGE: without | number | @handles who no longer attend]]. "
+            "Only the marker changes anything. An entry in this list has NOT been removed, whatever was said about it before, so never say it is gone without the marker. "
+            "Only what was asked for. If it isn't clear which entry is meant, ask. Never mention the marker or the number."
+        )
+
+    def change(self, a: Agent, ch: Channel, body: str) -> str:
+        """Carry out one CHANGE marker. Returns what the boss has to hear ("" = done as they said)."""
+        verb, number, more = [x.strip() for x in [*body.split("|"), "", ""]][:3]
+        number = re.sub(r"\D", "", number)
+        about = " ".join(p["what"] for p in self.entries() if p["kind"] == "promise" and p["agent"] == a.id)
+        found = [e for e in self.changeable(a, ch, about) if e["id"][-4:] == number]
+        if len(found) != 1:
+            return "It wasn't clear which calendar entry was meant, so nothing was changed on the calendar."
+        e, verb = found[0], verb.lower()
+        title = e["title"].replace("@", "")
+        if verb in ("remove", "cancel", "delete"):
+            e["status"] = "cancelled"
+        elif verb == "move":
+            now = self.w.local_now()
+            day = whole_day(more, now) if e.get("allday") else None
+            t = (day, None) if day else parse_when(more, now, self.s.settings.work_hours, parts_ok=True)
+            if not t or not self.bookable(more, bool(e.get("allday"))):
+                return f"The new time wasn't clear or isn't possible, so '{title}' stays {self.when_text(e)}."
+            length = e["end"] - e["start"]
+            e["start"] = t[0].timestamp()
+            e["end"] = t[1].timestamp() if t[1] else e["start"] + (3600 if e.get("allday") and not day else length)
+            if e.get("allday") and not day:
+                e.pop("allday")
+            e.pop("moved", None)
+        elif verb == "without":
+            out = {m.id for m in self.w.mentioned_at(self.s.agents, more)}
+            left = [i for i in [e["agent"], *e["with"]] if i not in out]
+            if not out & {e["agent"], *e["with"]}:
+                return f"Nobody was taken off '{title}': whoever was meant isn't on it."
+            if left:
+                e["agent"], e["with"] = left[0], left[1:]
+            else:
+                e["status"] = "cancelled"
+        else:
+            return f"Nothing was changed about '{title}' on the calendar."
+        self._update(e)
+        log.info("%s changed the calendar: %s", a.id, body.strip())
+        return self.clash_text(e) if verb == "move" else ""
 
     # --- one appointment, several people -----------------------------------------------------------------------
     def _subject(self, title: str) -> set[str]:
@@ -481,7 +547,7 @@ class Agenda:
             return None
         deadline = (parsed[1] or parsed[0]).timestamp()
         now = w.now()
-        if not now + 300 <= deadline <= now + 4 * 86400:
+        if not now + 300 <= deadline <= now + (AHEAD_DAYS if always else 4) * 86400:
             return None
         mine = self.promises(a.id)
         if (len(mine) >= st.max_pending_promises and not always) or any(p["ch"] == ch.id and (p["what"].lower() in what.lower() or what.lower() in p["what"].lower()) for p in mine):
@@ -842,7 +908,10 @@ class Agenda:
         for kind, body in markers[:MAX_MARKERS]:
             when, what, *rest = [x.strip() for x in [*body.split("|"), ""]]
             kind, named = kind.upper(), self.w.mentioned_at(self.s.agents, " ".join(rest))
-            if kind == "CALENDARS":
+            if kind == "CHANGE":
+                if boss:
+                    clashes.append(self.change(a, ch, body))
+            elif kind == "CALENDARS":
                 if boss:
                     people = self.w.mentioned_at(self.s.agents, body) or self.s.agents
                     self.w.schedule(self.fill(a, ch, people))
@@ -874,6 +943,7 @@ class Agenda:
                 ask = [m for m in named if m.id != a.id]
                 if self.add_promise(a, ch, when, what, ask[0] if ask else None) is None:
                     log.info("Promise from %s not stored (unreadable or too far away, a duplicate, or too many open): %s", a.id, body.strip())
+        self.w.leave.adopt()
         if (text := " ".join(x for x in clashes if x)):
             self.w.tell(ch, a, text)
         if failed and boss:

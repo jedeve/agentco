@@ -14,7 +14,7 @@ services:
       - 9.9.9.9
     volumes:
       - ./data:/app/data               # saved chat + stats, one .db per company
-      - ./scenarios:/app/scenarios:ro  # edit a scenario.yaml, then just restart (no rebuild)
+      - ./scenarios:/app/scenarios     # edit a scenario.yaml, then just restart (no rebuild); the office PC saves new companies here
       - ./matrix:/app/matrix:ro        # the Matrix keys, only used with CHAT=matrix
 
   # Only started with CHAT=matrix and COMPOSE_PROFILES=$${CHAT} in .env. 

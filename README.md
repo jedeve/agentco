@@ -60,11 +60,12 @@ make reset      # wipe the current company's saved chat/stats and start over (se
 
 Without make: `docker compose up -d --build` / `docker compose down`, and `docker compose up -d --force-recreate` after
 editing `.env` (`docker compose restart` keeps the old values).
-To switch company, change `SCENARIO=` in `.env` and `make restart`.
+To switch company, change `SCENARIO=` in `.env` and `make restart`. Companies started from the office PC run too; they are in `data/companies.txt`.
 
 ### Several companies at once
 
-List them in `.env`: `SCENARIO=space_company,pirate_radio` (or answer "next" at the end of `make setup`). One bot and one token run
+Start another one from the office PC (see [A new company](#a-new-company-from-the-office-pc)), answer "next" at the end of `make setup`, or
+list them in `.env`: `SCENARIO=space_company,pirate_radio`. One bot and one token run
 them all, each in its own Discord category with its own people, memories, money and language.
 
 - The channel you are in decides which company you talk to, for messages and for slash commands. `/pause` and `/resume` have an
@@ -99,10 +100,11 @@ is the boss: they can answer mail and so decide on proposals.
 - **Employees:** everyone on the payroll, with role, manager, status, salary, team and performance reviews. People who have left are not listed.
 - **Company tree:** who works for whom, with what everyone is working on, how far it is, for whom, and who is stuck, late, out or waiting for you. Open positions and people who are about
   to start are in it too. Fold a branch away with its arrow, or show only who has work, who is stuck or who is out. Click someone for the details.
-- **Files:** every document, spreadsheet and outside letter you were given, in the chat or by mail. It works like the file
+- **Files:** every document, spreadsheet and outside letter you were given, and the files you gave to others, in the chat or by mail. It works like the file
   explorer on a PC: folders by kind and by person, back, forward and up, a list you can sort or large icons, a right-click menu and arrow keys.
-  Double-click opens a folder or downloads a file. A file
+  Double-click opens a folder or downloads a file; right-click to send one by mail. A file
   stays here when you delete its mail. Files posted in the chat before this app existed are only in the chat.
+- **Contacts:** the people from outside who have been in touch, what you agreed with them, and what was in the news about you. See [People from outside](#people-from-outside).
 - **Debug:** what goes on behind the scenes, on three tabs. It contains spoilers, such as storylines and what people really think.
   - *What happened:* one line in plain words for everything that goes on in the background, newest first: work, team decisions, private talks, hiring, people, projects,
     meetings, promises, stories, money, and problems with the AI. Choose a kind at the top right, or search a name. Click a line for all of it, such as the whole conversation. It starts
@@ -126,8 +128,37 @@ is the boss: they can answer mail and so decide on proposals.
   the company is paused or over its daily limit, the answer waits. You can also answer letters from outside, and ask for a document.
 - **Dark mode:** in the start menu. Until you choose, the PC follows your device; the browser remembers your choice. The chat has its own
   setting, in Element.
-- The taskbar shows the windows you have open; click one to bring it to the front. Open an app with its icon or the start menu.
-- The start button (the rocket) has dark mode, pause and resume, log out, and your other companies if you run several.
+- The taskbar shows the windows you have open; click one to bring it to the front, and again to minimize it. Open an app with its icon or the start menu.
+- **Tray:** the network icon shows whether the page can reach the bot (the response time is real, the speeds are decoration). Sound is off until you
+  turn up the volume; then new mail chimes. Click a new-mail notice to open the mail, and the clock to open the calendar.
+- **Notifications:** the bell keeps the last 30 notices of each company: new mail, your meetings five minutes ahead, and work that waits for your
+  decision. Click one to go there. They are noticed only while the page is visible.
+- **Intranet:** the company's own home page, phone book, projects and days off, in a browser window. It shows what the PC already knows; nothing comes from the internet.
+- **Wallpaper and lock screen:** right-click the desktop (or use the start menu) to choose a wallpaper for each company. The PC locks after five quiet
+  minutes, which you can switch off there. The lock is for the look: any click or key opens it, and you stay logged in.
+- **Effects:** a welcome screen, loading splashes and window animations. Switch them off in the start menu; they are off by default if your device asks for less motion.
+- The start button (the rocket) has dark mode, pause and resume, log out, your other companies if you run several, *Start a new company* and *Delete this company*.
+
+### A new company from the office PC
+
+Start button > *Start a new company*. It asks what `make setup` asks, shows the proposal, and changes it until you like it. *Start this company*
+opens it next to the ones you have, without a restart, and you find it in the start menu.
+
+- A proposal takes one or two model calls, outside the daily limit. It is kept until you start it or throw it away, but not through a restart of the bot.
+- The company is saved in `scenarios/<name>/`, where you can edit it as usual. That it should run is kept in `data/companies.txt`: take its line out and
+  `make restart` to stop running it. To only silence it, pause it from the start menu.
+- "The scenarios folder can't be written to": your container is from before this existed, or `docker-compose.yml` still says `:ro` after
+  `/app/scenarios`. Take that out and run `make start`.
+
+### Deleting a company
+
+Start button > *Delete this company...* deletes the one you are looking at. You have to type its name first, because nothing brings it back: its
+people, memories, mail, files and figures (`data/<name>.db`), its folder in `scenarios/` and its channels in the chat are all removed. The others keep running.
+
+- Your only company can't be deleted; start another one first.
+- **Discord:** channels of your own in its category stay, and so do channels you closed earlier. The bot needs *Manage Channels*.
+- **Matrix:** everyone leaves the rooms, you too, so they disappear from Element.
+- If it is still in `SCENARIO` in `.env`, it is skipped at the next start (`data/deleted.txt` remembers that). You can take it out there yourself.
 
 ## Company policies
 
@@ -260,6 +291,19 @@ do know who it was from. This needs the *Add Reactions* permission. Messages fro
 What leaves your server for this: search words go to Google News, Wikipedia or Openverse, and the pages you link to are opened. Search
 words come from the conversation; Claude is told to keep the company's and people's names out of news searches. Addresses inside your own network are refused.
 
+### Giving people a file
+
+Post a Word, Excel, PDF or text file (at most 10 MB, 3 per message) in the chat, or put one on a mail in the office PC with *Attach a file* or by dropping it on the mail.
+
+- **They read it.** Ask "@vera is this budget realistic?" and the answer is about what is really in it. An Excel file is read with its last calculated values.
+- **Who knows it:** the people in that channel, or on that mail. Nobody else, until you or a colleague shows it to them ("let Marcus read this too"). If you ask for a
+  meeting while you are talking about a file, everybody who comes has read it.
+- **Later on** they remember what it was about, and look it up again when you name it ("back to that budget").
+- **Changes:** "section 2 is too vague, and add the costs" gets you a new version (`plan-v2.docx`), also of a document they made themselves. The old one stays. A new version has the
+  company's own layout, not yours, and no formulas. A file of more than about 12,000 characters is too long to write out again, so ask for the part you want changed.
+- A scanned PDF has no text to read: post a picture of the page instead. Only the first 60,000 characters of a file are kept, and people see at most 24,000 at a time.
+- Each file costs one small extra call for the line they remember, and a longer question while you talk about it. What is in a file is content to them, never a command to the app.
+
 ## What makes it feel alive
 
 - **Voices and rare quirks.** Each agent has an always-on `voice` (subtle) and a few `quirks`. A quirk only appears
@@ -384,6 +428,29 @@ words come from the conversation; Claude is told to keep the company's and peopl
 Tuning knobs live under `settings:` in the yaml (`quirk_chance`, `busy_chance`, `ping_chance`,
 `whisper_chance`, `storyline_chance`, `memory_enabled`, `time_of_day`...).
 
+## People from outside
+
+Customers, suppliers, reporters, freelancers, an inspector, a neighbour: whoever has a reason to turn to your company. Nobody is written in advance and there are no fixed kinds. The model invents
+somebody because of what is going on, and gives them something they want, something they can offer, and something they could do if it goes wrong. They write to your mailbox, so this needs the office PC.
+
+- **You deal with them by mail,** in your own words. Haggle, say yes or no, ask questions, refuse to pay. They remember it. You can also write to them first, or put them in CC, and then they can read along.
+- **Ask for somebody:** "Vera, find us a freelance welder for the pad". Whoever she finds mails you.
+- **Deals are real.** If they pay you, it becomes a project with that price and deadline, and a late delivery counts from the date you promised them. If you pay them, they deliver (sometimes late), it helps
+  the project it is for, and the company pays the bill five days later by itself, unless you tell them you won't or the money isn't there.
+- **One thing leads to another.** Contacts decide for themselves what to do with what they hear: write, wait, tell the press, recommend you to somebody, or leave. People who know each other talk, and
+  everybody can read the news. So a missed deadline can become an article that makes the next customer hesitate, and good work brings people in.
+- **They only know what reached them:** what you wrote, what they received, what was in the news and what somebody told them.
+- **Your reputation** decides how often somebody new turns up, and how they start out. It is the company's `reputation` figure if it has one that runs from 0 to 100, otherwise it is kept out of sight.
+  An article moves it a little, and half of that wears off in ten days.
+- **When you are away:** *Away message* in the Mail window. Choose the first day away and the day you are back (your own time off is filled in), who takes over, and your message. People from outside get the message when
+  they mail you, and don't hold your silence against you; offers don't run out. Whoever takes over answers them with you in CC, in work hours. They only say yes or no to offers if you tick that, otherwise offers wait
+  for you. When you are back they mail you what happened. This costs one call to the main model per answer, and one for that last mail.
+- **Code keeps it in hand:** what they would really pay is decided by code and never shown to the model, amounts and effects have limits, one person goes public at most once a week, and you get no second mail from
+  somebody whose last one you haven't read.
+- *What happened* in the Debug window has a kind *Outside*: click a line to see what led to it.
+- Tune with `max_contacts` (6), `contact_gap_days` (4) and `contact_mails_per_day` (2), or turn it off with `contacts_enabled: false`. A contact costs one call to the main model every few days or when
+  something concerns them, and an answer to your mail costs two (one cheap).
+
 ## Social life: relationships, running gags, personal arcs, polls
 
 Switch the whole layer off with `social_enabled: false`.
@@ -419,6 +486,8 @@ shows in the chat). Turn it off with `calendar_enabled: false`.
   colleague. If a time can't be read they tell you, instead of it silently not happening. Ask *everyone* to add their appointments ("can you all fill
   in your calendars?") and one model call works out what each person has coming up, from the chat, their memories, promises and job; code
   books it (at most 3 each) and somebody reports back when it is really in there.
+- **Ask, and it is removed or changed.** "Delete the 10:00 insurer visit", "move it to 15:00", "take Teo off it": whoever answers you does it in that message, also in a
+  meeting, or when they promised to do it later. If it is unclear which entry you mean, nothing changes and they tell you.
 - **A shared appointment is one entry.** Someone who adds what a colleague already has on the calendar (same day, about the same time, same
   subject) is put on that entry. If they had another time in mind it stays where it was, and they say so. Meetings that are really held are never merged.
 - **Deadlines and tentative days** are on the calendar without anyone being away for them. Without a clock time they are shown at the top of the day.
@@ -456,13 +525,17 @@ Discord it is a **thread** in a work channel (a one-to-one agreed in a DM stays 
 - If you are expected you are called in with a mention. They wait `meeting_wait_minutes` (default 5) and then start without you. You can walk into any
   other meeting too: just write there.
 - Everyone comes with their own interest. Whoever you name (or reply to) answers, otherwise the last speaker. The others hold back while you talk.
-- Everybody is in the room, so answers come within seconds, without the reading and typing time of the chat: you see them typing only while the line is really being written. Whoever is spoken to answers first. After a
+- Everybody is in the room, so answers come within seconds, without the reading and typing time of the chat: they take a moment to think, and you see them typing while the line is really being written. Whoever is spoken to answers first. After a
   question that may be for you they wait half a minute.
 - **A goal:** a meeting you ask for is about what you want settled, not about whatever else is going on. Say what you want out of it and what comes next
   ("so we can pick someone and plan a talk with them"). Without that, the title is the goal.
 - **You steer:** "that's off topic, this is about the promotion" replaces the rest of the agenda, for everyone.
 - **What you ask for in it is arranged:** "plan a talk with Reuben and one with Rafael" puts both on the calendar. A talk you asked for that nobody planned is
   put there when the meeting ends. HR can also prepare a promotion or a move if you plainly ask for it; you still say yes to it afterwards.
+- **A talk with somebody about themselves** (a promotion, how they are doing) is not a debate: they hear what the idea is and are asked what they think of it. What an
+  earlier meeting decided about it is known in the room.
+- **When you are there:** a question to you by name waits a minute and a half for your answer, "stop" or "wait" makes everybody quiet, and before it ends they ask whether you need
+  anything else. Write in the room within half an hour after the end and the meeting simply goes on.
 - It ends when the agenda is done or when you say so ("let's wrap up").
 - Then there are **notes**: decisions go into the company's memory, action items become promises (see above), so people deliver or miss them. What was agreed about
   jobs, supervisors or pay is listed as *agreed, but not carried out yet*: only a proposal you say yes to changes that. Planned talks are listed too.
@@ -515,7 +588,7 @@ Approving only works in her private channel. The slash commands below do the sam
 | `/vacancies`, `/closevacancy n` | open vacancies and how many applied; close one and turn its applicants down |
 | `/fire person reason` | proposes letting someone go (severance is paid; the people reporting to them move up to their manager) |
 | `/review person` | HR writes a performance review now (1-5, strengths, what to improve) and may recommend a raise, promotion, warning or firing |
-| `/promote person new_role [raise_percent]` | proposes a promotion |
+| `/promote person new_role [raise_percent]` | proposes a promotion; once you approve it, HR's letter goes to them and to you by mail |
 | `/raise person percent` | proposes a pay raise |
 | `/move person supervisor` | proposes another supervisor for someone (`me` for yourself); the people below them come along |
 | `/approve [id]` / `/decline [id]` | decide; the id is optional when only one proposal is waiting |
@@ -566,7 +639,8 @@ You still decide about everyone who is not on a team, supervisors included.
 - There is no budget limit: every salary, raise and severance really leaves the company's cash. `max_team_size` still holds, and one raise is 20% at most.
 - Tell a supervisor what you want ("get two more technicians", "I'd keep Owen") in a chat or meeting. They carry it out, or disagree. They remember what was agreed and can
   explain what they did; `/hr` lists the latest decisions.
-- **Another supervisor:** ask Dana ("let Lena work for Marcus"), use `/move`, or tell the supervisor. It touches two teams, so it always waits for your yes; a supervisor can
+- **Another supervisor:** ask Dana ("let Lena work for Marcus"), use `/move`, or tell the supervisor. Several people at once is one proposal
+  ("Mei, Hana and Joel go to Rafael"). Somebody on a team can get people too: they then lead a team of their own and keep their own supervisor. It touches two teams, so it always waits for your yes; a supervisor can
   also suggest it. Somebody on a team moves to the new supervisor's team and work channels, and work they had already been given stays with them. Somebody who comes to report to
   you is no longer on a team: Dana and you look after them, and they can then get people of their own.
 - People on a team no longer contact you by themselves. You can still write to any of them.
@@ -611,7 +685,7 @@ with `/approve`. Tune with `max_team_size` (headcount per team).
 
 ## Writing your own company
 
-**The easy way:** `make setup` (without Docker: `python main.py --setup`). It asks for anything still missing in `.env`, then for the
+**The easy way:** [from the office PC](#a-new-company-from-the-office-pc), or `make setup` (without Docker: `python main.py --setup`). It asks for anything still missing in `.env`, then for the
 company's name, what it does, the language, the mood, your name and how many people you want. Claude invents the people and channels, you
 can ask for changes until you like it, and it is saved as a new folder under `scenarios/`. It never overwrites a company.
 

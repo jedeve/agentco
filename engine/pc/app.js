@@ -2,14 +2,19 @@
 const $ = (id) => document.getElementById(id);
 const COLORS = ["#9a3f5c", "#8a5a12", "#23744a", "#5b4a9c", "#1f6f86", "#a34a22", "#52606f"];
 const APPS = {
+  intranet: { name: "Intranet", color: "#2b6f77", icon: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c-6 6-6 12 0 18M12 3c6 6 6 12 0 18" },
   chat: { name: "Chat", color: "#1f6f86", icon: "M4 5h16v11H11l-5 4v-4H4z" },
   mail: { name: "Mail", color: "#1c56bd", icon: "M3 6h18v13H3zM3 7l9 7 9-7" },
   employees: { name: "Employees", color: "#5b4a9c", icon: "M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM2 21v-1a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v1M16 3.5a4 4 0 0 1 0 7M18.500 14.500a6 6 0 0 1 3.500 5.500v1" },
   tree: { name: "Company tree", color: "#1f6f86", icon: "M9 3h6v5H9zM3 16h6v5H3zM15 16h6v5h-6zM12 8v4M6 16v-4h12v4" },
   calendar: { name: "Calendar", color: "#b5432a", icon: "M4 6h16v14H4zM4 11h16M8 3v5M16 3v5" },
   files: { name: "Files", color: "#8a5a12", icon: "M3 6h7l2 2h9v11H3z" },
+  contacts: { name: "Contacts", color: "#a3336b", icon: "M4 4h14v16H4zM8 16v-1a3 3 0 0 1 6 0v1M11 11a2 2 0 1 0 0-4 2 2 0 0 0 0 4M21 7v3M21 13v3" },
   company: { name: "Company", color: "#23744a", icon: "M4 20V10M10 20V4M16 20v-7M22 20H2" },
   debug: { name: "Debug", color: "#52606f", icon: "M4 5h16v14H4zM7 9l3 3-3 3M12 15h5" },
+  setup: { name: "New company", icon: "M4 21V8l8-5 8 5v13M12 11v6M9 14h6", hidden: true },
+  remove: { name: "Delete", icon: "M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6", hidden: true },
+  away: { name: "Away message", icon: "M4 20h16M12 20V9M4 11a8 8 0 0 1 16 0zM12 3v1", hidden: true },
   write: { name: "Write mail", icon: "M4 20l4-1L20 7l-3-3L5 16zM14 7l3 3", hidden: true },
 };
 const memory = { // this browser only: which company, which windows
@@ -21,11 +26,17 @@ const isDark = () => memory.get("dark", night.matches); // like the device, unti
 const drawTheme = () => document.documentElement.classList.toggle("dark", isDark());
 drawTheme();
 night.addEventListener("change", () => { drawTheme(); draw(); });
+// Loading screens and animations: only for the look of it, so off for whoever asks the device for less motion, or switches them off.
+const still = matchMedia("(prefers-reduced-motion: reduce)");
+const fancy = () => memory.get("effects", !still.matches);
+const drawMotion = () => document.documentElement.classList.toggle("calm", !fancy());
+drawMotion();
+still.addEventListener("change", drawMotion);
 
 let data = null;
 let company = memory.get("company", null);
 let open = memory.get("open", { mail: true, company: true });
-let order = ["chat", "company", "calendar", "mail", "employees", "tree", "files", "debug", "write"]; // back to front
+let order = ["chat", "company", "intranet", "calendar", "mail", "employees", "tree", "files", "debug", "setup", "remove", "away", "write"]; // back to front
 let folder = "in";
 let current = null; // the mail being read
 let person = null; // the employee being looked at
@@ -42,8 +53,11 @@ let debugTab = memory.get("debug-tab", "happened");
 let debugFilter = { happened: "all", work: "all", calls: "useful", ...memory.get("debug-filter", {}) };
 let chosen = {}, callText = null; // what you are looking at on each tab, and the full text of an AI call
 let callSearch = "";
+let setup = null, setupTyped = {}; // the company in the making; only fetched while its window is open
+let deleting = false; // a company is being deleted right now
 let draft = null; // { reply_to, to, subject, body }
 let newest = 0;
+let minimized = new Set(memory.get("minimized", []));
 const drawn = {}; // what each part last showed, so typing, focus and scrolling survive a refresh
 
 // Everything goes in as text, never as HTML: people and companies write what they like.
@@ -79,9 +93,12 @@ async function call(path, body) {
   const url = path + (company ? "?c=" + encodeURIComponent(company) : "");
   const options = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
   let response;
+  const sent = performance.now();
   try {
     response = await fetch(url, options);
+    connected(response.status < 502, performance.now() - sent); // 502 and up: a proxy that can't find the bot
   } catch {
+    connected(false);
     throw new Error("The office can't be reached. Is the bot running?");
   }
   if (response.status === 401 && path !== "/api/login") { showLogin(); throw Object.assign(new Error("Please log in again."), { status: 401 }); }
@@ -90,8 +107,10 @@ async function call(path, body) {
   return answer;
 }
 let toastTimer;
-function toast(text) {
+function toast(text, action) { // action: what a click on it does
   $("toast").textContent = text.replace(/\*\*/g, "");
+  $("toast").onclick = action ? () => { $("toast").classList.remove("show"); action(); } : null;
+  $("toast").classList.toggle("act", !!action);
   $("toast").classList.add("show");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => $("toast").classList.remove("show"), 6000);
@@ -108,34 +127,49 @@ function refresh() { // one at a time; a request during a refresh makes it run o
   return loading;
 }
 async function load() {
+  if (deleting) return; // it is gone before the answer comes
   const asked = company;
-  let got, gotDebug = null;
+  let got, gotDebug = null, gotSetup = null;
   try {
     got = await call("/api/state");
     if (open.debug) gotDebug = await call("/api/debug");
+    if (open.setup && got.setup) gotSetup = await call("/api/setup");
   } catch (e) {
     if (e.status === 404 && company) { company = null; memory.set("company", null); again = true; return; } // that company is gone
     throw e;
   }
   if (asked !== company) { again = true; return; } // you switched while it was loading
   const top = Math.max(0, ...got.mails.filter((m) => m.direction === "in").map((m) => m.id));
-  if (data && data.key === got.key && top > newest) {
-    const mail = got.mails.find((m) => m.id === top);
-    toast(`New mail from ${mail.name}: ${mail.subject}`);
-  }
+  const setupNews = data?.setup === "busy" && got.setup === "ready" ? "The proposal for your new company is ready."
+    : data?.setup === "busy" && got.setup === "form" ? "Your new company could not be made. Open New company to see why."
+    : data?.setup === "opening" && got.setup === "done" ? "Your new company is open." : "";
+  const arriving = !data;
+  const fresh = data && data.key === got.key ? got.mails.filter((m) => m.direction === "in" && !m.seen && m.id > newest) : [];
   newest = top;
   data = got;
+  gotAt = performance.now();
   debug = gotDebug;
+  setup = gotSetup;
   $("login").hidden = true;
   $("desktop").hidden = false;
   draw();
+  if (arriving && !welcomed()) boot(`Welcome, ${data.boss}`, 1600);
+  for (const m of fresh.sort((a, b) => a.id - b.id)) notify(`New mail from ${m.name}: ${m.subject}`, { mail: m.id });
+  if (fresh.length) chime();
+  if (setupNews) notify(setupNews, { setup: true });
+  lookOut();
 }
 function showLogin() {
-  data = debug = callText = null;
+  data = debug = callText = setup = null;
+  setupTyped = {};
   chosen = {};
   draft = null;
-  open.write = false;
+  open.write = open.remove = false;
   $("desktop").hidden = true;
+  closeFlyout();
+  unlock();
+  closeDeskMenu();
+  welcomed(false);
   closeEntry();
   $("windows").replaceChildren(); // nothing of the company stays on the page
   for (const key of Object.keys(drawn)) delete drawn[key];
@@ -154,14 +188,19 @@ function shortTime(ts) {
 const longTime = (ts) => `${format(ts, { weekday: "long", day: "numeric", month: "long" })}, ${clock(ts)}`;
 
 // --- windows
-const usable = () => Object.entries(APPS).filter(([id]) => id !== "chat" || data?.chat); // there is only a chat with Matrix
+const usable = () => Object.entries(APPS).filter(([id]) => (id !== "chat" || data?.chat) && (!["setup", "remove"].includes(id) || data?.setup)); // there is only a chat with Matrix
 function setOpen(id, value) {
+  const fresh = value && !$("w-" + id), hidden = minimized.has(id);
   open[id] = value;
+  setMinimized(id, false);
   if (id === "write" && !value) draft = null;
-  memory.set("open", { ...open, write: false });
+  memory.set("open", { ...open, write: false, remove: false });
   if (value) front(id);
   draw();
-  if (id === "debug" && value && data) attempt(refresh);
+  const win = $("w-" + id);
+  if (win && (fresh || hidden)) pop(win, id);
+  if (win && fresh && !["write", "remove"].includes(id)) splash(win, id);
+  if ((id === "debug" || id === "setup") && value && data) attempt(refresh);
 }
 function front(id) {
   order = [...order.filter((x) => x !== id), id];
@@ -169,9 +208,53 @@ function front(id) {
   markFront();
 }
 function markFront() { // the taskbar shows which window is in front
-  const top = order.findLast((id) => open[id]);
+  const top = order.findLast((id) => open[id] && !minimized.has(id));
   for (const button of $("tasks").children) button.setAttribute("aria-pressed", String(button.dataset.app === top));
 }
+// A minimized window stays where it is, out of sight, so it keeps its scroll position and the chat stays connected.
+function setMinimized(id, value) {
+  if (value) minimized.add(id); else minimized.delete(id);
+  memory.set("minimized", [...minimized]);
+  $("w-" + id)?.classList.toggle("minimized", value);
+  markFront();
+}
+const taskButton = (id) => $("tasks").querySelector(`[data-app="${id}"]`);
+// From a window to its place on the taskbar.
+function toTaskbar(win, id) {
+  const from = win.getBoundingClientRect(), to = taskButton(id)?.getBoundingClientRect();
+  return to ? `translate(${to.x + to.width / 2 - from.x - from.width / 2}px, ${to.y - from.y - from.height / 2}px) scale(.1)` : "scale(.8)";
+}
+const move = (node, frames, ms = 180) => (fancy() ? node.animate(frames, { duration: ms, easing: "ease-out" }).finished.catch(() => {}) : Promise.resolve());
+function pop(win, id) {
+  move(win, [{ opacity: 0, transform: "scale(.94)" }, { opacity: 1, transform: "none" }]);
+}
+async function minimize(win, id) {
+  await move(win, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: toTaskbar(win, id) }], 220);
+  setMinimized(id, true);
+}
+async function close(win, id) {
+  if (id === "write" && !mayDiscard()) return;
+  await move(win, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "scale(.94)" }], 130);
+  if (win.isConnected) setOpen(id, false);
+}
+// The taskbar: bring a window back or to the front; the one already in front goes down.
+function fromTaskbar(id) {
+  const win = $("w-" + id);
+  if (minimized.has(id)) {
+    setMinimized(id, false);
+    front(id);
+    move(win, [{ opacity: 0, transform: toTaskbar(win, id) }, { opacity: 1, transform: "none" }], 220);
+  } else if (taskButton(id).getAttribute("aria-pressed") === "true") minimize(win, id);
+  else front(id);
+}
+// A moment of "starting up" over a window that was just opened. What is in it is already there underneath.
+function splash(win, id) {
+  if (!fancy()) return;
+  const cover = el("div", { class: "splash", "aria-hidden": "true" }, el("span", { class: "tile", color: APPS[id].color || "#52606f" }, icon(APPS[id].icon, 34)), el("div", { class: "spinner" }));
+  win.append(cover);
+  setTimeout(async () => { await move(cover, [{ opacity: 1 }, { opacity: 0 }], 160); cover.remove(); }, 350 + Math.random() * 450);
+}
+
 // Where you put a window and how big you made it, kept in this browser. Untouched windows follow the style sheet.
 const places = memory.get("place", {});
 const MIN_W = 320, MIN_H = 200;
@@ -246,10 +329,12 @@ function resizable(e, win, id, grip, side) {
 }
 function makeWindow(id) {
   const full = el("button", { class: "maximize", onclick: () => maximize(win, id) });
+  const down = el("button", { class: "minimize", "aria-label": `Minimize ${APPS[id].name}`, onclick: () => minimize(win, id) }, icon("M5 18h14", 18));
   const head = el("header", {}, el("h2", {}, APPS[id].name),
     id === "chat" && el("a", { class: "own-tab", href: data.chat, target: "_blank", rel: "noopener" }, "Open in its own tab"),
+    down,
     full,
-    el("button", { class: "close", "aria-label": `Close ${APPS[id].name}`, onclick: () => { if (id !== "write" || mayDiscard()) setOpen(id, false); } }, icon("M5 5l14 14M19 5L5 19", 18)));
+    el("button", { class: "close", "aria-label": `Close ${APPS[id].name}`, onclick: () => close(win, id) }, icon("M5 5l14 14M19 5L5 19", 18)));
   const grips = ["n", "s", "e", "w", "ne", "nw", "se", "sw"].map((side) => {
     const grip = el("div", { class: "grip " + side, "aria-hidden": "true" });
     grip.addEventListener("pointerdown", (e) => { if (e.button === 0) resizable(e, win, id, grip, side); });
@@ -257,6 +342,7 @@ function makeWindow(id) {
   });
   const win = el("section", { class: "window", id: "w-" + id, "aria-label": APPS[id].name }, head, el("div", { class: "content" }), ...grips);
   place(win, id, true);
+  win.classList.toggle("minimized", minimized.has(id));
   win.addEventListener("pointerdown", () => front(id), true);
   head.addEventListener("pointerdown", (e) => { if (e.button === 0 && !e.target.closest("button, a") && innerWidth > 760) movable(e, win, id, head); });
   head.addEventListener("dblclick", (e) => { if (!e.target.closest("button, a") && innerWidth > 760) maximize(win, id); });
@@ -276,43 +362,57 @@ function draw() {
       el("button", { onclick: () => setOpen(id, true) }, el("span", { class: "tile", color: app.color }, icon(app.icon, 30)), el("span", { class: "label" }, app.name))));
   }
   for (const id of Object.keys(APPS)) {
-    if (id === "chat" && !data.chat) continue;
+    if ((id === "chat" && !data.chat) || (["setup", "remove"].includes(id) && !data.setup)) continue;
     if (!open[id]) { $("w-" + id)?.remove(); delete drawn[id]; delete drawn[id + "-read"]; continue; }
     if (!$("w-" + id)) { $("windows").append(makeWindow(id)); front(order.at(-1)); }
     const body = $("w-" + id).querySelector(".content");
-    ({ chat: drawChat, mail: drawMail, employees: drawEmployees, tree: drawTree, company: drawCompany, calendar: drawCalendar, files: drawFiles, debug: drawDebug, write: drawWrite })[id](body);
+    ({ chat: drawChat, mail: drawMail, employees: drawEmployees, tree: drawTree, company: drawCompany, contacts: drawContacts, calendar: drawCalendar, files: drawFiles, debug: drawDebug, setup: drawSetup, remove: drawRemove, write: drawWrite, away: drawAway, intranet: drawIntranet })[id](body);
   }
   if (open.mail) $("w-mail").querySelector("h2").textContent = unread ? `Mail, ${unread} unread` : "Mail";
-  if (changed("tasks", [open, unread, data.chat])) {
+  if (changed("tasks", [open, data.chat, !!data.setup])) {
     $("tasks").replaceChildren(...apps.filter(([id]) => open[id]).map(([id, app]) => // only what is open
-      el("button", { "data-app": id, "aria-label": app.name, onclick: () => front(id) }, icon(app.icon), app.name)));
+      el("button", { "data-app": id, "aria-label": app.name, onclick: () => fromTaskbar(id) }, icon(app.icon), app.name)));
     markFront();
   }
-  if (changed("menu", [data.companies, data.key, data.paused, data.chat, isDark()])) drawMenu();
+  if (changed("menu", [data.companies, data.key, data.paused, data.chat, !!data.setup, isDark(), fancy()])) drawMenu();
   drawClock();
+  drawTray();
+  drawWallpaper();
 }
 function drawClock() {
-  if (data) $("clock").textContent = format(Date.now() / 1000, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  if (!data) return;
+  const now = Date.now() / 1000, [time, date] = $("clock").children;
+  time.textContent = clock(now);
+  date.textContent = format(now, { weekday: "short", day: "numeric", month: "short" });
 }
 function drawMenu() {
-  const others = data.companies.length > 1 ? [el("h2", {}, "Companies"), ...data.companies.map((c) => el("button", { "aria-current": String(c.key === data.key), onclick: () => switchTo(c.key) }, c.name))] : [];
-  $("start-menu").replaceChildren(
+  const newOne = data.setup && el("button", { onclick: () => { menu(false); setOpen("setup", true); } }, "Start a new company");
+  const others = data.companies.length < 2 ? [newOne] : [el("h2", {}, "Companies"), ...data.companies.map((c) => el("button", { "aria-current": String(c.key === data.key), onclick: () => switchTo(c.key) }, c.name)), newOne];
+  $("start-menu").replaceChildren(...[
     el("h2", {}, data.company),
     ...usable().filter(([, app]) => !app.hidden).map(([id, app]) => el("button", { onclick: () => { menu(false); setOpen(id, true); } }, app.name)),
-    ...others,
+    ...others.filter(Boolean),
     el("h2", {}, "Office"),
+    el("button", { onclick: () => { menu(false); lock(); } }, "Lock the PC"),
+    el("button", { onclick: () => { menu(false); const at = $("start").getBoundingClientRect(); deskMenu(at.left, at.top); } }, "Wallpaper and lock..."),
     el("button", { onclick: () => { menu(false); memory.set("dark", !isDark()); drawTheme(); draw(); } }, isDark() ? "Light mode" : "Dark mode"),
+    el("button", { onclick: () => { menu(false); memory.set("effects", !fancy()); drawMotion(); draw(); } }, fancy() ? "Turn animations off" : "Turn animations on"),
     el("button", { onclick: () => { menu(false); attempt(async () => { const paused = !data.paused; await call("/api/pause", { paused }); await refresh(); toast(paused ? "The company is paused. Everyone goes quiet." : "Back to work, everyone."); }); } }, data.paused ? "Resume the company" : "Pause the company"),
-    el("button", { onclick: () => { menu(false); attempt(async () => { await call("/api/logout", {}); showLogin(); }); } }, "Log out"),
-  );
+    data.setup && el("button", { class: "risky", onclick: () => { menu(false); setOpen("remove", true); $("remove-name")?.focus(); } }, "Delete this company..."),
+    el("button", { onclick: () => { menu(false); attempt(async () => { await call("/api/logout", {}); await boot("Signing out", 900, showLogin); }); } }, "Log out"),
+  ].filter(Boolean));
 }
 function menu(show) {
   $("start-menu").hidden = !show;
   $("start").setAttribute("aria-expanded", String(show));
+  if (show) closeFlyout();
 }
 function switchTo(key) {
   menu(false);
   if (key === data.key || !mayDiscard()) return;
+  goToCompany(key);
+}
+function goToCompany(key) {
   company = key;
   memory.set("company", key);
   current = null;
@@ -323,6 +423,322 @@ function switchTo(key) {
   open.write = false;
   goTo("all", true);
   attempt(refresh);
+}
+
+// --- the tray: network and volume, and the screen you see while the PC starts
+function welcomed(value) { // once per tab: reloading the page doesn't start the PC again
+  try {
+    if (value === false) sessionStorage.removeItem("pc:booted");
+    return !!sessionStorage.getItem("pc:booted");
+  } catch { return true; }
+}
+let booting = 0;
+function boot(text, ms, then) {
+  try { sessionStorage.setItem("pc:booted", "1"); } catch { /* fine without */ }
+  const screen = $("boot"), mine = ++booting;
+  if (!fancy()) { screen.hidden = true; then?.(); return Promise.resolve(); }
+  if (!screen.querySelector("svg")) screen.querySelector(".logo").append($("start").querySelector("svg").cloneNode(true));
+  screen.querySelector("p").textContent = text;
+  screen.hidden = false;
+  return new Promise((done) => setTimeout(async () => {
+    then?.();
+    if (then) welcomed(false); // signing out: the next log in starts the PC again
+    await move(screen, [{ opacity: 1 }, { opacity: 0 }], 350);
+    if (mine === booting) screen.hidden = true;
+    done();
+  }, ms));
+}
+
+let online = true, ping = null;
+function connected(value, ms) {
+  if (ms !== undefined && value) ping = Math.max(1, Math.round(ms));
+  if (value === online) return;
+  online = value;
+  if (data) { drawTray(); toast(online ? "Connected again." : "Connection lost. Trying again..."); }
+}
+addEventListener("offline", () => connected(false));
+addEventListener("online", () => { if (data) refresh().catch(() => {}); });
+
+let volume = memory.get("volume", 0); // silent until you turn it up
+let audio = null;
+function chime() {
+  if (!volume) return;
+  try {
+    audio ??= new AudioContext();
+    audio.resume();
+    for (const [pitch, after] of [[880, 0], [1320, .12]]) {
+      const tone = audio.createOscillator(), loud = audio.createGain(), at = audio.currentTime + after;
+      tone.frequency.value = pitch;
+      loud.gain.setValueAtTime(volume / 500, at);
+      loud.gain.exponentialRampToValueAtTime(.0001, at + .4);
+      tone.connect(loud).connect(audio.destination);
+      tone.start(at);
+      tone.stop(at + .4);
+    }
+  } catch { /* no sound on this device */ }
+}
+const WIFI = "M2 9a15 15 0 0 1 20 0M5.500 13a10 10 0 0 1 13 0M9 16.500a5 5 0 0 1 6 0M12 20h.010";
+const SPEAKER = "M4 9v6h4l5 4V5L8 9z";
+function drawTray() {
+  const unseen = notes().filter((n) => !n.seen).length;
+  if (changed("bell", unseen)) {
+    $("bell").replaceChildren(...[icon(BELL), unseen > 0 && el("b", {}, unseen > 9 ? "9+" : String(unseen))].filter(Boolean));
+    $("bell").title = unseen ? `Notifications: ${unseen} new` : "Notifications";
+  }
+  if (changed("tray", [online, volume > 0])) {
+    $("net").replaceChildren(icon(online ? WIFI : WIFI + "M4 3l16 18"));
+    $("net").classList.toggle("off", !online);
+    $("net").title = online ? "Network: connected" : "Network: no connection";
+    $("sound").replaceChildren(icon(SPEAKER + (volume ? "M16.500 9a4 4 0 0 1 0 6M19 6.500a8 8 0 0 1 0 11" : "M17 9.500l5 5M22 9.500l-5 5")));
+    $("sound").title = volume ? `Volume: ${volume}%` : "Sound is off";
+  }
+}
+let flyout = null, speedTimer;
+function closeFlyout() {
+  flyout = null;
+  clearInterval(speedTimer);
+  $("flyout").hidden = true;
+  for (const id of ["bell", "net", "sound"]) $(id).setAttribute("aria-expanded", "false");
+}
+function openFlyout(which) {
+  const same = flyout === which;
+  closeFlyout();
+  menu(false);
+  if (same) return;
+  flyout = which;
+  $(which).setAttribute("aria-expanded", "true");
+  if (which === "bell") {
+    listNotes();
+  } else if (which === "net") {
+    const down = el("dd"), up = el("dd"), delay = el("dd"), state = el("p", { class: "small" });
+    const measure = () => { // the response time is real; the speeds are for the look of it
+      state.textContent = online ? "Connected, secured" : "No connection";
+      down.textContent = online ? `${(92 + Math.random() * 14).toFixed(1)} Mbps` : "-";
+      up.textContent = online ? `${(36 + Math.random() * 7).toFixed(1)} Mbps` : "-";
+      delay.textContent = online && ping ? `${ping} ms` : "-";
+    };
+    $("flyout").replaceChildren(el("h2", {}, `${data.company} network`), state,
+      el("dl", {}, el("dt", {}, "Download"), down, el("dt", {}, "Upload"), up, el("dt", {}, "Response time"), delay));
+    measure();
+    speedTimer = setInterval(measure, 1500);
+  } else {
+    const level = el("output", {}, `${volume}%`);
+    const slider = el("input", { type: "range", min: 0, max: 100, step: 5, value: volume, "aria-label": "Volume",
+      oninput: () => { volume = Number(slider.value); level.textContent = `${volume}%`; memory.set("volume", volume); drawTray(); },
+      onchange: chime });
+    $("flyout").replaceChildren(el("h2", {}, "Volume"), el("div", { class: "level" }, slider, level), el("p", { class: "small" }, "You hear a sound when new mail arrives."));
+  }
+  $("flyout").classList.toggle("wide", which === "bell");
+  $("flyout").hidden = false;
+}
+
+// --- notices: a pop-up, and a list under the bell for what you missed. Kept in this browser, for each company.
+const BELL = "M6 9a6 6 0 0 1 12 0c0 6 2 8 2 8H4s2-2 2-8M10 21h4";
+let gotAt = 0;
+const rightNow = () => data.now + (performance.now() - gotAt) / 1000; // the company's time, between two refreshes
+const notes = () => (data ? memory.get("notes:" + data.key, []) : []);
+function keepNotes(list) {
+  memory.set("notes:" + data.key, list.slice(0, 30));
+  drawTray();
+  if (flyout === "bell") listNotes();
+}
+function notify(text, to) {
+  text = text.replace(/\*\*/g, "");
+  keepNotes([{ text, to, ts: rightNow(), seen: flyout === "bell" }, ...notes()]);
+  toast(text, () => follow(to));
+}
+function follow(to) { // to what a notice is about
+  if (!data) return;
+  closeFlyout();
+  if (to.mail) {
+    const mail = data.mails.find((m) => m.id === to.mail);
+    if (mail) showMail(mail); else toast("That mail has been deleted.");
+  } else if (to.meeting) {
+    const e = data.calendar.find((x) => x.id === to.meeting);
+    if (!e) { toast("That meeting is no longer in the calendar."); return; }
+    week = Math.round((Date.parse(mondayOf(isoDay(e.start))) - Date.parse(mondayOf(isoDay(data.now)))) / (7 * 86400000));
+    chosenEvent = e.id;
+    if (!isShown("player")) showCalendar("player", true);
+    setOpen("calendar", true);
+  } else if (to.person) {
+    branch = to.person;
+    setOpen("tree", true);
+  } else if (to.setup && data.setup) setOpen("setup", true);
+}
+function listNotes() {
+  const list = notes();
+  $("flyout").replaceChildren(el("h2", {}, "Notifications"),
+    list.length ? el("div", { class: "notes" }, ...list.map((n) => el("button", { class: n.seen ? "" : "new", onclick: () => follow(n.to) }, el("span", {}, n.text), el("time", {}, shortTime(n.ts)))))
+      : el("p", { class: "small" }, "Nothing yet. New mail, meetings about to start and work that waits for you show up here."),
+    ...(list.length ? [el("button", { class: "link", onclick: () => keepNotes([]) }, "Clear all")] : []));
+  if (list.some((n) => !n.seen)) {
+    memory.set("notes:" + data.key, list.map((n) => ({ ...n, seen: true })));
+    drawTray();
+  }
+}
+// Meetings about to start, and work that waits for your decision: each is told once.
+const SOON = 5 * 60;
+function lookOut() {
+  if (!data) return;
+  const told = new Set(memory.get("told:" + data.key, []));
+  const before = told.size;
+  const once = (key, text, to) => { if (!told.has(key)) { told.add(key); notify(text, to); chime(); } };
+  const now = rightNow();
+  for (const e of data.calendar) {
+    const left = e.start - now;
+    if (e.mine && !e.allday && left <= SOON && left > -60)
+      once(`meeting:${e.id}:${e.start}`, left > 60 ? `In ${Math.ceil(left / 60)} minutes: ${e.title}` : `Starting now: ${e.title}`, { meeting: e.id });
+  }
+  for (const p of data.tree) for (const x of p.work || []) if (x.status === "waiting")
+    once(`waiting:${x.kind}:${x.id}:${x.problem}`, `${p.name} needs your decision on ${x.title}`, { person: p.id });
+  if (told.size !== before) memory.set("told:" + data.key, [...told].slice(-200));
+}
+
+// --- the intranet: the company's own pages, made from what the PC already knows. Nothing comes from the internet.
+const PAGES = { home: "Home", people: "Phone book", projects: "Projects", days: "Days off" };
+let pages = ["home"], pageAt = 0, loadingPage;
+const site = () => `intranet://${data.key}/${pages[pageAt]}`;
+function visit(page) {
+  if (page === pages[pageAt]) return reload();
+  pages = [...pages.slice(0, pageAt + 1), page];
+  pageAt = pages.length - 1;
+  reload();
+}
+function turnPage(n) {
+  if (pages[pageAt + n] === undefined) return;
+  pageAt += n;
+  reload();
+}
+function reload() { // a moment of loading, as a browser has
+  clearTimeout(loadingPage);
+  delete drawn.intranet;
+  const view = $("web-page");
+  if (!view) return;
+  view.scrollTop = 0;
+  const done = () => { loadingPage = null; view.classList.remove("loading"); $("web-bar").hidden = true; draw(); };
+  if (!fancy()) return done();
+  view.classList.add("loading");
+  $("web-bar").hidden = false;
+  $("web-address").value = site();
+  loadingPage = setTimeout(done, 300 + Math.random() * 500);
+}
+function intranetPage(page) {
+  const card = (title, ...content) => el("section", { class: "card" }, el("h4", {}, title), ...content);
+  const list = (items, none) => (items.length ? el("ul", {}, ...items.map((x) => el("li", {}, x))) : el("p", { class: "small" }, none));
+  const date = (d) => dateText(d, { weekday: "short", day: "numeric", month: "short" });
+  const today = isoDay(data.now);
+  const project = (p) => el("div", { class: "project" }, el("div", { class: "stat" }, el("strong", {}, p.title), el("span", {}, `${p.progress}%`)),
+    el("progress", { max: 100, value: p.progress, "aria-label": p.title }), el("p", { class: "small" }, `${p.owner}${p.customer ? `, for ${p.customer}` : ""}`));
+  if (page === "people") return [el("h3", {}, "Phone book"), el("div", { class: "book" }, ...[...data.employees].sort((a, b) => a.name.localeCompare(b.name)).map((p) =>
+    el("button", { class: "item", onclick: () => { person = p.id; setOpen("employees", true); } }, face(p.name), el("div", {}, el("strong", {}, p.name), el("div", { class: "sub" }, p.role)))))];
+  if (page === "projects") return [el("h3", {}, "Projects"), ...(data.projects.length ? data.projects.map(project) : [el("p", { class: "small" }, "No projects are running.")])];
+  if (page === "days") {
+    const holidays = Object.entries(data.holidays).filter(([d]) => d >= today).sort().slice(0, 12);
+    const off = data.leave.filter((x) => x.last >= today && !x.open).sort((a, b) => a.first.localeCompare(b.first));
+    return [el("h3", {}, "Days off"),
+      card("Public holidays", list(holidays.map(([d, name]) => `${date(d)}: ${name}`), "None coming up.")),
+      card("Who is off", list(off.map((x) => `${x.name} ${offText(x)}, ${date(x.first)}${x.last === x.first ? "" : ` to ${date(x.last)}`}`), "Nobody has anything planned."))];
+  }
+  const next = data.calendar.filter((e) => e.mine && !e.allday && e.end > data.now).slice(0, 4);
+  return [el("div", { class: "banner" }, el("h3", {}, data.company), el("p", {}, `${data.holiday ? `Happy ${data.holiday}` : "Welcome"}, ${data.boss}. It is ${dateText(today, { weekday: "long", day: "numeric", month: "long" })}.`)),
+    el("div", { class: "cards" },
+      card("News", list(data.ongoing, "A quiet day. No news.")),
+      card("Out today", list(data.out.map((p) => `${p.name}, back ${p.back}`), "Everyone is in.")),
+      card("Your meetings", list(next.map((e) => `${shortTime(e.start)} ${day(e.start) === day(data.now) ? "" : clock(e.start)} ${e.title}`), "Nothing planned.")),
+      card("Projects", data.projects.length ? el("div", {}, ...data.projects.slice(0, 3).map(project)) : el("p", { class: "small" }, "No projects are running.")))];
+}
+function drawIntranet(body) {
+  if (!body.firstChild) {
+    const nav = (id, label, path, action) => el("button", { class: "nav", id, "aria-label": label, title: label, onclick: action }, icon(path));
+    body.append(
+      el("div", { class: "tools explorer" },
+        nav("web-back", "Back", "M20 12H4M11 5l-7 7 7 7", () => turnPage(-1)),
+        nav("web-forward", "Forward", "M4 12h16M13 5l7 7-7 7", () => turnPage(1)),
+        nav("web-reload", "Reload", "M20 12a8 8 0 1 1-2.300-5.600M20 3v5h-5", reload),
+        el("input", { id: "web-address", class: "path", readonly: "", "aria-label": "Address" })),
+      el("div", { id: "web-bar", hidden: "" }),
+      el("nav", { class: "web-menu", id: "web-menu", "aria-label": "Intranet pages" }, ...Object.entries(PAGES).map(([id, name]) => el("button", { "data-page": id, onclick: () => visit(id) }, name))),
+      el("div", { id: "web-page" }));
+    delete drawn.intranet;
+    clearTimeout(loadingPage);
+    loadingPage = null;
+  }
+  if (loadingPage) return;
+  const page = pages[pageAt];
+  $("web-address").value = site();
+  $("web-back").disabled = pageAt === 0;
+  $("web-forward").disabled = pageAt === pages.length - 1;
+  for (const b of $("web-menu").children) b.setAttribute("aria-current", String(b.dataset.page === page));
+  if (!changed("intranet", [data.key, page, data.company, day(data.now), data.ongoing, data.out, data.projects, data.holidays, data.leave, data.holiday,
+    data.employees.map((p) => [p.id, p.name, p.role]), data.calendar.filter((e) => e.mine && e.end > data.now)])) return;
+  const view = $("web-page"), scroll = view.scrollTop;
+  view.replaceChildren(...intranetPage(page));
+  view.scrollTop = scroll;
+}
+
+// --- the desktop: wallpaper for each company, and the lock screen
+const WALLPAPERS = { pad: "Launch pad", sunset: "Sunset", blueprint: "Blueprint", aurora: "Aurora", plain: "Plain" };
+const wallpaper = () => memory.get("wallpaper", {})[data?.key] ?? "pad";
+function drawWallpaper() { document.body.dataset.wallpaper = wallpaper(); }
+const autoLock = () => memory.get("auto-lock", true);
+function closeDeskMenu() { $("desk-menu")?.remove(); }
+function deskMenu(x, y) {
+  closeDeskMenu();
+  closeFlyout();
+  const item = (name, action, checked) => el("button", { role: checked === undefined ? "menuitem" : "menuitemcheckbox", "aria-checked": checked === undefined ? null : String(checked), onclick: () => { closeDeskMenu(); action(); } }, name);
+  const box = el("div", { id: "desk-menu", role: "menu" },
+    el("h2", {}, `Wallpaper for ${data.company}`),
+    ...Object.entries(WALLPAPERS).map(([id, name]) => item(name, () => { memory.set("wallpaper", { ...memory.get("wallpaper", {}), [data.key]: id }); drawWallpaper(); }, wallpaper() === id)),
+    el("hr"),
+    item("Lock after 5 quiet minutes", () => memory.set("auto-lock", !autoLock()), autoLock()),
+    item("Lock now", lock));
+  box.addEventListener("keydown", (k) => {
+    const items = [...box.querySelectorAll("button")], now = items.indexOf(document.activeElement);
+    if (k.key === "ArrowDown" || k.key === "ArrowUp") { k.preventDefault(); items.at((now + (k.key === "ArrowDown" ? 1 : -1)) % items.length).focus(); }
+    if (k.key === "Escape" || k.key === "Tab") { k.preventDefault(); closeDeskMenu(); }
+  });
+  document.body.append(box);
+  box.style.left = Math.max(4, Math.min(x, innerWidth - box.offsetWidth - 4)) + "px";
+  box.style.top = Math.max(4, Math.min(y - (y > innerHeight - 70 ? box.offsetHeight : 0), innerHeight - box.offsetHeight - 4)) + "px";
+  box.querySelector("button").focus();
+}
+document.addEventListener("contextmenu", (e) => { // only on the empty desktop; elsewhere the browser's own menu stays
+  if (!data || !e.target.closest("#desktop, .wallpaper, body") || e.target.closest(".window, #taskbar, #start-menu, #flyout, #desk-menu, #entry, #lock, button, input, textarea")) return;
+  e.preventDefault();
+  deskMenu(e.clientX, e.clientY);
+});
+document.addEventListener("pointerdown", (e) => { if (!e.target.closest("#desk-menu")) closeDeskMenu(); });
+
+// A screen saver, not security: any key or click opens it again. A dialog, so it lies on top of everything.
+const IDLE = 5 * 60000;
+let lastActive = Date.now();
+function lock() {
+  if (!data || $("lock")) return;
+  closeFlyout();
+  closeDeskMenu();
+  menu(false);
+  const screen = el("dialog", { id: "lock", "aria-label": "Locked", onclose: unlock, onclick: unlock, onkeydown: (e) => { e.preventDefault(); unlock(); } },
+    el("p", { class: "time" }), el("p", { class: "date" }), el("p", { class: "mails" }), el("p", { class: "how", tabindex: "-1", autofocus: "" }, "Click or press a key to unlock"));
+  document.body.append(screen);
+  drawLock();
+  screen.showModal();
+}
+function unlock() {
+  $("lock")?.remove();
+  lastActive = Date.now();
+}
+function drawLock() {
+  if (!data || !$("lock")) return;
+  const now = rightNow(), unread = data.mails.filter((m) => m.direction === "in" && !m.seen).length;
+  $("lock").querySelector(".time").textContent = clock(now);
+  $("lock").querySelector(".date").textContent = format(now, { weekday: "long", day: "numeric", month: "long" });
+  $("lock").querySelector(".mails").textContent = unread ? `${unread} unread ${unread === 1 ? "mail" : "mails"}` : "";
+}
+for (const type of ["pointermove", "pointerdown", "keydown", "wheel", "touchstart"]) addEventListener(type, () => { lastActive = Date.now(); }, { capture: true, passive: true });
+function idle() {
+  // What you do inside the chat happens in Element's page, which this one can't see: never lock while you are in there.
+  if (document.activeElement?.closest("#w-chat:not(.minimized)")) lastActive = Date.now();
+  if (autoLock() && data && Date.now() - lastActive > IDLE) lock();
 }
 
 // --- chat: Element, on its own address. It is made once; a refresh must not reload it.
@@ -343,8 +759,10 @@ function drawMail(body) {
         el("button", { class: "plain", id: "do-reply", onclick: reply }, "Reply"),
         el("button", { class: "plain", id: "do-reply-all", onclick: replyAll }, "Reply all"),
         el("button", { class: "plain", id: "do-forward", onclick: forward }, "Forward"),
-        el("button", { class: "plain", id: "do-delete", onclick: remove }, "Delete")),
+        el("button", { class: "plain", id: "do-delete", onclick: remove }, "Delete"),
+        data.can_away && el("button", { class: "plain", onclick: () => { setOpen("away", true); front("away"); } }, "Away message")),
       el("p", { class: "notice", id: "notice", hidden: "" }),
+      el("p", { class: "notice", id: "away-notice", hidden: "" }),
       el("div", { class: "split", id: "split" },
         el("div", { class: "side" }, el("div", { class: "tabs", id: "tabs" }), el("div", { class: "list", id: "list" })),
         el("article", { class: "read", id: "read" })));
@@ -353,6 +771,8 @@ function drawMail(body) {
   if (current && !mails.some((m) => m.id === current)) current = null;
   $("notice").textContent = data.notice;
   $("notice").hidden = !data.notice;
+  $("away-notice").hidden = !data.away;
+  if (data.away) $("away-notice").textContent = (data.away.on ? "Your away message is on. " : `Your away message goes on ${awayDay(data.away.start)}. `) + `You are back on ${awayDay(data.away.back)}.` + (data.away.name ? ` ${data.away.name} stands in for you.` : "");
   $("split").classList.toggle("reading", !!current);
   if (changed("mail", [folder, current, day(data.now), mails.map((m) => [m.id, m.seen, m.subject])])) {
     const focused = document.activeElement?.dataset?.mail;
@@ -429,7 +849,7 @@ function replyAll() {
 function forward() {
   const m = selected();
   const who = m.direction === "out" ? data.boss : m.name;
-  write({ to: [], cc: [], subject: "Fwd: " + m.subject, body: `\n\n--- Forwarded mail from ${who}, ${longTime(m.ts)} ---\n${m.file ? `(attached: ${m.file})\n` : ""}${m.body}` });
+  write({ to: [], cc: [], subject: "Fwd: " + m.subject, body: `\n\n--- Forwarded mail from ${who}, ${longTime(m.ts)} ---\n${m.body}`, file: m.file ? { place: "mail", id: m.id, name: m.file } : null });
 }
 
 // --- employees
@@ -617,8 +1037,9 @@ function foldAll() {
 // A folder is "" (the company), "all", "doc", "sheet", "outside", "people" or "people/<name>".
 const FOLDERS = { all: "Recent files", doc: "Documents", sheet: "Spreadsheets", outside: "From outside", people: "People" };
 const TYPES = { doc: "Word document", sheet: "Excel workbook", outside: "Outside letter" };
+const typeOf = (f) => (f.outside ? TYPES.outside : { docx: TYPES.doc, xlsx: TYPES.sheet, pdf: "PDF file", csv: "CSV file" }[f.name.split(".").pop().toLowerCase()] || "Text file");
 const COLUMNS = { name: "Name", from: "From", ts: "Date", type: "Type", size: "Size" };
-const kindOf = (f) => (f.outside ? "outside" : /\.xlsx$/i.test(f.name) ? "sheet" : "doc");
+const kindOf = (f) => (f.outside ? "outside" : /\.(xls[xm]|csv|tsv)$/i.test(f.name) ? "sheet" : "doc");
 const fileKey = (f) => f.place + f.id;
 const size = (n) => (n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
 const fileDate = (ts) => format(ts, { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -728,6 +1149,7 @@ function fileMenu(e) {
   const item = (name, action) => el("button", { role: "menuitem", onclick: () => { closeFileMenu(); action(); } }, name);
   const box = el("div", { id: "file-menu", role: "menu" },
     item(f ? "Download" : "Open", () => openEntry(key)),
+    f && item("Send by mail", () => write({ to: [], cc: [], subject: f.title || f.name, body: "", file: { place: f.place, id: f.id, name: f.name } })),
     m && item("Show the mail", () => showMail(m)),
     f && !f.outside && here() !== "people/" + f.from && item(`More from ${f.from}`, () => goTo("people/" + f.from)));
   box.addEventListener("keydown", (k) => {
@@ -799,7 +1221,7 @@ function drawFiles(body) {
     const cell = (name, text) => el("span", { class: "c-" + name }, text);
     const rows = [
       ...folders.map((x) => entry("folder:" + x, art("folder", px), folderName(x), cell("from", ""), cell("ts", ""), cell("type", "Folder"), cell("size", x === "people" ? "" : `${count(x)} ${count(x) === 1 ? "file" : "files"}`))),
-      ...files.map((f) => entry(fileKey(f), art(kindOf(f), px), f.name, cell("from", f.from), cell("ts", fileDate(f.ts)), cell("type", TYPES[kindOf(f)]), cell("size", size(f.size)))),
+      ...files.map((f) => entry(fileKey(f), art(kindOf(f), px), f.name, cell("from", f.from), cell("ts", fileDate(f.ts)), cell("type", typeOf(f)), cell("size", size(f.size)))),
     ];
     const heads = !icons && rows.length && el("div", { class: "cols" }, ...Object.entries(COLUMNS).map(([id, name]) => {
       const on = fileSort.by === id;
@@ -822,7 +1244,7 @@ function drawFileInfo() { // the bar at the bottom: what is selected, or how muc
   if (!changed("files-read", [data.key, f, !!m, count])) return;
   $("file-info").replaceChildren(...(f ? [
     art(kindOf(f), 40),
-    el("div", {}, el("strong", {}, f.title || f.name), el("span", {}, `From ${f.from}, ${f.place === "mail" ? "by mail" : "in the chat"}, ${fileDate(f.ts)}. ${TYPES[kindOf(f)]}, ${size(f.size)}`)),
+    el("div", {}, el("strong", {}, f.title || f.name), el("span", {}, `From ${f.from}, ${f.place === "mail" ? "by mail" : "in the chat"}, ${fileDate(f.ts)}. ${typeOf(f)}, ${size(f.size)}`)),
     m && el("button", { class: "plain", onclick: () => showMail(m) }, "Show the mail"),
     el("button", { class: "primary", onclick: () => openEntry(fileKey(f)) }, "Download"),
   ].filter(Boolean) : [el("span", {}, `${count} ${count === 1 ? "item" : "items"}`)]));
@@ -831,7 +1253,7 @@ function drawFileInfo() { // the bar at the bottom: what is selected, or how muc
 // --- debug: what went on in the background, the work that is running, and everything the AI was asked
 const TABS = { happened: "What happened", work: "Work", calls: "AI calls" };
 const KINDS = { task: ["Work", "#1c56bd"], team: ["Team decisions", "#7a3fa0"], talk: ["Private talks", "#a3336b"], hiring: ["Hiring", "#23744a"], people: ["People", "#2b6f77"], project: ["Projects", "#8a5a00"],
-  meeting: ["Meetings", "#4a5bb0"], promise: ["Promises", "#5c6b1e"], story: ["Stories and events", "#a34a22"], money: ["Money", "#52606f"], error: ["Problems", "#a5301b"] };
+  meeting: ["Meetings", "#4a5bb0"], promise: ["Promises", "#5c6b1e"], story: ["Stories and events", "#a34a22"], money: ["Money", "#52606f"], contact: ["Outside", "#a3336b"], error: ["Problems", "#a5301b"] };
 const STATES = { new: ["To be divided", "#52606f"], active: ["Going well", "#1c56bd"], stuck: ["Stuck", "#b04a12"], waiting: ["Waits for you", "#a5301b"], done: ["Finished", "#23744a"], dropped: ["Stopped", "#52606f"] };
 const tag = ([name, color]) => el("span", { class: "tag", color }, name);
 const longDay = (ts) => (day(ts) === day(data.now) ? "Today" : day(ts) === day(data.now - 86400) ? "Yesterday" : format(ts, { weekday: "long", day: "numeric", month: "long" }));
@@ -1002,7 +1424,7 @@ function readCall(c, shown) {
 
 // --- writing
 function mayDiscard() {
-  const typed = draft && $("write-body") && $("write-body").value.trim() && $("write-body").value !== draft.body;
+  const typed = draft && $("write-body") && (($("write-body").value.trim() && $("write-body").value !== draft.body) || draft.file?.data);
   return !typed || confirm("Throw away the mail you are writing?");
 }
 function write(next) {
@@ -1021,12 +1443,13 @@ function addresses(key) {
     const taken = new Set([...draft.to, ...draft.cc].map((x) => x.id));
     const option = (x, text) => !taken.has(x.id) && el("option", { value: x.id }, text);
     const select = el("select", { id: "write-" + key, onchange: () => {
-      const found = [...data.groups, ...data.people].find((x) => x.id === select.value);
+      const found = [...data.groups, ...data.people, ...(data.contacts || [])].find((x) => x.id === select.value);
       if (found) { chosen.push({ id: found.id, name: found.name }); fill(true); }
     } },
     el("option", { value: "" }, chosen.length ? "Add more" : "Choose someone"),
     el("optgroup", { label: "Groups" }, ...data.groups.map((g) => option(g, `${g.name} (${g.size})`))),
-    el("optgroup", { label: "People" }, ...data.people.map((p) => option(p, `${p.name}, ${p.role}`))));
+    el("optgroup", { label: "People" }, ...data.people.map((p) => option(p, `${p.name}, ${p.role}`))),
+    data.contacts?.length > 0 && el("optgroup", { label: "Outside the company" }, ...data.contacts.map((c) => option(c, `${c.name}, ${c.org || c.what}`))));
     box.replaceChildren(...chosen.map((x, i) => el("button", { type: "button", class: "chip", "aria-label": `Remove ${x.name}`, onclick: () => { chosen.splice(i, 1); for (const k of ["to", "cc"]) lines[k](); } }, x.name + " \u00d7")), select);
     if (focus) { lines[key === "to" ? "cc" : "to"](); $("write-" + key)?.focus(); }
   };
@@ -1034,28 +1457,61 @@ function addresses(key) {
   return box;
 }
 const lines = {}; // redraws each address line
+// One file on a mail: a new one from your computer, or one that is in the Files window already.
+const MAX_FILE = 10 * 1024 * 1024;
+function attachment() {
+  const box = el("div", { class: "addresses" });
+  const chooser = el("input", { type: "file", id: "write-file", hidden: "", accept: ".docx,.xlsx,.xlsm,.pdf,.txt,.md,.csv,.tsv,.json,.xml,.html,.log", onchange: () => attach(chooser.files[0]) });
+  lines.file = (focus) => {
+    box.replaceChildren(chooser, draft.file
+      ? el("button", { type: "button", class: "chip", id: "write-attach", "aria-label": `Remove ${draft.file.name}`, onclick: () => { draft.file = null; chooser.value = ""; lines.file(true); } }, draft.file.name + " \u00d7")
+      : el("button", { type: "button", class: "plain", id: "write-attach", onclick: () => chooser.click() }, "Attach a file"));
+    if (focus) $("write-attach").focus();
+  };
+  return box;
+}
+function attach(file) {
+  const mail = draft, error = $("write-error");
+  if (!file) return;
+  error.textContent = "";
+  if (file.size > MAX_FILE) { error.textContent = "That file is too big (at most 10 MB)."; return; }
+  const reader = new FileReader();
+  reader.onload = () => {
+    if (mail !== draft) return; // you are writing another mail by now
+    draft.file = { name: file.name, data: reader.result.split(",")[1] || "" };
+    lines.file(true);
+  };
+  reader.onerror = () => { error.textContent = "That file could not be opened."; };
+  reader.readAsDataURL(file);
+}
 function drawWrite(body) {
   if (!draft) { draft = { to: [], cc: [], subject: "", body: "" }; }
   if (!changed("write", true)) return; // never redraw while you type
   const to = addresses("to"), cc = addresses("cc");
-  const text = el("textarea", { id: "write-body", required: "", maxlength: 5000 });
+  const file = attachment();
+  const text = el("textarea", { id: "write-body", maxlength: 5000 });
   text.value = draft.body;
-  body.replaceChildren(el("form", { class: "form", onsubmit: send },
+  const files = (e) => [...e.dataTransfer.types].includes("Files");
+  body.replaceChildren(el("form", { class: "form", onsubmit: send,
+    ondragover: (e) => { if (files(e)) e.preventDefault(); }, ondrop: (e) => { if (files(e)) { e.preventDefault(); attach(e.dataTransfer.files[0]); } } },
     el("label", { for: "write-to" }, "To"), to,
     el("label", { for: "write-cc" }, "CC"), cc,
     el("label", { for: "write-subject" }, "Subject"), el("input", { id: "write-subject", value: draft.subject, maxlength: 150 }),
-    el("label", { for: "write-body" }, "Message"), text,
+    el("label", { for: "write-body" }, "Message"), text, file,
     el("p", { class: "error", id: "write-error", role: "alert" }),
     el("button", { class: "primary", id: "write-send" }, "Send")));
   lines.to();
   lines.cc();
+  lines.file();
 }
 async function send(event) {
   event.preventDefault();
   const button = $("write-send");
   const mail = { subject: $("write-subject").value, body: $("write-body").value, to: draft.to.map((x) => x.id), cc: draft.cc.map((x) => x.id) };
   if (draft.reply_to) mail.reply_to = draft.reply_to;
+  if (draft.file) mail.file = draft.file;
   if (!mail.to.length) { $("write-error").textContent = "Choose who it is for."; return; }
+  if (!mail.body.trim() && !mail.file) { $("write-error").textContent = "Write something first."; return; }
   button.disabled = true;
   try {
     await call("/api/mail", mail);
@@ -1067,6 +1523,163 @@ async function send(event) {
   setOpen("write", false);
   toast("Sent.");
   attempt(refresh);
+}
+
+// --- you are away: an automatic reply, and somebody who takes over
+const awayDay = (iso) => new Date(iso + "T12:00").toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" });
+function drawAway(body) {
+  if (!changed("away", [data.key, data.away, data.days_off])) return; // not while you type
+  const set = data.away, days = set || data.days_off;
+  const start = el("input", { id: "away-start", type: "date", required: "", value: days?.start || isoDay(data.now) });
+  const back = el("input", { id: "away-back", type: "date", required: "", value: days?.back || "" });
+  const who = el("select", { id: "away-who" }, el("option", { value: "" }, "Nobody, mail waits for me"), ...data.people.map((p) => el("option", { value: p.id }, `${p.name}, ${p.role}`)));
+  who.value = set?.who || "";
+  const decide = el("input", { id: "away-decide", type: "checkbox" });
+  decide.checked = !!set?.decide;
+  const text = el("textarea", { id: "away-text", maxlength: 1000, placeholder: "Leave this empty for a standard message." });
+  text.value = set?.text || "";
+  const tick = () => { decide.disabled = !who.value; };
+  who.onchange = tick;
+  tick();
+  body.replaceChildren(el("form", { class: "form", onsubmit: (event) => { event.preventDefault(); setAway({ on: true, start: start.value, back: back.value, who: who.value, decide: decide.checked, text: text.value }); } },
+    el("p", { class: "hint" }, "People outside the company get this message when they mail you. They won't hold it against you that you don't answer."),
+    !set && data.days_off && el("p", { class: "hint" }, "The dates are those of your own time off."),
+    el("div", { class: "times" }, el("div", {}, el("label", { for: "away-start" }, "First day away"), start), el("div", {}, el("label", { for: "away-back" }, "First day back"), back)),
+    el("label", { for: "away-who" }, "Who takes over"), who,
+    el("label", { class: "tick" }, decide, "They may also decide about offers"),
+    el("label", { for: "away-text" }, "Message"), text,
+    el("p", { class: "error", id: "away-error", role: "alert" }),
+    el("div", { class: "buttons" }, el("button", { class: "primary" }, set ? "Save" : "Turn on"), set && el("button", { type: "button", class: "plain", onclick: () => setAway({ on: false }) }, set.on ? "I'm back" : "Turn off"))));
+}
+async function setAway(change) {
+  try {
+    await call("/api/away", change);
+  } catch (e) {
+    if ($("away-error")) $("away-error").textContent = e.message;
+    return;
+  }
+  setOpen("away", false);
+  toast(change.on ? "Your away message is set." : "Your away message is off.");
+  attempt(refresh);
+}
+
+// --- a new company: questions, a proposal you can have changed, and then it opens
+async function setUp(what, body = {}) {
+  for (const button of $("w-setup").querySelectorAll(".content button")) button.disabled = true;
+  try {
+    setup = await call("/api/setup/" + what, body);
+    if (setup.status !== "form") setupTyped = {};
+  } catch (e) {
+    if ($("setup-error")) $("setup-error").textContent = e.message;
+    for (const button of $("w-setup")?.querySelectorAll(".content button") || []) button.disabled = false;
+    return false;
+  }
+  draw();
+  attempt(refresh);
+  return true;
+}
+function drawSetup(body) {
+  if (!changed("setup", setup)) return;
+  body.replaceChildren(...(!setup ? [el("p", { class: "empty" }, "One moment...")] : setup.status === "form" ? [setupForm()] : setup.status === "ready" ? [setupProposal()] : [setupWait()]));
+  body.scrollTop = 0;
+}
+const setupError = () => el("p", { class: "error", id: "setup-error", role: "alert" }, setup.error);
+function setupForm() {
+  const value = (key) => setupTyped[key] ?? setup.answers[key] ?? "";
+  const field = (key, name, props = {}, tag = "input") => {
+    const input = el(tag, { id: "setup-" + key, oninput: () => { setupTyped[key] = input.value; }, ...props });
+    input.value = value(key);
+    return el("div", {}, el("label", { for: "setup-" + key }, name), input);
+  };
+  const keys = ["company", "about", "language", "tone", "first", "last", "title", "wishes"];
+  return el("form", { class: "form founding", onsubmit: (event) => {
+    event.preventDefault();
+    setUp("begin", { ...Object.fromEntries(keys.map((key) => [key, $("setup-" + key).value])), people: Number($("setup-people").value) });
+  } },
+    el("p", { class: "hint" }, "Answer in any language. The people and channels are invented for you, and you see them before anything is saved. Your other companies keep running."),
+    field("company", "Company name", { required: "", maxlength: 60 }),
+    field("about", "What does it do, and what is its situation?", { required: "", maxlength: 1000, rows: 3 }, "textarea"),
+    el("div", { class: "times" }, field("language", "Language everyone speaks", { maxlength: 40 }), field("tone", "Mood", { maxlength: 100 })),
+    el("div", { class: "times" }, field("first", "Your first name", { required: "", maxlength: 40 }), field("last", "Your last name (optional)", { maxlength: 60 })),
+    el("div", { class: "times" }, field("title", "Your title", { maxlength: 60 }), field("people", `People who work directly with you (${setup.min}-${setup.max})`, { type: "number", min: setup.min, max: setup.max, required: "" })),
+    field("wishes", "Anything you want to see? (optional)", { maxlength: 1000, rows: 3, placeholder: "Certain people, channels, conflicts" }, "textarea"),
+    setupError(),
+    el("button", { class: "primary" }, "Make a proposal"));
+}
+function setupWait() {
+  if (setup.status === "done") {
+    return el("div", { class: "pad" }, el("h3", {}, `${setup.draft.company} ${setup.error ? "is saved" : "is open"}`),
+      setup.error ? setupError() : el("p", {}, "Its people are at work and its channels are in your chat."),
+      el("p", {}, el("button", { class: "primary", onclick: async () => {
+        const key = setup.key;
+        if (!await setUp("cancel")) return;
+        setOpen("setup", false);
+        if (data.companies.some((c) => c.key === key)) switchTo(key);
+      } }, setup.error ? "Close" : "Go to this company")));
+  }
+  const opening = setup.status === "opening";
+  return el("div", { class: "pad" }, el("p", {}, opening ? `${setup.draft.company} is opening. Its people and channels are being made in the chat.` : "Your company is being invented. This can take a few minutes; you can close this window."),
+    el("progress", {}), el("p", { class: "error", id: "setup-error", role: "alert" }),
+    !opening && el("p", {}, el("button", { class: "plain", onclick: () => setUp("cancel") }, "Stop")));
+}
+function setupProposal() {
+  const d = setup.draft;
+  const change = el("textarea", { id: "setup-change", rows: 3, maxlength: 1000, required: "", placeholder: "Make the bookkeeper older, add a channel for customers..." });
+  return el("div", { class: "read founding" },
+    el("h3", {}, d.company), el("p", { class: "lead" }, d.tagline), el("div", { class: "text" }, d.setting),
+    el("h4", {}, "People"),
+    ...d.people.map((p) => el("div", { class: "earlier" }, el("strong", {}, p.name), `, ${p.role}`,
+      el("small", { class: "hint" }, ` reports to ${p.manager}${p.team ? `, team of ${p.team}` : ""}${p.hr ? ", runs HR" : ""}`), el("p", {}, p.personality))),
+    el("h4", {}, "Channels"),
+    el("ul", { class: "values" }, ...d.channels.map((c) => el("li", {}, el("strong", {}, "#" + c.id), `: ${c.topic}${c.social ? " (off-topic)" : ""}`))),
+    el("p", { class: "hint" }, `Money to start with: ${number(d.cash)}`),
+    setupError(),
+    el("div", { class: "buttons" }, el("button", { class: "primary", onclick: () => setUp("open") }, "Start this company"),
+      el("button", { class: "plain", onclick: () => { if (confirm("Throw this proposal away?")) setUp("cancel"); } }, "Throw away")),
+    el("form", { onsubmit: (event) => { event.preventDefault(); setUp("change", { change: change.value }); } },
+      el("label", { for: "setup-change" }, "Or say what should be different"), change, el("button", { class: "plain" }, "Change it")));
+}
+
+// --- deleting a company: only after you typed its name
+function drawRemove(body) {
+  if (!changed("remove", [data.key, data.company, data.companies.length < 2, deleting])) return;
+  const name = data.company;
+  if (deleting) { body.replaceChildren(el("div", { class: "pad" }, el("p", {}, `${name} is being deleted. This can take a minute.`), el("progress", {}))); return; }
+  if (data.companies.length < 2) {
+    body.replaceChildren(el("div", { class: "pad" }, el("p", {}, `${name} is your only company, and the office needs one. Start another one first; then you can delete this one.`)));
+    return;
+  }
+  const same = () => input.value.trim().replace(/\s+/g, " ") === name.trim().replace(/\s+/g, " ");
+  const button = el("button", { class: "danger", disabled: "" }, "Delete for good");
+  const input = el("input", { id: "remove-name", autocomplete: "off", spellcheck: "false", oninput: () => { button.disabled = !same(); } });
+  body.replaceChildren(el("form", { class: "form founding", onsubmit: (event) => { event.preventDefault(); if (same()) removeCompany(input.value); } },
+    el("h3", {}, `Delete ${name}?`),
+    el("p", {}, "Everything of this company goes: its people and what they remember, mail, files, calendar and figures, its scenario folder, and its channels in the chat with all their messages. This can't be undone."),
+    el("p", {}, "Your other companies keep running. To only silence this one, pause it from the start menu."),
+    el("label", { for: "remove-name" }, `Type "${name}" to confirm`), input,
+    el("div", { class: "buttons" }, button, el("button", { class: "plain", type: "button", onclick: () => setOpen("remove", false) }, "Keep it"))));
+}
+async function removeCompany(typed) {
+  const { key, company: name, companies } = data;
+  company = key; // never the first company by accident
+  const request = call("/api/company/delete", { name: typed });
+  deleting = true;
+  draw();
+  let answer;
+  try {
+    answer = await request;
+  } catch (e) {
+    deleting = false;
+    if (e.status === 401) return;
+    draw();
+    toast(e.message);
+    attempt(refresh); // it may be gone after all
+    return;
+  }
+  deleting = false;
+  open.remove = false;
+  goToCompany(companies.find((c) => c.key !== key).key);
+  toast(`${name} is deleted. ${answer.left}`.trim());
 }
 
 // --- the small windows
@@ -1089,6 +1702,39 @@ function drawCompany(body) {
       p.ask && el("p", { class: "waits" }, "Waiting for you: " + p.ask))),
     data.ongoing.length > 0 && el("h3", {}, "Going on now"),
     ...data.ongoing.map((x) => el("p", { class: "small" }, x))));
+}
+// People outside the company: who they are, what you agreed and what the press wrote. How they feel about you, you read in their mails.
+let contact = null;
+const DEALS = { offered: "Offered", agreed: "Agreed", delivered: "Delivered, not paid yet", done: "Done", declined: "Turned down", withdrawn: "Withdrawn", expired: "Ran out", broken: "Fell through" };
+const dealTerms = (d) => [d.amount ? `${d.pays === "them" ? "Pays you" : "You pay"} ${number(d.amount)}${data.money ? " " + data.money : ""}` : "", d.status === "offered" ? `within ${d.days} days` : d.status === "agreed" ? `due ${fileDay(d.due)}` : d.status === "delivered" ? (d.unpaid ? "you stopped the payment" : `payment ${fileDay(d.pay_by)}`) : ""].filter(Boolean).join(", ");
+const fileDay = (ts) => format(ts, { weekday: "short", day: "numeric", month: "short" });
+function drawContacts(body) {
+  const all = data.contacts || [], press = [...(data.press || [])].reverse();
+  const chosen = all.find((c) => c.id === contact);
+  if (!changed("contacts", [data.key, contact, all, press, data.money, data.mails.filter((m) => m.person === contact).map((m) => m.id)])) return;
+  const focused = document.activeElement?.dataset?.contact, scroll = body.querySelector(".list")?.scrollTop || 0;
+  const pick = (id) => { contact = id; draw(); };
+  const item = (id, name, sub, side) => el("button", { class: "item", "data-contact": id, "aria-current": String(id === contact), onclick: () => pick(id) }, face(name),
+    el("div", {}, el("div", { class: "top" }, el("span", {}, name), side && el("time", {}, side)), el("div", { class: "sub" }, sub)));
+  const mails = chosen ? data.mails.filter((m) => m.person === chosen.id).slice(0, 8) : [];
+  const read = contact === "press" ? [el("h3", {}, "In the news"), ...press.flatMap((p) => [el("div", { class: "earlier" }, el("strong", {}, p.headline), el("div", { class: "hint" }, `${p.by}, ${longTime(p.ts)}`), el("div", { class: "text" }, p.text))])]
+    : chosen ? [
+      el("h3", {}, chosen.name),
+      el("p", { class: "hint" }, [chosen.what, chosen.org, chosen.gone && "no longer in touch"].filter(Boolean).join(", ")),
+      el("p", {}, el("button", { class: "primary", onclick: () => write({ to: [{ id: chosen.id, name: chosen.name }], cc: [], subject: "", body: "" }) }, "Write mail")),
+      ...(chosen.deals.length ? [el("h4", {}, "Deals"), ...chosen.deals.map((d) => el("div", { class: "ask" }, el("strong", {}, `${d.title}: ${DEALS[d.status]}`), el("span", {}, d.about), dealTerms(d) && el("span", {}, dealTerms(d))))] : []),
+      ...(mails.length ? [el("h4", {}, "Mails"), ...mails.map((m) => el("p", {}, el("button", { class: "plain", onclick: () => showMail(m) }, `${m.direction === "out" ? "You" : chosen.name}: ${m.subject}`), " ", el("small", { class: "hint" }, shortTime(m.ts))))] : []),
+    ] : [el("p", { class: "hint" }, all.length ? "Choose somebody to see what you agreed." : "")];
+  body.replaceChildren(
+    el("div", { class: "tools" }, el("button", { class: "plain back", onclick: () => pick(null) }, "Back"), el("span", { class: "hint" }, "People outside the company")),
+    el("div", { class: "split" + (chosen || contact === "press" ? " reading" : "") },
+      el("div", { class: "side" }, el("div", { class: "list" },
+        ...(press.length ? [item("press", "In the news", press[0].headline, shortTime(press[0].ts))] : []),
+        ...all.map((c) => item(c.id, c.name, c.org || c.what, shortTime(c.seen))),
+        !all.length && !press.length && el("p", { class: "empty" }, "Nobody yet. People from outside will mail you by themselves, and you can ask a colleague to find somebody."))),
+      el("article", { class: "read" }, ...read.filter(Boolean))));
+  body.querySelector(".list").scrollTop = scroll;
+  if (focused) [...body.querySelectorAll("[data-contact]")].find((x) => x.dataset.contact === focused)?.focus();
 }
 // The week view. Days are "2026-12-29" texts in the company's time zone; counting with them is done in UTC, which has no summer time.
 const HOUR = 48; // pixels
@@ -1310,7 +1956,12 @@ document.addEventListener("pointerdown", (e) => { if (!e.target.closest("#start-
 addEventListener("blur", () => {
   if (document.activeElement?.closest("#w-chat")) { front("chat"); menu(false); }
 });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") { menu(false); closeFileMenu(); } });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") { menu(false); closeFileMenu(); closeFlyout(); } });
+document.addEventListener("pointerdown", (e) => { if (!e.target.closest("#flyout, #bell, #net, #sound")) closeFlyout(); });
+$("bell").addEventListener("click", () => openFlyout("bell"));
+$("net").addEventListener("click", () => openFlyout("net"));
+$("sound").addEventListener("click", () => openFlyout("sound"));
+$("clock").addEventListener("click", () => setOpen("calendar", true));
 $("login").addEventListener("submit", async (e) => {
   e.preventDefault();
   try {
@@ -1321,5 +1972,5 @@ $("login").addEventListener("submit", async (e) => {
 });
 attempt(refresh);
 setInterval(() => { if (data && !document.hidden) refresh().catch(() => {}); }, 10000);
-setInterval(drawClock, 5000);
+setInterval(() => { drawClock(); drawLock(); idle(); if (data && !document.hidden) lookOut(); }, 5000);
 document.addEventListener("visibilitychange", () => { if (data && !document.hidden) refresh().catch(() => {}); });

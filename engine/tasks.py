@@ -274,6 +274,10 @@ class Tasks:
             self._save(t)
             if t["status"] == "new" and self.leads(a) and self._level(t) < MAX_LEVEL:
                 return await self.divide(t["id"])
+            if t["status"] == "new":  # nobody (left) to divide it among
+                t["status"] = "active"
+                self._note(t, "does it alone")
+                self._save(t)
             return await self.advance(t["id"])
         return False
 
@@ -453,6 +457,8 @@ class Tasks:
             t["next"] = w.now() + w.rng.uniform(1800, 5400) if soon else self._later()  # somebody waits for their supervisor
             self._save(t)
             self._roll_up(tid)
+        else:  # they did it themselves and it is finished: whoever is above them has to hear
+            self._roll_up(t["parent"] or tid)
         if tell and w.rng.random() < self.s.settings.task_talk_chance and (p := self.s.agent(tell[0])):
             w.schedule(self._mention(p, tell[1]))
         return False
@@ -549,9 +555,11 @@ class Tasks:
 
     def _done(self, t: dict, results: str) -> None:
         if t["by"] == PLAYER:
-            self._remember("*", f"{self.name(t['owner'])}'s people finished: {t['title']}. {results}", 2)
+            alone = not self.kids(t)
+            who = self.name(t["owner"]) + ("" if alone else "'s people")
+            self._remember("*", f"{who} finished: {t['title']}. {results}", 2)
             late = " It is later than agreed." if t["due"] and self.w.now() > t["due"] else ""
-            self._tell_boss(t, f"The work the boss asked for is finished: {t['title']}.{late} What came out: {_line(results, 700)} Sum it up for the boss and say who did well.")
+            self._tell_boss(t, f"The work the boss asked for is finished: {t['title']}.{late} What came out: {_line(results, 700)} Sum it up for the boss" + (", you did this yourself." if alone else " and say who did well."))
 
     # --- saying something ---------------------------------------------------------------------------------------------------------
     def _tell_boss(self, t: dict, facts: str) -> None:

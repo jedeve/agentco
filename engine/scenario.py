@@ -264,6 +264,12 @@ class Settings:
     mail_chance: float = 0.05  # per scheduler tick, during work hours, once the gap has passed
     mail_gap_minutes: float = 120
     max_mails_per_day: int = 4  # ones they start themselves; answers to you are not counted
+    # people outside the company: customers, suppliers, reporters, whoever turns up (engine/contacts.py; only while the office PC is on)
+    contacts_enabled: bool = True
+    max_contacts: int = 6  # people who are actively dealing with you; the others are in the background
+    contact_gap_days: float = 4  # about how often somebody new turns up; sooner with a good name, later with a bad one
+    contact_chance: float = 0.2  # per scheduler tick, during work hours, once that time has passed
+    contact_mails_per_day: int = 2  # mails they start themselves, all together; answers to you are not counted
 
 
 @dataclass

@@ -221,6 +221,16 @@ class PromotionAndPayTests(unittest.TestCase):
         dec(w, w.state.pending_proposals()[0]["id"], True)
         self.assertEqual(w.s.agent("priya").salary, 137500)
 
+    def test_an_approved_promotion_is_really_put_in_writing(self):
+        w, _, _ = hr_world()
+        w.mail.open = True
+        go(w, w.hr.cmd_promote("juno", "Engineer", 10))
+        dec(w, w.state.pending_proposals()[0]["id"], True)
+        drain(w)
+        letters = [m for m in w.mail.view() if m["subject"].startswith("Promotion: ")]
+        self.assertEqual(len(letters), 1)
+        self.assertIn("to Engineer", letters[0]["body"])
+
     def test_promotion_that_would_create_a_loop_is_refused(self):
         w, _, _ = hr_world()
         go(w, w.hr.cmd_promote("vera", "President"))

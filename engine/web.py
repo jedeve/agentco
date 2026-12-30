@@ -3,6 +3,8 @@
 It runs inside the bot (same event loop, same database), so there is nothing else to start. Without PC_PASSWORD it stays off."""
 from __future__ import annotations
 
+import asyncio
+import base64
 import hashlib
 import hmac
 import logging
@@ -16,7 +18,9 @@ from urllib.parse import quote, urlsplit
 from aiohttp import web
 
 from .agenda import KEEP_DAYS
+from .company_setup import SetupError
 from .policy import clock
+from .reading import MAX_FILE, file_name, read_file
 from .scenario import PLAYER
 from .tasks import OPEN
 
@@ -37,11 +41,12 @@ HEADERS = {
 
 
 class OfficePC:
-    def __init__(self, bot, password: str, host: str = "127.0.0.1", port: int = 8765, chat: str = ""):
+    def __init__(self, bot, password: str, host: str = "127.0.0.1", port: int = 8765, chat: str = "", founder=None):
         password = password.strip()
         if not password:
             raise ValueError("the office PC needs a password")
         self.bot = bot
+        self.founder = founder  # makes new companies (engine/founding.py)
         self.password = password
         self.host, self.port = host, port
         # Element, shown in the Chat window. Only its address may be framed, so it has to be a plain web address.
@@ -59,6 +64,7 @@ class OfficePC:
         state = bot.offices[0].world.state
         if not (secret := state.get("web_secret")):
             state.put("web_secret", secret := secrets.token_hex(32))
+        self._secret = secret
         self._key = hashlib.sha256(f"{secret}:{password}".encode()).digest()
 
     # --- on and off ---------------------------------------------------------
@@ -98,6 +104,11 @@ class OfficePC:
         app.router.add_get("/api/debug/{id:[0-9]{1,15}}", self._call)
         app.router.add_post("/api/dm", self._open_dm)
         app.router.add_post("/api/pause", self._pause)
+        app.router.add_post("/api/away", self._away)
+        if self.founder:
+            app.router.add_get("/api/setup", self._setup)
+            app.router.add_post("/api/setup/{what:begin|change|open|cancel}", self._set_up)
+            app.router.add_post("/api/company/delete", self._delete_company)
         return app
 
     # --- who may in -----------------------------------------------------------
@@ -179,14 +190,17 @@ class OfficePC:
         limits = w.s.stat_limits
         return web.json_response({
             "companies": [{"key": o.scenario.key, "name": o.scenario.company} for o in self.bot.offices],
+            "setup": self.founder.status if self.founder else None,
             "chat": self.chat, "key": w.s.key, "company": w.s.company, "boss": w.s.player_full_name, "tz": getattr(w.tz, "key", "UTC"), "now": w.now(),
             "paused": w.paused, "notice": self._notice(w), "plans": w.cal.enabled, "holiday": w.holiday_name(w.local_now().date()) or "",
             "stats": [{"name": k, "value": v, "max": limits[k][1] if k in limits and limits[k][0] == 0 and limits[k][1] <= 1000 else None} for k, v in w.state.stats().items()],
             "ongoing": w.story_lines(), "projects": w.projects.view(), "holidays": self._holidays(w), "leave": w.leave.view(),
             "out": [{"name": w.s.agent(i).name, "back": w.back_day(w.absence(i)['until'])} for i in sorted(w.absent_ids())],
             "people": [{"id": a.id, "name": a.name, "role": a.role} for a in w.s.agents],
+            "away": w.away.view(), "can_away": w.s.settings.contacts_enabled, "days_off": w.leave.coming(),
+            "contacts": w.contacts.view(), "press": w.contacts.press() if w.s.settings.contacts_enabled else [], "money": w.projects.money(),
             "calendar": self._calendar(w), "mails": w.mail.view(), "employees": self._employees(w), "tree": self._tree(w),
-            "files": [{"place": f["place"], "id": f["id"], "ts": f["ts"], "from": f["author"], "title": f["title"], "name": f["name"], "size": f["size"],
+            "files": [{"place": f["place"], "id": f["id"], "ts": f["ts"], "from": f["author"] or w.s.player_full_name, "title": f["title"], "name": f["name"], "size": f["size"],
                        "outside": bool(f["outside"])} for f in w.state.files()],
             "groups": [{"id": f"group:{g}", "name": f"{g}@", "size": len(m)} for g, m in w.mail.groups().items()],
         })
@@ -306,7 +320,7 @@ class OfficePC:
 
     # --- what you can do ---------------------------------------------------------------
     async def _write(self, request: web.Request) -> web.Response:
-        d, w = await self._json(request), self._world(request)
+        d, w = await self._json(request.clone(client_max_size=MAX_FILE * 4 // 3 + 64 * 1024)), self._world(request)  # room for one attachment
         reply_to = d.get("reply_to")
         if reply_to is not None and (not isinstance(reply_to, int) or not 0 < reply_to < 10**15):
             raise web.HTTPBadRequest()
@@ -317,10 +331,30 @@ class OfficePC:
         if not self.bot.is_ready():  # an answer can set things going in the chat
             return self._no("The office isn't connected to the chat yet. Try again in a moment.", 503)
         try:
-            mid = w.mail.write(str(d.get("body") or ""), str(d.get("subject") or ""), to, reply_to, cc)
+            file = await self._attached(w, d["file"]) if d.get("file") else None
+            mid = w.mail.write(str(d.get("body") or ""), str(d.get("subject") or ""), to, reply_to, cc, file)
         except ValueError as e:
             return self._no(str(e))
         return web.json_response({"id": mid})
+
+    @staticmethod
+    async def _attached(w, d) -> dict:
+        """What you put on a mail: a new file (name and base64 data), or one from the Files window (place and id). Raises ValueError with words for the boss."""
+        if not isinstance(d, dict):
+            raise web.HTTPBadRequest()
+        old = None
+        if d.get("place") in ("chat", "mail") and isinstance(d.get("id"), int) and 0 < d["id"] < 10**15:
+            if (found := w.state.file(d["place"], d["id"])) is None:
+                raise ValueError("That file isn't there any more.")
+            name, data = found
+            old = next((p for p in w.state.papers() if p["name"] == name), None)
+        else:
+            try:
+                name, data = file_name(d.get("name")), base64.b64decode(str(d.get("data") or ""), validate=True)
+            except ValueError:
+                raise web.HTTPBadRequest() from None
+        text, cut = await asyncio.to_thread(read_file, name, data)
+        return {"name": name, "data": data, "text": text, "cut": cut, "old": old if old is not None and old["text"] == text else None}
 
     async def _plan(self, request: web.Request) -> web.Response:
         """Your own calendar entry: a new one, or a changed one (`id`). Times are in the company's time zone."""
@@ -394,3 +428,46 @@ class OfficePC:
         if not d["paused"]:
             w.mail.step()  # mails you wrote in the meantime
         return web.json_response({"ok": True})
+
+    async def _away(self, request: web.Request) -> web.Response:
+        """Your automatic reply and who stands in, or (`on` is false) you are back."""
+        d, w = await self._json(request), self._world(request)
+        if not all(isinstance(d.get(k) or "", str) for k in ("start", "back", "text", "who")) or not isinstance(d.get("on"), bool):
+            raise web.HTTPBadRequest()
+        try:
+            w.away.set(d.get("back") or "", d.get("text") or "", d.get("who") or "", d.get("decide") is True, d.get("start") or "") if d["on"] else w.away.off()
+        except ValueError as e:
+            return self._no(str(e))
+        return web.json_response({"ok": True})
+
+    # --- a new company ---------------------------------------------------------------------
+    async def _setup(self, request: web.Request) -> web.Response:
+        return web.json_response(self.founder.view())
+
+    async def _delete_company(self, request: web.Request) -> web.Response:
+        """The company in ?c=, which has to be there: this must never fall back on the first one."""
+        d, key = await self._json(request), request.query.get("c")
+        if not key:
+            raise web.HTTPBadRequest()
+        try:
+            left = await self.founder.delete(key, str(d.get("name") or ""))
+        except SetupError as e:
+            return self._no(str(e))
+        finally:  # the first company keeps the secret of the login cookie, and that may be another one now
+            self.bot.offices[0].world.state.put("web_secret", self._secret)
+        return web.json_response({"ok": True, "left": left})
+
+    async def _set_up(self, request: web.Request) -> web.Response:
+        d, f, what = await self._json(request), self.founder, request.match_info["what"]
+        try:
+            if what == "begin":
+                f.begin(d)
+            elif what == "change":
+                f.change(str(d.get("change") or ""))
+            elif what == "open":
+                f.open()
+            else:
+                f.cancel()
+        except SetupError as e:
+            return self._no(str(e))
+        return web.json_response(f.view())

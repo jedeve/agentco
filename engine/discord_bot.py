@@ -10,9 +10,12 @@ import re
 from urllib.parse import quote
 
 import discord
+from aiohttp import ClientError
 from discord import app_commands
 
 from .scenario import THREAD_SEP, Agent, Scenario, base_id
+from .papers import MAX_FILES
+from .reading import MAX_FILE
 from .state import State
 from .world import World
 
@@ -63,6 +66,7 @@ class Office:
         self._chatter_task: asyncio.Task | None = None
         self._meeting_task: asyncio.Task | None = None
         self._ensure_lock = asyncio.Lock()
+        self.gone = False  # deleted
 
     async def open(self, guild: discord.Guild) -> None:
         await self._ensure_channels(guild)
@@ -70,6 +74,44 @@ class Office:
             self._chatter_task = asyncio.create_task(self.chatter_loop())
             self._meeting_task = asyncio.create_task(self.meeting_loop())
         log.info("%s is open for business in %s", self.scenario.company, guild.name)
+
+    def stop(self) -> None:
+        for task in (self._chatter_task, self._meeting_task):
+            if task:
+                task.cancel()
+        self._chatter_task = self._meeting_task = None
+
+    async def clear_out(self) -> str:
+        """The company is deleted: its channels go, and its category if nothing else is in it. Returns what is left."""
+        guild, name = self.bot.get_guild(self.bot.guild_id), self.scenario.company
+        if guild is None:
+            return "Its channels are still in Discord; delete them there."
+        async with self._ensure_lock:
+            category = discord.utils.get(guild.categories, name=name)
+            inside = list(category.channels) if category else []
+            names = {ch.id for ch in self.scenario.channels}
+            ours = {d.id: d for d in [*self.channels_by_id.values(), *(d for d in inside if d.name in names)]}
+            left = sum(d.id not in ours for d in inside)
+            try:
+                for d in ours.values():
+                    left += not await self._delete(d)
+                if category and not left:
+                    left += not await self._delete(category)
+            except (OSError, asyncio.TimeoutError, ClientError) as e:
+                log.warning("Could not reach Discord to delete the channels of %s: %s", name, e)
+                left = left or 1
+        return f"Something is still in Discord under '{name}'; delete it there if you don't want it." if left else ""
+
+    @staticmethod
+    async def _delete(channel) -> bool:
+        try:
+            await channel.delete()
+        except discord.NotFound:
+            pass
+        except discord.HTTPException as e:
+            log.warning("Could not delete #%s: %s", channel.name, e)
+            return False
+        return True
 
     async def _on_roster_change(self):
         """Someone was hired or a channel was added: open it (existing channels are left alone)."""
@@ -79,7 +121,8 @@ class Office:
 
     async def _ensure_channels(self, guild: discord.Guild):
         async with self._ensure_lock:  # two at once would create the same channel twice
-            await self._ensure_channels_locked(guild)
+            if not self.gone:
+                await self._ensure_channels_locked(guild)
 
     async def _ensure_channels_locked(self, guild: discord.Guild):
         cat_name = self.scenario.company
@@ -234,6 +277,7 @@ class Office:
             if ref:
                 to, quote = self._speaker(ref) or to, f"replying to {self._quote(ref)}"
         extra = {"images": pics} if (pics := await self._pictures(message)) else {}
+        extra |= {"files": files} if (files := await self._files(message)) else {}
         await self.world.on_boss_message(key, message.content, to=to, quote=quote, ref=message.id, **extra)
 
     @staticmethod
@@ -253,6 +297,22 @@ class Office:
         return out
 
     @staticmethod
+    async def _files(message: discord.Message) -> list[tuple[str, bytes | None]]:
+        """Everything you attached that isn't a picture. None: too big, or it could not be downloaded."""
+        out = []
+        for f in getattr(message, "attachments", None) or []:
+            if (f.content_type or "").split(";")[0] in PICTURES:
+                continue
+            data = None
+            if len(out) < MAX_FILES and f.size <= MAX_FILE:
+                try:
+                    data = await f.read()
+                except discord.HTTPException:
+                    log.warning("Could not download %s", f.filename)
+            out.append((f.filename, data))
+        return out
+
+    @staticmethod
     async def _fetch(channel, message_id: int) -> discord.Message | None:
         try:
             return await channel.fetch_message(message_id)
@@ -268,7 +328,7 @@ class Office:
 
     def _quote(self, m: discord.Message) -> str:
         who = m.author.name.split(" · ")[0] if m.webhook_id else "the office" if m.author.bot else "your own message"
-        text = " ".join(m.content.split())
+        text = " ".join([*m.content.split(), *(f.filename for f in getattr(m, "attachments", None) or [])])
         return f'{who}: "{text[:200]}{"..." if len(text) > 200 else ""}"' if text else who
 
     async def _poll(self, interaction: discord.Interaction, key: str, question: str, opts: list[str]):
@@ -288,7 +348,8 @@ class Office:
         try:
             await coro
         except Exception:
-            log.exception("Unhandled error in %s", self.scenario.company)
+            if not self.gone:  # a deleted company has no database any more
+                log.exception("Unhandled error in %s", self.scenario.company)
 
     async def chatter_loop(self):
         while not self.bot.is_closed():
@@ -315,6 +376,7 @@ class CompanyBot(discord.Client):
         super().__init__(intents=intents)
         self.guild_id = guild_id
         self.owner_id = owner_id
+        self.llm = llm
         self.tree = app_commands.CommandTree(self)
         self.offices = [Office(self, scenario, state, llm) for scenario, state in companies]
         worlds = [o.world for o in self.offices]
@@ -349,6 +411,26 @@ class CompanyBot(discord.Client):
                 await office.open(guild)
             except Exception:  # one company that can't open must not keep the others closed
                 log.exception("Could not open %s", office.scenario.company)
+
+    async def add(self, scenario: Scenario, state: State) -> None:
+        """A company started from the office PC, while the others are running."""
+        office = Office(self, scenario, state, self.llm)
+        office.world.sharing = self.offices[0].world.sharing  # one list for all of them
+        office.world.sharing.append(office.world)
+        office.world.mail.open = self.pc is not None
+        self.offices.append(office)
+        if (guild := self.get_guild(self.guild_id)) is None:
+            raise RuntimeError("the bot is not in your Discord server")
+        await office.open(guild)
+
+    async def remove(self, office: Office) -> str:
+        """A company deleted from the office PC, while the others keep running. Returns what is left of it in the chat."""
+        self.offices.remove(office)
+        office.world.sharing.remove(office.world)
+        office.gone = True
+        office.stop()
+        await office.world.stop()
+        return await office.clear_out()
 
     # --- which company? -------------------------------------------------
     def office_at(self, channel_id: int | None) -> Office | None:

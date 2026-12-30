@@ -13,20 +13,22 @@ from .language import Translate, english
 from .sheets import slug
 
 MAX_SECTIONS, MAX_PARAS, MAX_BULLETS = 8, 6, 8
+WHOLE = 60  # of each, in a new version of a file that exists: nothing may get lost
 
 
 def _txt(v, limit: int) -> str:
     return " ".join(str(v).split())[:limit]
 
 
-def sanitize_doc(d) -> dict | None:
-    """Never trust the model's JSON: bound sizes, drop empty parts."""
+def sanitize_doc(d, whole: bool = False) -> dict | None:
+    """Never trust the model's JSON: bound sizes, drop empty parts. `whole`: a new version of a file, which may be longer."""
+    n_sections, n_paras, n_bullets, length = (WHOLE, WHOLE, WHOLE, 4000) if whole else (MAX_SECTIONS, MAX_PARAS, MAX_BULLETS, 900)
     try:
         title = _txt(d.get("title") or "", 90) or "Document"
         sections = []
-        for s in (d.get("sections") or [])[:MAX_SECTIONS]:
-            paras = [p for p in (_txt(x, 900) for x in (s.get("paragraphs") or [])[:MAX_PARAS]) if p]
-            bullets = [b for b in (_txt(x, 220) for x in (s.get("bullets") or [])[:MAX_BULLETS]) if b]
+        for s in (d.get("sections") or [])[:n_sections]:
+            paras = [p for p in (_txt(x, length) for x in (s.get("paragraphs") or [])[:n_paras]) if p]
+            bullets = [b for b in (_txt(x, 1000 if whole else 220) for x in (s.get("bullets") or [])[:n_bullets]) if b]
             if paras or bullets:
                 sections.append({"heading": _txt(s.get("heading") or "", 80), "paragraphs": paras, "bullets": bullets})
         if not sections:
