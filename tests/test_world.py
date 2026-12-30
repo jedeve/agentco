@@ -34,7 +34,7 @@ def at(y, m, d, h, mi=0):
 
 TUESDAY_11 = at(2026, 12, 29, 11)
 # New random behaviours are off by default so each test only sees what it switches on.
-OFF = dict(human_latency=False, holidays_enabled=False, news_defaults=False, news_chance=0.0, news_feeds=[], sick_chance=0.0, pto_enabled=False, group_chime_chance=0.0, chatter_cooling=False, event_chance=0.0, busy_chance=0.0, ping_chance=0.0, whisper_chance=0.0, storyline_chance=0.0, memory_enabled=False, quirk_chance=0.0, hr_chance=0.0, payroll_stat="", social_enabled=False, arc_chance=0.0, gag_chance=0.0, doc_offer_chance=0.0, share_chance=0.0, quiet_gap_minutes=(0, 0), teams_enabled=False, calendar_enabled=False, projects_enabled=False, private_talks_enabled=False, team_agents=False, supervisors_decide=False, tasks_enabled=False, contacts_enabled=False, appointment_results=False, everyday_enabled=False, everyday_results=False)
+OFF = dict(human_latency=False, pick_who_answers=False, holidays_enabled=False, news_defaults=False, news_chance=0.0, news_feeds=[], sick_chance=0.0, pto_enabled=False, group_chime_chance=0.0, chatter_cooling=False, event_chance=0.0, busy_chance=0.0, ping_chance=0.0, whisper_chance=0.0, storyline_chance=0.0, memory_enabled=False, quirk_chance=0.0, hr_chance=0.0, payroll_stat="", social_enabled=False, arc_chance=0.0, gag_chance=0.0, doc_offer_chance=0.0, share_chance=0.0, quiet_gap_minutes=(0, 0), teams_enabled=False, calendar_enabled=False, projects_enabled=False, private_talks_enabled=False, team_agents=False, supervisors_decide=False, tasks_enabled=False, contacts_enabled=False, appointment_results=False, everyday_enabled=False, everyday_results=False)
 
 
 class HalfRng(random.Random):
@@ -738,14 +738,21 @@ class SilenceTests(unittest.TestCase):
         for _ in range(40):
             run(w.chatter_tick())
         public = [c for c in w.s.channels if not c.private and len(w.s.members(c.id)) >= 2]
-        self.assertLessEqual(len(llm.calls), len(public))  # at most one wasted call per channel, not one per tick
+        self.assertLessEqual(len(llm.calls), 2 * len(public))  # at most two people are asked per channel, not one per tick
         self.assertEqual(said, [])
         before = len(llm.calls)
         w.clock[0] += 3600  # an hour later they may try again
         for _ in range(40):
             run(w.chatter_tick())
         self.assertGreater(len(llm.calls), before)
-        self.assertLessEqual(len(llm.calls) - before, len(public))
+        self.assertLessEqual(len(llm.calls) - before, 2 * len(public))
+
+    def test_a_second_person_may_speak_when_the_first_has_nothing(self):
+        answers = iter(["PASS", "Coffee is on."])
+        w, said, llm = make(reply=lambda m, s, u: next(answers))
+        while not llm.calls:
+            run(w.chatter_tick())
+        self.assertEqual((len(llm.calls), len(said), w._quiet), (2, 1, {}))
 
     def test_boss_speaking_wakes_a_quiet_channel(self):
         w, _, llm = make(reply="PASS", event_chance=0.0)

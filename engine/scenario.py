@@ -141,6 +141,7 @@ class Settings:
     quirk_cooldown: int = 4  # an agent's messages that must pass between two quirks
     # agents talking to each other
     group_max_answers: int = 3  # colleagues asked when you address the whole team (each may pass)
+    pick_who_answers: bool = True  # you name nobody in a work channel: a quick call decides who it is for; false = the most senior person answers
     group_chime_chance: float = 0.15  # chance a colleague chimes in on an ordinary, unaddressed message
     followup_chance: float = 0.7  # an @mentioned colleague answers
     max_chain: int = 2  # max colleague-to-colleague replies in a row
@@ -148,7 +149,7 @@ class Settings:
     chatter_cooling: bool = True  # unprompted chatter mostly continues live conversations
     cold_chatter_chance: float = 0.1  # relative chance to start talking in a channel that has been silent for hours
     quiet_gap_minutes: tuple[float, float] = (15.0, 120.0)  # work hours: the longest silence, picked at random in between; also when you are away. (0, 0) = off
-    pass_backoff_minutes: tuple[float, float] = (8.0, 25.0)  # after nobody had anything to say in a channel
+    pass_backoff_minutes: tuple[float, float] = (8.0, 25.0)  # after two people in a row had nothing to say in a channel
     # colleagues talking to each other in private, out of your sight (engine/private.py)
     private_talks_enabled: bool = True  # needs memory_enabled: what they remember of it is all that comes out
     private_talk_chance: float = 0.12  # per scheduler tick, during work hours, once the gap has passed

@@ -462,13 +462,55 @@ class World:
         low = text.lower()
         return [a for a in members if any(re.search(self._alias_re(al, True), low) for al in a.aliases())]
 
+    def in_order(self, people: list[Agent], text: str) -> list[Agent]:
+        """The people named in a text: whoever has an @ first, then as they come up in it."""
+        low = text.lower()
+
+        def place(a: Agent) -> tuple[bool, int]:
+            at = [m.start() for al in a.aliases() if (m := re.search(self._alias_re(al, True), low))]
+            return not at, min(at or [m.start() for al in a.aliases() if (m := re.search(self._alias_re(al, False), low))], default=len(low))
+        return sorted(people, key=place)
+
     def pick_responders(self, ch: Channel, text: str) -> list[Agent]:
+        if (sure := self._sure_responders(ch, text)) is not None:
+            return sure
+        members = self.s.members(ch.id)
+        members = self.present(members) or members
+        top_rank = min(a.rank for a in members)
+        return [self.rng.choice([a for a in members if a.rank == top_rank])]
+
+    async def find_responders(self, ch: Channel, text: str) -> list[Agent]:
+        """Who answers the boss. When nothing says who it is for, a quick look at the conversation does, so the most senior
+        person doesn't jump in only to pass it on to whoever it was meant for."""
+        sure = self._sure_responders(ch, text)
+        here = self.present(self.s.members(ch.id))
+        lately = {r["author_id"] for r in self.state.recent(ch.id, self.s.settings.max_history)}
+        here += [p for p in self.teams.in_channel(ch) if p.id in lately and p not in here and not self.absence(p.id) and not self.cal.in_meeting(p.id)]
+        if sure is not None or not self.s.settings.pick_who_answers or len(here) < 2:
+            return self.pick_responders(ch, text) if sure is None else sure
+        people = "\n".join(f"- {a.id}: {a.name}, {a.role}" for a in here)
+        try:
+            raw = await self.complete(
+                self.s.settings.chatter_model, "You decide who in an office chat a message from the boss is for. You answer with one id and nothing else.",
+                f"PEOPLE HERE\n{people}\n\nCHAT IN #{ch.label}\n{self.transcript(ch)}\n\nThe boss just wrote: \"{text[:500]}\"\n"
+                "Who should answer? Usually whoever the boss is replying to: the person who just said, asked or promised the thing it is about. Otherwise whoever's "
+                "job it is or who is working on it. Not somebody who would only pass it on to a colleague. Reply with only that person's id, or ANYONE if it is "
+                "for everybody or fits nobody in particular.", 20, what="Decides who answers you", place=f"#{ch.label}")
+        except Exception:
+            log.warning("Could not decide who answers in %s", ch.id, exc_info=True)
+            raw = ""
+        said = raw.strip().strip("\"'`*@.- ").lower()
+        chosen = next((a for a in here if said in (a.id.lower(), a.handle.lower(), a.name.lower())), None)
+        return [chosen] if chosen else self.pick_responders(ch, text)
+
+    def _sure_responders(self, ch: Channel, text: str) -> list[Agent] | None:
+        """Whoever a message of the boss is clearly for; None if that can't be told from the names and the channel."""
         members = self.s.members(ch.id)
         if not members:
             return []
         hits = self.mentioned(members, text)
         if hits:
-            return hits[:3]
+            return self.in_order(hits, text)[:3]
         if (asker := self.projects.asker(ch)) in members:
             return [asker]
         if ch.private:  # in a back-channel you are talking to whoever whispered to you
@@ -481,8 +523,7 @@ class World:
             recent = [r["author_id"] for r in self.state.recent(ch.id, 6) if r["is_agent"] and self.now() - r["ts"] < 1800]
             if (talking := [m for i in reversed(recent) for m in members if m.id == i]):
                 return talking[:1]
-        top_rank = min(a.rank for a in members)
-        return [self.rng.choice([a for a in members if a.rank == top_rank])]
+        return None
 
     # --- memory -------------------------------------------------------
     def memory_rows(self, agent_id: str) -> list:
@@ -1546,6 +1587,8 @@ class World:
                 return
             async with self.locks[ch.id]:
                 await self._answer(a, ch, "reply", responders, addressed, answers)
+                for b in responders[1:]:  # the others you named waited for the first one
+                    await self.speak(b, ch, "react")
             if self.s.settings.memory_enabled:
                 await self.reflect(ch, notes=False)
         finally:
@@ -1621,14 +1664,19 @@ class World:
             if not addressed and not staff_hits:  # a reply to a team member, or a thread where you were talking to one
                 last = self.state.last_agent_speaker(ch.id) if ch.thread else None
                 staff_hits = [p for p in (self.teams.by_id(ch, to), self.teams.by_id(ch, last)) if p]
+            began, responders = self.now(), []
+            if target:
+                responders = [target, *(m for m in self.in_order(named, text) if m is not target)][:3]
+            elif not staff_hits:
+                responders = await self.find_responders(ch, text)
+                if responders and responders[0] not in self.s.members(ch.id):  # it was for somebody on a team
+                    staff_hits = responders
+            deciding = self.now() - began  # counts as part of the time it takes them to notice
             if staff_hits:
                 await self.teams.answer_boss(staff_hits[0], ch, text, mid)  # you spoke to someone on a team
                 if self.s.settings.memory_enabled:
                     self.schedule(self.reflect(ch))
                 return
-            responders = self.pick_responders(ch, text)
-            if target:
-                responders = [target, *(m for m in named if m is not target)][:3]
             for i, a in enumerate(responders):
                 # Only the first responder answers the boss (and may write a long briefing);
                 # colleagues who chime in afterwards stay short.
@@ -1637,9 +1685,10 @@ class World:
                 elif self._is_busy(a, ch) and await self.speak(a, ch, "stall") is not None:
                     self.schedule(self._callback(a, ch, responders, addressed, mid))  # "give me a few minutes" ... then the real answer
                 else:
-                    delay = self.attention_delay(a, ch, addressed)
+                    delay = self.attention_delay(a, ch, addressed) - deciding
                     if delay >= LONG_WAIT:  # away from the keyboard: answers later, without blocking the channel
                         self.schedule(self._late_reply(a, ch, delay, responders, addressed, mid))
+                        break  # nobody else speaks for them in the meantime
                     else:
                         if delay > 0:
                             await self.sleep(delay)
@@ -1806,6 +1855,10 @@ class World:
             others = [a for a in members if a.id != speaker.id]
             addressee = self.rng.choice(others) if others and self.rng.random() < 0.4 else None
             spoke = await self.speak(speaker, ch, "chatter", addressee=addressee) is not None
+            if not spoke and (second := [a for a in others if a.id != last]):  # one person with nothing to say doesn't end the conversation
+                if self.boss_waiting(ch):
+                    return False
+                spoke = await self.speak(self.pick(second), ch, "chatter") is not None
             if not spoke:  # nothing to say here: leave this channel alone for a while instead of asking again at once
                 self._quiet[ch.id] = self.now() + self.rng.uniform(*st.pass_backoff_minutes) * 60
             return spoke
