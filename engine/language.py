@@ -25,6 +25,8 @@ LABELS = (
     "I'll message {name} in private.",
     "That file is too long for me to write out again in full. Tell me which part should change and I'll do that part.",
     "I've updated {name} on the shared drive.",
+    "That file can't have the pay and reviews you asked for, because not everybody who gets it may know them. Ask me in private.",
+    "Not everybody who gets that file may know the pay and reviews you asked for, so I've sent you a separate mail with your own copy: {name}.",
     *DAYS, *MONTHS,
 )
 Translate = Callable[..., str]

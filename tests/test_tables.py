@@ -14,6 +14,7 @@ from openpyxl import Workbook, load_workbook  # noqa: E402
 
 from engine.docs import build_docx, sanitize_doc  # noqa: E402
 from engine.grid import grid  # noqa: E402
+from engine.hr import money  # noqa: E402
 from engine.pages import as_pdf  # noqa: E402
 from engine.reading import Unreadable, read_file  # noqa: E402
 from engine.records import Records  # noqa: E402
@@ -59,7 +60,7 @@ class RecordTests(unittest.TestCase):
         self.w, _, _ = make()
 
     def staff(self, who, private):
-        r = Records(self.w, self.w.s.agent(who), private)
+        r = Records(self.w, self.w.s.agent(who), [] if private else None)
         t = clean_table(STAFF, r)
         return r, {row[0]: row[1] if len(row) > 1 else None for row in t["rows"]}
 
@@ -80,10 +81,24 @@ class RecordTests(unittest.TestCase):
 
     def test_only_the_boss_gets_it(self):
         w, dana = self.w, self.w.s.agent("dana")
-        self.assertTrue(w.only_boss(dana, w.s.channel("dm-dana")))
-        self.assertFalse(w.only_boss(dana, w.s.channel("watercooler")))
-        self.assertTrue(w.only_boss(dana, w.s.channel("watercooler"), "mail"))
-        self.assertFalse(w.only_boss(dana, w.s.channel("watercooler"), "both"))
+        self.assertEqual(w.also_get(dana, w.s.channel("dm-dana")), [])
+        self.assertIsNone(w.also_get(dana, w.s.channel("watercooler")))
+        self.assertEqual(w.also_get(dana, w.s.channel("watercooler"), "mail"), [])
+        self.assertIsNone(w.also_get(dana, w.s.channel("watercooler"), "both"))
+
+    def test_a_supervisor_may_see_the_pay_of_the_people_below_them(self):
+        w = self.w
+        boss = next(a for a in w.s.agents if not a.hr and w.s.reports_of(a.id) and not Records(w, a)._below("dana"))
+        below = {x.name for x in w.s.agents if Records(w, boss)._below(x.id)}
+        r = Records(w, w.s.agent("dana"), [boss.id])
+        self.assertEqual({x["name"] for x in r.rows["employees"] if x.get("salary")}, below)
+        self.assertIn("only filled in for", r.prompt())
+        self.assertEqual(Records(w, w.s.agent("dana"), [boss.id, "contact:1"]).open_to, set())  # nobody outside knows anything
+        text = w.hr.prompt_section(boss)
+        report = w.s.reports_of(boss.id)[0]
+        self.assertIn(f"{report.name} {money(report.salary)}", text)
+        self.assertNotIn("Dana", text)
+        self.assertNotIn("BELOW YOU", w.hr.prompt_section(next(a for a in w.s.agents if not a.hr and not w.s.reports_of(a.id))))
 
     def test_rows_can_be_chosen(self):
         r = Records(self.w, self.w.s.agent("vera"))
@@ -99,7 +114,7 @@ class RecordTests(unittest.TestCase):
         vera = w.s.agent("vera")
         w.tasks._save(w.tasks._new("Fix the pad", "x", "vera", "player", w.now() + 86400, status="active"))
         w.projects._save({"id": "p1", "title": "Moon", "customer": "Lunar Ltd", "owner": "vera", "team": [], "ch": "finance", "status": "active", "progress": 12.4, "deadline": w.now(), "budget": 10, "spent": 1, "income": 0, "last": "", "ask": None})
-        r = Records(w, vera, True)
+        r = Records(w, vera, [])
         for part in ("Fix the pad", "Moon | Lunar Ltd", "test change", "vacation_days_left"):
             self.assertIn(part, r.prompt())
         self.assertLess(len(r.prompt()), 12_000)

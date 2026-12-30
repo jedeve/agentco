@@ -353,7 +353,8 @@ class Mail:
                 decisions = PROJECT_RE.findall(text) if self.w.projects.enabled else []
                 work = TASK_RE.findall(text) if self.w.tasks.on else []
                 days_off = PTO_RE.findall(text)
-                text, attached = await self._attach(a, row, text, bool([x for x in to + cc if x != a.id]))
+                on_it = [x for x in [*to, *cc, *(x for m in CC_RE.findall(text) for x in self.addresses(m))] if x not in (a.id, PLAYER, "")]
+                text, attached = await self._attach(a, row, text, on_it)
         except Exception:
             log.warning("Could not answer mail %d", row["id"], exc_info=True)
             return False
@@ -440,6 +441,7 @@ class Mail:
             if w.send_file and (st.docs_enabled or st.sheets_enabled):
                 task += f"\n{FILE_RULE}"
             if w.works.on and w.hr.dm(a):
+                await w.works.skills.learn()
                 task += f"\n{w.works.rule(a)}\nThe result comes to the boss in a later mail of its own, so nothing is attached to this one."
                 if (real := w.works.section(a, chat)):
                     task = f"{real}\n\n{task}"
@@ -465,8 +467,13 @@ class Mail:
         people = ", ".join(f"{x.id} ({x.name}, {x.role})" for x in self.s.agents if x.id != a.id)
         return f"Colleagues: {people}. Group addresses: {', '.join(f'{g}@' for g in self.groups())}."
 
-    async def _attach(self, a: Agent, row, text: str, others: bool = True) -> tuple[str, dict]:
-        """If the boss asked for a file: make it and put it on the answer, or post it in the chat if that is where they want it. `others`: colleagues get the answer too."""
+    def _get_it(self, a: Agent, ch, where: str, reached: list[str]) -> list[str] | None:
+        """Who gets a file apart from the boss and `a`; None = anybody. `reached`: who else is on the mail."""
+        chat = self.w.also_get(a, ch, where) if where in ("chat", "both") else []
+        return None if chat is None else [*chat, *(reached if where in ("mail", "both") else [])]
+
+    async def _attach(self, a: Agent, row, text: str, on_it: list[str]) -> tuple[str, dict]:
+        """If the boss asked for a file: make it and put it on the answer, or post it in the chat if that is where they want it. `on_it`: who else gets the answer."""
         w, st = self.w, self.s.settings
         found, ch = WANT_RE.search(text), w.hr.dm(a)
         if not (found and ch and w.send_file):
@@ -474,13 +481,16 @@ class Mail:
         kind = found.group(1).lower()
         if not (st.sheets_enabled if kind == "sheet" else st.docs_enabled):
             return text, {}
+        reached = [x.id for x in self.members(on_it) if x.id != a.id] + [x for x in on_it if is_contact(x)]
         where = via(text, "mail") if ch.agent == a.id or not st.dm_channels else "mail"  # without a private chat it would land in public
         old, wanted = w.papers.split(a, found.group(2)) if kind != "external" else (None, found.group(2))
         request = f"{_one_line(wanted, 400)} (the boss asked for it by mail: \"{_one_line(row['body'], 300)}\")"
         if old:
-            from .world import ON_DRIVE
+            from .world import LEFT_OUT, ON_DRIVE
 
-            got, t = await w.revise(a, ch, old, request), await language.labels(w)
+            got, t = await w.revise(a, ch, old, request, self._get_it(a, ch, via(text, "drive") if where == "mail" else where, reached)), await language.labels(w)
+            if got == LEFT_OUT:  # the answer was written before anybody knew
+                return f"{text}\n\n{await w.own_copy(a, ch, request, 'sheet' if w.papers.is_sheet(old) else 'doc', old)}", {}
             if isinstance(got, str):
                 return t(got), {}
             where = via(text, "drive") if where == "mail" else where
@@ -490,11 +500,13 @@ class Mail:
             if where in ("mail", "both"):
                 return text, {"file_name": got[1], "file_data": got[2], "root": old["root"]}
             return (f"{text}\n\n{t(ON_DRIVE, name=got[1])}" if where == "drive" else text), {}
-        private = (where == "chat" or not others) and (where == "mail" or w.only_boss(a, ch))
-        made = await (w.make_sheet(a, request, private=private) if kind == "sheet" else w.make_doc(a, ch, request, kind, private=private))
+        others = self._get_it(a, ch, where, reached)
+        made = await (w.make_sheet(a, request, others=others) if kind == "sheet" else w.make_doc(a, ch, request, kind, others=others))
         if made is None:
             sorry = "Hm, the file didn't come out right. Ask me again in a bit?" if kind == "sheet" else "Hm, the document didn't come out right. Ask me again in a bit?"
             return (await language.labels(w))(sorry), {}
+        if isinstance(made, str):
+            return f"{text}\n\n{await w.own_copy(a, ch, request, kind)}", {}
         data, filename, blob = made
         if kind != "sheet":
             w.remember_doc(a, data, kind)

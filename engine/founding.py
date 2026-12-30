@@ -17,9 +17,10 @@ log = logging.getLogger("agentco.founding")
 
 
 class Founder:
-    def __init__(self, root: Path, bot, llm, tune=lambda scenario: None):
+    def __init__(self, root: Path, bot, llm, tune=lambda scenario: None, forget=lambda key: None):
         self.root, self.bot, self.llm = root, bot, llm
-        self.tune = tune  # applies the settings in .env that count for every company
+        self.tune = tune  # applies .env and your settings
+        self.forget = forget  # drops the settings of a deleted company
         self._task: asyncio.Task | None = None
         self._clear()
 
@@ -98,7 +99,8 @@ class Founder:
         try:
             office.world.state.db.close()
             erase(self.root, key)
-        except OSError as e:
+            self.forget(key)
+        except (OSError, ValueError) as e:
             log.exception("Could not remove the files of %s", name)
             raise SetupError(f"{name} is closed, but not all of its files could be removed: {e}")
         log.info("%s is deleted", name)

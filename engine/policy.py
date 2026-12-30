@@ -2,7 +2,7 @@
 
 It happens in ordinary talk: when you have clearly decided something, the character adds a hidden marker and code applies it
 at once. No forms or numbers; when they are not sure what you want, they just ask.
-Each company keeps its own. Working hours, how often meetings happen and how lively the chat is change how the app behaves;
+Each company keeps its own. The Settings window (engine/options.py) shows and changes the same agreements. Working hours, how often meetings happen and how lively the chat is change how the app behaves;
 anything else is a standing rule everyone is told."""
 from __future__ import annotations
 
@@ -54,11 +54,25 @@ class Policy:
     def __init__(self, world: "World"):
         self.w = world
         st = world.s.settings
-        self._usual = (st.work_hours, st.meeting_chance, st.chatter_interval_seconds)  # what the scenario file says
+        self._usual = (st.work_hours, st.meeting_chance, st.chatter_interval_seconds)  # what the files and your settings say
         for old in world.state.pending_proposals():  # from when a policy still had to be approved by number
             if old["kind"] == "policy":
                 world.state.decide_proposal(old["id"], "declined", world.now())
         self._apply(self.get())
+
+    @property
+    def usual_hours(self) -> tuple[float, float]:
+        return self._usual[0]
+
+    def renew(self, p: dict | None = None) -> None:
+        """The settings were just written again (engine/options.py). `p`: the policies as you left them there; None = as they were."""
+        st = self.w.s.settings
+        self._usual = (st.work_hours, self._usual[1], st.chatter_interval_seconds)
+        before = self.lines()
+        self._save(self.get() if p is None else p)
+        if self.lines() != before and (team := self.w.hr.announce_channel()):  # so that nobody keeps to what was said in the chat before
+            now = "; ".join(self.lines()) or "none, all as usual"
+            self.w.state.add_message(team.id, "system", "Policy", "system", f"The boss changed the company policies. Now in force: {now}.", False, ts=self.w.now())
 
     def get(self) -> dict:
         return json.loads(self.w.state.get("policy") or "{}")

@@ -19,9 +19,16 @@ from engine.works import Workshop, WorkshopError, contents, entry, inside  # noq
 from test_mail import inbox, write  # noqa: E402
 from test_tasks import by_title, rounds, steady, world as task_world  # noqa: E402
 from test_web import WebTests as _Web  # noqa: E402
-from test_world import make, run  # noqa: E402
+from engine.scenario import ScenarioError, _skills  # noqa: E402
+from engine.skills import KINDS, SYSTEM as JUDGE  # noqa: E402
+import test_world  # noqa: E402
+from test_world import run  # noqa: E402
 
 CH = "mission-control"
+
+
+def make(*args, **kw):  # done right away, unless a test is about the time it takes
+    return test_world.make(*args, **{"work_time": 0.0, **kw})
 
 
 def load(name):
@@ -53,8 +60,11 @@ class Shop:
         return await r(job) if callable(r) else r
 
 
-def shop(w, *results):
+def shop(w, *results, skilled=True):
+    """`skilled`: everybody can do everything; otherwise the model is asked."""
     w.works.client = Shop(*results)
+    if skilled:
+        w.state.put("skills", json.dumps({a.id: {"role": a.role, "can": dict.fromkeys(KINDS, 2)} for a in w.s.agents}))
     return w.works.client
 
 
@@ -156,7 +166,7 @@ class AskTests(unittest.TestCase):
 
         async def go(tries):
             w.works._save({**w.works.all()[-1], "status": "working", "tries": tries})
-            w.works.step()
+            await w.works.step()
             await w.drain()
         ask(w)
         run(go(1))
@@ -189,7 +199,188 @@ class AskTests(unittest.TestCase):
         self.assertEqual(w.files, [])
 
 
+def judged(can, chat):
+    """A model that says who can do what, and `chat` (text, or a function of the prompt) otherwise."""
+    def reply(model, system, user):
+        if system.startswith(JUDGE):
+            ids = [line[2:].split(":")[0] for line in user.split("PEOPLE\n")[1].splitlines() if line.startswith("- ")]
+            return json.dumps({"people": {i: can.get(i, {}) for i in ids}})
+        return chat(user) if callable(chat) else chat
+    return reply
+
+
+class SkillTests(unittest.TestCase):
+    def test_who_can_do_what_is_judged_once(self):
+        w, _, llm = make(reply=judged({"priya": {"design": 2, "website": 1, "flying": 2}}, "Fine."))
+        shop(w, result(SITE), skilled=False)
+        ask(w, "hello")
+        ask(w, "hello again")
+        self.assertEqual(sum(c[1].startswith(JUDGE) for c in llm.calls), 1)
+        sk, priya, teo = w.works.skills, w.s.agent("priya"), w.s.agent("teo")
+        self.assertEqual((sk.of(priya), sk.of(teo)), ({"design": 2, "website": 1}, {}))
+        self.assertIn("(only simple ones)", sk.text(priya))
+        rule = w.works.rule(teo)
+        self.assertIn("What YOU can make: none of these", rule)
+        self.assertIn("design: @priya", rule)
+        self.assertIn("What NOBODY here can make: presentation", rule)
+        teo.role = "Web Developer"  # another job: judged again, and only them
+        run(sk.learn())
+        self.assertEqual(sum(c[1].startswith(JUDGE) for c in llm.calls), 2)
+        self.assertNotIn("priya", [line[2:7] for line in llm.calls[-1][2].splitlines()])
+
+    def test_an_engineer_cant_make_a_website_whatever_they_say(self):
+        def chat(user):
+            return "I can't, sorry. Priya can." if "never your trade" in user else "Sure! [[MAKE: website | A website for the company]]"
+        w, said, llm = make(reply=judged({"priya": {"website": 2}}, chat))
+        s = shop(w, result(SITE), skilled=False)
+        ask(w, "@teo make us a website", ch="engineering")
+        self.assertEqual((s.jobs, w.works.all(), said[-1][1:]), ([], [], ("teo", "I can't, sorry. Priya can.")))
+        self.assertIn("Who can: Priya Nair", next(c[2] for c in llm.calls if "never your trade" in c[2]))
+
+    def test_nobody_can_so_hire_somebody(self):
+        w, _, llm = make(reply=judged({}, lambda u: "Nobody can." if "never your trade" in u else "Sure! [[MAKE: website | A website for the company]]"))
+        s = shop(w, result(SITE), skilled=False)
+        ask(w)
+        self.assertEqual(s.jobs, [])
+        self.assertTrue(any("Suggest hiring" in c[2] for c in llm.calls))
+
+    def test_passed_on_to_somebody_who_can_do_it_simply(self):
+        w, _, _ = make(reply=judged({"priya": {"design": 1}}, "Priya will. [[MAKE: @priya | design | A poster for the open day]]"))
+        s = shop(w, result({"p.pdf": b"%PDF"}), skilled=False)
+        ask(w)
+        self.assertIn("not their trade", s.jobs[0]["prompt"])
+        self.assertEqual(w.files[-1][1], "priya")
+
+    def test_a_change_goes_back_to_the_maker(self):
+        w, _, _ = make(reply=judged({"priya": {"design": 2}}, "Ok. [[MAKE: m1 | make the title bigger]]"))
+        shop(w, result({"p.pdf": b"%PDF"}), skilled=False)
+
+        async def go():
+            await w.works.skills.learn()
+            w.works.start(w.s.agent("priya"), w.s.channel(CH), "A poster for the open day", kind="design")
+            await w.drain()
+            w.works.run_requests(w.s.agent("teo"), w.s.channel(CH), ["m1 | make the title bigger"])
+            await w.drain()
+        run(go())
+        self.assertEqual([(j["who"], j["status"]) for j in w.works.all()], [("priya", "done")] * 2)
+
+    def test_from_the_scenario(self):
+        w, _, llm = make(reply=judged({}, "Fine."))
+        shop(w, result(SITE), skilled=False)
+        w.s.agent("teo").skills = ["website"]
+        ask(w, "hello")
+        self.assertEqual((w.works.skills.level(w.s.agent("teo"), "website"), w.works.skills.level(w.s.agent("teo"), "design")), (2, 0))
+        with self.assertRaises(ScenarioError):
+            _skills(["webiste"], "teo")
+
+    def test_an_unreachable_model_stops_nobody(self):
+        def reply(model, system, user):
+            if system.startswith(JUDGE):
+                raise RuntimeError("offline")
+            return "Yes. [[MAKE: design | A poster for the launch]]"
+        w, _, llm = make(reply=reply)
+        s = shop(w, result({"p.pdf": b"%PDF"}), skilled=False)
+        ask(w)
+        self.assertEqual(len(s.jobs), 1)
+
+
+class TimeTests(unittest.TestCase):
+    def world(self, reply="On it. [[MAKE: design | A poster for the launch]]", **kw):
+        w, said, llm = make(reply=reply, work_time=1.0, **kw)
+        return w, said, shop(w, result({"p.pdf": b"%PDF"}))
+
+    @staticmethod
+    def later(w, minutes):
+        w.clock[0] += int(minutes * 60)
+
+        async def go():
+            await w.works.step()
+            await w.drain()
+        run(go())
+
+    def test_it_takes_a_while(self):
+        w, said, s = self.world(links_enabled=False)
+        ask(w, "with this picture", images=[("image/png", b"PNG")])
+        [j] = w.works.all()
+        self.assertTrue(1.1 * 3600 < j["due"] - w.now() < 2 * 3600, j["due"] - w.now())
+        self.assertIn("STILL WORKING on this, will be done around 1", w.works.section(w.s.agent(j["who"]), ""))
+        self.later(w, 30)
+        self.assertEqual((s.jobs, w.files), ([], []))
+        self.later(w, 95)
+        self.assertEqual(w.files[-1][2], "p.pdf")
+        self.assertIn("with this picture", s.jobs[0]["prompt"])  # what was said when you asked
+        self.assertEqual([f["name"] for f in s.jobs[0]["given"]], ["picture-1.png"])
+        self.assertEqual((w.works.all()[0]["chat"], w.state.get("work_pictures:m1", "")), ("", ""))
+
+    def test_one_thing_at_a_time_and_a_change_is_quicker(self):
+        w, _, _ = self.world()
+        a, ch = w.s.agent("vera"), w.s.channel(CH)
+
+        async def go():
+            first = w.works.start(a, ch, "A website for the company", kind="website")
+            second = w.works.start(a, ch, "A poster for the launch", kind="design")
+            other = w.works.start(w.s.agent("nova"), ch, "A flyer for the launch", kind="design")
+            return first, second, other
+        first, second, other = run(go())
+        self.assertGreater(second["due"], first["due"] + 3600)
+        self.assertLess(other["due"], first["due"])
+        self.assertLess(w.works.skills.hours(a, "website", True), w.works.skills.hours(a, "website") / 2)
+
+    def test_a_wish_in_between_and_calling_it_off_cost_nothing(self):
+        w, _, s = self.world()
+        a, ch = w.s.agent("vera"), w.s.channel(CH)
+        ask(w)
+        w.works.run_requests(w.s.agent(w.works.all()[0]["who"]), ch, ["m1 | put the date on it as well"])
+        self.assertEqual(len(w.works.all()), 1)
+        self.later(w, 125)
+        self.assertIn("Also: put the date on it as well", s.jobs[0]["prompt"])
+
+        async def go():
+            w.works.start(a, ch, "Another poster for the launch", kind="design")
+            w.works.run_requests(a, ch, ["stop | m2"])
+        run(go())
+        self.later(w, 300)
+        self.assertEqual((len(s.jobs), w.works.all()[-1]["status"]), (1, "stopped"))
+
+    def test_not_while_they_sleep_or_are_out(self):
+        w, _, s = self.world()
+        ask(w)
+        self.later(w, 16 * 60)  # 3 in the morning
+        self.assertEqual((w.phase(), s.jobs), ("night", []))
+        w.state.put(f"absent:{w.works.all()[0]['who']}", json.dumps({"until": w.now() + 10 * 3600, "reason": "sick"}))
+        self.later(w, 8 * 60)
+        self.assertEqual(s.jobs, [])
+        self.later(w, 3 * 60)
+        self.assertEqual(len(s.jobs), 1)
+
+
 class TaskWorkTests(unittest.TestCase):
+    def test_somebody_else_makes_it_or_nobody_can(self):
+        for can, made in (({"priya": {"design": 2}}, 1), ({}, 0)):
+            w, said, llm = task_world(work=steady(50))
+            s, base = shop(w, result({"poster.pdf": b"%PDF"}), skilled=False), llm.reply
+
+            def reply(model, system, user):
+                if system.startswith(JUDGE):
+                    return judged(can, "")(model, system, user)
+                text = base(model, system, user)
+                if '"tasks"' in text:
+                    d = json.loads(text)
+                    d["tasks"][0]["make"] = "design | A poster about the hot-fire test"
+                    text = json.dumps(d)
+                return text
+            llm.reply = reply
+
+            async def go():
+                await w.on_boss_message("dm-nova", "Get the hot-fire back on schedule before Friday")
+                await w.drain()
+            run(go())
+            rounds(w, 6)
+            self.assertEqual(len(s.jobs), made)
+            self.assertEqual(any("nobody in the company can make" in c[2] for c in llm.calls), not made)
+            if made:
+                self.assertIn("Priya Nair, Head of Launch Ops", s.jobs[0]["prompt"])
+
     def world(self, *results):
         w, said, llm = task_world(work=steady(50))
         s, base = shop(w, *results), llm.reply
@@ -231,6 +422,7 @@ class OpenTests(_Web):
 
     async def made(self, files=SITE):
         shop(self.w, result(files, title="Site"))
+        self.w.s.settings.work_time = 0.0
         self.w.works.start(self.w.s.agent("vera"), self.w.s.channel(CH), "A website for the company")
         await self.w.drain()
         return self.w.works.made()[0]
@@ -261,7 +453,7 @@ class OpenTests(_Web):
         self.assertEqual((await stranger.get("/".join(old) + "index.html")).status, 404)
 
     async def test_a_website_has_an_address_that_stays(self):
-        self.w.mail.open = True
+        self.w.mail.open, self.w.s.settings.work_time = True, 0.0
         host = self.w.mail.company_email().split("@")[1]
 
         async def build(files, title, address=None, old=None):

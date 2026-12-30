@@ -368,6 +368,52 @@ class MailTests(unittest.TestCase):
         [f] = w.state.files()  # on the drive and on the mail: still one
         self.assertEqual([v["version"] for v in f["versions"]], [2, 1])
 
+    @staticmethod
+    def pay_sheet(model, system, user):
+        """A model that does as it is told: no pay if others get the file, and it says so when that was asked for."""
+        if "spreadsheet content" in system:
+            hidden = "\"left_out\"" in user
+            asked = "with pay" in user.split("The company's figures")[0]
+            return json.dumps({"title": "Staff", "filename": "staff", "tables": [{"name": "Staff", "source": "employees", "columns": ["name", *([] if hidden else ["salary"])]}],
+                               **({"left_out": True} if hidden and asked else {})})
+        n = user.count("staff.xlsx, made by") and "#1 | "
+        return f"On it. [[SHEET: {n or ''}everybody{' with pay' if 'PAY' in user else ''}]]"
+
+    def test_pay_asked_for_in_a_file_that_others_have(self):
+        w, _, _ = make(reply=self.pay_sheet)
+        w.mail.open = True
+        pay = str(w.s.agent("vera").salary).removesuffix(".0")
+        write(w, to="dana", cc=["marcus"], subject="Staff", body="A list of everybody please")
+        self.assertEqual([m["file_name"] for m in inbox(w)], ["staff.xlsx"])
+        write(w, to="dana", subject="Staff", body="I miss the PAY in staff.xlsx")
+        answer = next(m for m in inbox(w) if "separate mail" in m["body"])
+        self.assertIsNone(answer["file_name"])
+        self.assertNotIn("updated staff.xlsx", answer["body"])  # it was not
+        own = next(m for m in inbox(w) if m["file_name"] == "staff-private.xlsx")
+        self.assertEqual((json.loads(own["to_ids"]), json.loads(own["cc_ids"])), (["player"], []))
+        first, copy = sorted(w.state.papers(), key=lambda p: p["id"])
+        self.assertEqual((first["name"], first["version"], copy["name"], copy["version"]), ("staff.xlsx", 1, "staff-private.xlsx", 1))
+        self.assertIn(pay, copy["text"])
+        self.assertNotIn(pay, first["text"])
+        self.assertEqual(json.loads(copy["readers"]), ["dana"])
+        self.assertFalse(w.papers.can_open("marcus", copy))
+
+    def test_pay_asked_for_with_somebody_in_cc(self):
+        w, _, _ = make(reply=self.pay_sheet)
+        w.mail.open = True
+        write(w, to="dana", cc=["marcus"], subject="Staff", body="A list of everybody and their PAY please")
+        self.assertEqual({(m["file_name"], m["cc_ids"]) for m in inbox(w)}, {(None, '["marcus"]'), ("staff.xlsx", "[]")})
+        [p] = w.state.papers()
+        self.assertEqual(json.loads(p["readers"]), ["dana"])
+
+    def test_pay_asked_for_in_a_channel(self):
+        w, said, _ = make(reply=self.pay_sheet)
+        w.mail.open = True
+        post(w, "@dana everybody and their PAY please", [], "watercooler")
+        self.assertEqual(w.files, [])
+        self.assertIn("separate mail", said[-1][2])
+        self.assertEqual([m["file_name"] for m in inbox(w)], ["staff.xlsx"])
+
     def test_outsider_only_gets_what_is_on_the_mail(self):
         w, _, llm = make(reply=answers("Thank you."))
         post(w, "@vera look", [("inside.txt", b"we are broke")])

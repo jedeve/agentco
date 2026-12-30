@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 from .lead import Lead
 from .offers import Offers
+from .records import below
 from .vacancies import Vacancies
 from .scenario import ID_RE, PLAYER, Agent, Channel, ScenarioError, compute_ranks
 from .teams import first_name
@@ -261,7 +262,7 @@ class HRDesk:
         )
 
     def prompt_section(self, a: Agent) -> str:
-        """Extra system-prompt text: everyone knows their own pay; HR knows the whole roster."""
+        """Extra system-prompt text: everyone knows their own pay, a supervisor that of everybody below them; HR knows the whole roster."""
         r = self.state.person(a.id)
         out = []
         if r and (a.salary > 0 or r["rating"]):
@@ -271,6 +272,9 @@ class HRDesk:
             if r["rating"]:
                 bits.append(f"Your latest performance review gave you {r['rating']}/5.")
             out.append("YOUR PAY AND REVIEWS (private; mention only when it is relevant)\n" + " ".join(bits))
+        if not a.hr and (team := [m for m in self.s.agents if m.id != a.id and m.salary > 0 and below(self.w, a.id, m.id)]):
+            out.append("PAY OF THE PEOPLE BELOW YOU (confidential, exact; only for the boss, HR and the supervisors above them, never where others can read it)\n"
+                       + "; ".join(f"{m.name} {money(m.salary)}" for m in team) + " (per year)")
         if a.hr:
             roster = "\n".join(f"- {self.person_line(m)}" for m in self.s.agents if m.id != a.id)
             pending = "\n".join(f"- #{p['id']}: {p['summary']}" for p in self.state.pending_proposals()) or "- none"

@@ -39,13 +39,7 @@ The company tree shows what everyone is working on, how far along it is, and who
 |:---:|:---:|
 | ![Mail](docs/images/mail.png)<br>**Mail** from colleagues and outsiders | ![Calendar](docs/images/calendar.png)<br>**Calendar** with meetings that are really held |
 | ![Files](docs/images/files.png)<br>**Files** that open in the browser | ![A website in the office PC](docs/images/website.png)<br>**Websites** made by your people |
-
-<details>
-<summary>Dark mode</summary>
-
-![The office PC in dark mode](docs/images/dark.png)
-
-</details>
+| ![Settings](docs/images/settings.png)<br>**Settings** for limits, names, hours and more | ![The office PC in dark mode](docs/images/dark.png)<br>**Dark mode** |
 
 <sub>The screenshots show the real app, filled with sample content for the included example company.</sub>
 
@@ -93,7 +87,7 @@ TZ=Europe/Amsterdam
 make setup
 ```
 
-Answer a few questions and Claude invents your colleagues. To try the included rocket company first, skip this step and put your own name under `player:` in `scenarios/space_company/scenario.yaml`.
+Answer a few questions and Claude invents your colleagues. To try the included rocket company first, skip this step. You are John Doe there, until you fill in your own name in *Settings* on the office PC.
 
 ### 5. Start
 
@@ -114,13 +108,17 @@ docker compose logs matrix-setup
 
 The chat is also a window on the office PC. Say hello in any channel; an answer can take a moment, because people are not always at their desk.
 
+### 6. Make it yours
+
+Open *Settings* on the office PC to change the daily limits, your name, the office hours, how busy the chat is and much more. Changes count right away, with no files to edit and no restart.
+
 ### If something doesn't work
 
 | Problem | Try |
 |---|---|
 | Nothing opens | `make logs` shows what is wrong, such as a missing setting in `.env` |
-| You changed `.env` and nothing happened | `make restart` |
-| Nobody answers | You may have reached a Claude limit or the daily cap (`DAILY_MESSAGE_CAP`); the log says so |
+| You changed `.env` and nothing happened | `make restart`. A limit you changed in *Settings* goes before the one in `.env` |
+| Nobody answers | You may have reached a Claude limit (the log says so) or your own daily limit; *Settings* on the office PC shows today's count and lets you raise it |
 | The office PC is off | `PC_PASSWORD` in `.env` is empty |
 
 ## Everyday commands
@@ -136,7 +134,7 @@ The chat is also a window on the office PC. Say hello in any channel; an answer 
 
 ## Good to know
 
-- **It uses your Claude limits.** Every message is a call to Claude, also when characters talk among themselves. The defaults are gentle (150 messages a day), and you can pause everything from the start menu. Making a website or poster takes far more than chatting. Check Anthropic's current terms before leaving a bot running on a personal subscription.
+- **It uses your Claude limits.** Every message is a call to Claude, also when characters talk among themselves. The defaults are gentle (150 messages a day). Change them in *Settings* on the office PC, or pause everything from the start menu. Making a website or poster takes far more than chatting. Check Anthropic's current terms before leaving a bot running on a personal subscription.
 - **Keep it private.** By default only your own computer can open it. The office PC speaks plain http, so don't put it on the internet without https in front. To use it from your phone, see [Matrix](docs/GUIDE.md#matrix-instead-of-discord).
 - **Your secrets stay out of git.** `.env`, `data/` and `matrix/data/` are ignored. They hold your tokens, passwords and history, so don't share them.
 

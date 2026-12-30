@@ -12,6 +12,7 @@ import yaml
 PLAYER = "player"
 STAFF_SHARE = 0.3  # how often someone on a team starts something by themselves, compared with the others
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+SKILLS = ("website", "design", "presentation", "program", "data", "research", "writing", "translation")  # see engine/skills.py
 
 
 class ScenarioError(ValueError):
@@ -36,6 +37,7 @@ class Agent:
     team_size: int = 0  # people on this person's team below them (see engine/teams.py); 0 = no team
     team_salary: float = 0.0  # yearly pay of one team member (everyone on the team costs this); 0 = 55% of this person's salary
     team_about: str = ""  # optional: what the team does, to help the model invent fitting people
+    skills: list[str] | None = None  # what they can really make (SKILLS); None = follows from their role and personality (engine/skills.py)
     staff: bool = False  # someone on a supervisor's team (engine/teams.py): a full employee, but speaks up less by themselves
     rank: int = 1  # 1 = reports directly to the player; computed on load
 
@@ -278,6 +280,7 @@ class Settings:
     max_works_per_day: int = 6  # jobs per day, all companies together; one job is a whole Claude Code session, so it uses far more than a chat message
     work_minutes: float = 30  # a job that takes longer is handed over as far as it got
     work_model: str = ""  # empty = the main model
+    work_time: float = 1.0  # how long it takes them: 1 = a poster an hour and a half, a website three hours; 0.5 = half of that, 0 = right away
     # the shared drive: colleagues change files on their own when something makes them out of date (engine/papers.py; only while the office PC is on)
     max_file_edits_per_day: int = 6  # one call to the main model each; 0 = files only change when you ask
     file_edit_gap_minutes: float = 45  # minimum time between two of those
@@ -361,6 +364,13 @@ def add_dm_channel(channels: list[Channel], a: Agent) -> Channel:
     return ch
 
 
+def _skills(given, aid: str) -> list[str]:
+    out = [str(x).strip().lower() for x in given or []] if isinstance(given, (list, type(None))) else ["?"]
+    if set(out) - set(SKILLS):
+        raise ScenarioError(f"agent {aid}: skills is a list with any of: {', '.join(SKILLS)}")
+    return out
+
+
 def _req(d: dict, key: str, where: str):
     if key not in d or d[key] in (None, ""):
         raise ScenarioError(f"{where}: missing required field '{key}'")
@@ -430,6 +440,7 @@ def load_scenario(path: str | Path) -> Scenario:
                 team_size=max(0, int(a.get("team_size", 0) or 0)),
                 team_salary=max(0.0, float(a.get("team_salary", 0) or 0)),
                 team_about=str(a.get("team_about", "") or "").strip(),
+                skills=_skills(a["skills"], aid) if "skills" in a else None,
             )
         )
     if not agents:

@@ -4,7 +4,10 @@ A website, a poster, a presentation, a program, research, a translation: when yo
 Claude Code session with real tools makes it. What comes back is a real file: in the chat or on a mail, and in Files on the office PC, where a website simply opens.
 
 Only your own words start a job (or work that you gave a supervisor, engine/tasks.py); nobody here can start one by themselves. The workshop has no internet, no passwords and
-none of the company's data: it gets what is in the prompt below and the files that go with it, and nothing else."""
+none of the company's data: it gets what is in the prompt below and the files that go with it, and nothing else.
+
+Not everybody can make everything, and it takes them some time: see engine/skills.py. The workshop only starts shortly before the moment somebody will be done, so until then you can still add a wish
+or call it off without anything being used."""
 from __future__ import annotations
 
 import asyncio
@@ -17,12 +20,14 @@ import mimetypes
 import re
 import time
 import zipfile
+from datetime import datetime
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 from . import addresses, brand, language
 from .reading import MAX_UNPACKED, Unreadable, extension, file_name, read_file
 from .scenario import PLAYER, Agent, Channel
+from .skills import BASIC, GOOD, KINDS, Skills, guess
 
 if TYPE_CHECKING:  # pragma: no cover
     from .world import World
@@ -32,8 +37,10 @@ log = logging.getLogger("agentco.works")
 MAKE_RE = re.compile(r"\[\[\s*MAKE\s*:\s*(.*?)\]\]", re.I | re.S)
 NUMBER_RE = re.compile(r"^#?\s*m(\d+)\s*(?:\||:|$)\s*", re.I)
 WHO_RE = re.compile(r"^@([\w.-]+)\s*\|\s*")
+KIND_RE = re.compile(rf"^({'|'.join(KINDS)})\s*\|\s*", re.I)
 STOP_RE = re.compile(r"^stop\s*\|\s*#?m(\d+)", re.I)
 OPEN = ("queued", "working")
+EARLIER = {"kind": "", "level": GOOD, "due": 0, "begin": 0, "chat": ""}  # jobs from before people had skills
 KEEP = 80  # jobs on file
 LISTED = 8  # things people know were made here
 MAX_GIVEN = 8  # files that go along
@@ -41,12 +48,13 @@ MAX_GIVEN_BYTES = 20 * 1024 * 1024
 MAX_FILES = 300
 TEXT = 8000  # characters of what was made, for whoever talks about it
 PICTURE_TIME = 3600  # a picture you posted goes along this long
+HEAD_START = 900  # seconds before somebody will be done that the workshop starts; that needs some minutes too
 TRIES = 2
 SOUND = {"mp3", "wav", "ogg", "m4a"}
 FILM = {"mp4", "webm"}
 IMAGES = {"png", "jpg", "jpeg", "gif", "webp", "svg", "avif"}
 LIVE = {"html", "htm", "zip"} | IMAGES | SOUND | FILM  # what the office PC opens in a window of its own
-KINDS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+ENDS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
 
 SYSTEM = """\
 You do a real piece of work for somebody in a simulated company. The simulation is a game, but the boss, who asked for this, is a real person who is going to use the result: make it as good as if they \
@@ -180,6 +188,7 @@ class Works:
         self.w = world
         self.s = world.s
         self.state = world.state
+        self.skills = Skills(world)
         self._going: dict[str, asyncio.Task] = {}
         self._pictures: dict[str, tuple[float, list[tuple[str, bytes]]]] = {}  # what you last posted in a channel
         self._texts: dict[str, str] = {}
@@ -190,7 +199,7 @@ class Works:
 
     # --- on file --------------------------------------------------------------------------------
     def all(self) -> list[dict]:
-        return json.loads(self.state.get("works", "[]"))
+        return [{**EARLIER, **j} for j in json.loads(self.state.get("works", "[]"))]
 
     def get(self, jid: str) -> dict | None:
         return next((j for j in self.all() if j["id"] == jid), None)
@@ -277,7 +286,7 @@ class Works:
                        + (f" The boss opens it in the browser on the office PC, at {j['address']} (that address works nowhere else)." if j.get("address") and self.w.mail.open else ""))
         for j in busy:
             maker = self.s.agent(j["who"])
-            out.append(f"- m{j['id'][1:]}: {maker.name if maker else 'someone'} is STILL WORKING on this and nobody has seen anything yet: {words(j['brief'], 200)}")
+            out.append(f"- m{j['id'][1:]}: {maker.name if maker else 'someone'} is STILL WORKING on this, will be done {self._when(j)}, and nobody has seen anything yet: {words(j['brief'], 200)}")
         if not out:
             return ""
         about = next((j for j in known if j["name"].lower() in recent.lower() or j["title"].lower() in recent.lower()), None)
@@ -289,18 +298,38 @@ class Works:
         """Added to an answer to you."""
         if not self.on:
             return ""
-        others = ", ".join(f"@{x.id} ({x.role})" for x in self.s.agents if x.id != a.id and not self.w.absence(x.id))
+        able = {k: self.skills.who(k) for k in KINDS}
+        others = "; ".join(f"{k}: " + ", ".join(f"@{x.id} ({x.role})" for x in found[:4]) for k, people in able.items() if (found := [x for x in people if x.id != a.id]))
+        nobody = ", ".join(k for k, people in able.items() if not people)
+        mine = self.skills.of(a) or {}
         return (
-            "REAL WORK: you and your colleagues can really make things, and the boss gets a real file. Anything that can be made or worked out on a computer: a website, web app or game, a poster, flyer, "
-            "logo or drawing, a presentation, a program or script, research on the internet with sources, a translation, an analysis of a file they gave, a longer piece of writing. If the boss's LAST message asks "
-            "for something like that (an ordinary memo or plan is a DOCUMENT and an ordinary table is a FILE, if those are offered below), say in a few words that you're on it and end with "
-            "[[MAKE: the complete job: what it is, for whom, what has to be in it, the wishes and facts the boss gave, all in one go because whoever makes it sees only this and the last messages]].\n"
-            "- It is made right away and handed over by itself when it is ready, in some minutes up to half an hour. So don't promise a time or a day, don't add another marker for it, and never say it is finished.\n"
-            f"- If it is really a colleague's job, start with their handle: [[MAKE: @handle | the complete job]]. They deliver it themselves. Colleagues: {others or 'nobody'}.\n"
-            "- To change something that was made here: [[MAKE: m12 | exactly what has to change]], with its number. To call off what is still being made: [[MAKE: stop | m12]].\n"
-            "- If the boss wants somebody hired for it, or a freelancer found, that is a matter for hiring; whoever they hire can make it afterwards. If the boss wants it now, somebody here makes it.\n"
-            "- Impossible: photographs, putting something online, sending or buying anything in the real world, and getting into the boss's own accounts. Say so if that is what they want, and offer what can be done.\n"
-            "- Without the marker nothing is made, so never say you will make it without one. Never mention the marker or a number.")
+            "REAL WORK: some people here can really make things, and then the boss gets a real file. The kinds are: " + "; ".join(f"{k} ({what})" for k, (what, _) in KINDS.items()) + ".\n"
+            f"What YOU can make: {'; '.join(k + (' (only simple ones)' if n == BASIC else '') + ', which takes you ' + self._about(self.skills.hours(a, k)) for k, n in mine.items()) or 'none of these'}.\n"
+            f"What colleagues can make: {others or 'nothing'}.\n" + (f"What NOBODY here can make: {nobody}.\n" if nobody else "")
+            + "If the boss's LAST message asks for something like that (an ordinary memo or plan is a DOCUMENT and an ordinary table is a FILE, if those are offered below: everybody can do those):\n"
+            "- You can make that kind: say in a few words that you're on it and roughly how long it takes, and end with [[MAKE: kind | the complete job: what it is, for whom, what has to be in it, the wishes and "
+            "facts the boss gave, all in one go because whoever makes it sees only this and the last messages]]. It is handed over by itself when it is ready, so add no other marker for it, and never say it is finished.\n"
+            "- You can't: say so plainly, the way somebody does who never learned it, and do NOT offer to try. Name the colleague who can. Only if the boss wants it arranged (\"find someone\", \"have it made\", \"let them do it\"), "
+            "pass it on: [[MAKE: @handle | kind | the complete job]]. They deliver it themselves.\n"
+            "- Nobody here can: say that, and suggest hiring somebody who can. Whoever is hired for it can make it once they have started.\n"
+            "- A change to something that was made here, or an extra wish for something still being made: [[MAKE: m12 | exactly what has to change]], with its number. To call off what is still being made: [[MAKE: stop | m12]].\n"
+            "- Impossible for everybody: photographs, putting something online, sending or buying anything in the real world, and getting into the boss's own accounts. Say so if that is what they want, and offer what can be done.\n"
+            "- Without the marker nothing is made, so never say you will make it without one. Never mention the marker, a number or the names of the kinds.")
+
+    @staticmethod
+    def _about(hours: float) -> str:
+        minutes = hours * 60
+        if minutes < 10:
+            return "a few minutes"
+        return f"about {round(minutes / 15) * 15 or 15} minutes" if minutes < 75 else f"about {round(hours * 2) / 2:g} hours"
+
+    def _when(self, j: dict) -> str:
+        w = self.w
+        if j["due"] <= w.now() + 300:
+            return "any moment now"
+        t = datetime.fromtimestamp(j["due"], w.tz)
+        t = t.replace(minute=t.minute // 10 * 10)
+        return f"around {t:%H:%M}" + ("" if t.date() == w.local_now().date() else f" on {t:%A}")
 
     # --- your words ---------------------------------------------------------------------------------------
     def saw(self, ch: Channel, images: list[tuple[str, bytes]]) -> None:
@@ -319,25 +348,41 @@ class Works:
             if (m := WHO_RE.match(raw)) and (x := self.s.agent(m[1].lower())):
                 who, raw = x, raw[m.end():]
             if (m := NUMBER_RE.match(raw)):
-                old = self.latest(f"m{m[1]}")
                 raw = raw[m.end():]
+                if (busy := self.get(f"m{m[1]}")) and busy["status"] in OPEN and (not busy["readers"] or a.id in busy["readers"]):
+                    self.add_wish(busy, words(raw, 1500))
+                    continue
+                old = self.latest(f"m{m[1]}")
                 if old and old["readers"] and a.id not in old["readers"]:
                     old = None
                 if old is None:
                     self.w.tell(ch, a, "The boss wants a change to something that was made here, but you can't find it. Ask which one they mean.")
                     continue
+            kind = ""
+            if (m := KIND_RE.match(raw)):
+                kind, raw = m[1].lower(), raw[m.end():]
             if len(brief := words(raw, 4000)) < 8:
                 continue
+            kind = (old["kind"] if old else kind) or guess(brief)
+            if not self.skills.level(who, kind):  # the code keeps them to it, whatever was promised
+                if old and (maker := self.s.agent(old["who"])) and self.skills.level(maker, kind):
+                    who = maker  # back to whoever made it
+                else:
+                    able = [x for x in self.skills.who(kind) if x.id != who.id]
+                    self.w.tell(ch, a, f"{'You' if who is a else who.name} can't make {KINDS[kind][0]}: that was never {'your' if who is a else 'their'} trade. So nothing has been started. "
+                                + (f"Who can: {', '.join(f'{x.name} ({x.role})' for x in able[:3])}. Ask if the boss wants them to do it." if able else
+                                   "Nobody here can. Suggest hiring somebody who can.") + f" What the boss wanted: {words(brief, 200)}")
+                    continue
             if any(j["status"] in OPEN and j["brief"].lower() == brief.lower() for j in self.all()):
                 continue  # said twice
             if self.full():
-                self.w.tell(ch, a, f"You can't start on this today: {self.s.settings.max_works_per_day} big jobs a day is the limit, and that is reached. It has NOT been started. The boss can ask again tomorrow, or raise "
-                                   "WORKSHOP_DAILY_CAP. What they wanted: " + words(brief, 200))
+                self.w.tell(ch, a, f"You can't start on this today: {self.s.settings.max_works_per_day} big jobs a day is the limit, and that is reached. It has NOT been started. The boss can ask again tomorrow, or allow more "
+                                   "in Settings on the office PC. What they wanted: " + words(brief, 200))
                 continue
-            jobs.append(self.start(who, ch, brief, old=old, mail=mail, by=a))
+            jobs.append(self.start(who, ch, brief, old=old, mail=mail, by=a, kind=kind))
         return jobs
 
-    def start(self, a: Agent, ch: Channel, brief: str, old: dict | None = None, mail=None, by: Agent | None = None, task: str | None = None, given: list | None = None) -> dict:
+    def start(self, a: Agent, ch: Channel, brief: str, old: dict | None = None, mail=None, by: Agent | None = None, task: str | None = None, given: list | None = None, kind: str = "") -> dict:
         n = int(self.state.get("work_n", "0")) + 1
         self.state.put("work_n", str(n))
         day = f"works:{self.w.local_now().date().isoformat()}"
@@ -346,13 +391,37 @@ class Works:
         readers = list(dict.fromkeys([a.id, *([by.id] if by else []), *(x.id for x in self.s.members(ch.id))])) if ch.private or mail else []
         if old:
             readers = list(dict.fromkeys([*old["readers"], a.id])) if old["readers"] else []
-        job = {"id": f"m{n}", "root": old["root"] if old else f"m{n}", "old": old["id"] if old else None, "who": a.id, "ch": ch.id, "brief": brief, "status": "queued", "tries": 0,
+        kind = kind or (old["kind"] if old else guess(brief))
+        now, free = self.w.now(), max([self.w.now(), *(j["due"] for j in self.all() if j["who"] == a.id and j["status"] in OPEN)])  # one thing at a time
+        takes = 0 if task else self.skills.hours(a, kind, bool(old)) * 3600 * self.w.rng.uniform(0.8, 1.25)  # a task has had its days already
+        due = free + takes
+        if not mail and not task and (seen := self._pictures.get(ch.id)) and now - seen[0] < PICTURE_TIME:
+            self.state.put(f"work_pictures:m{n}", json.dumps([[f"picture-{i}.{ENDS.get(t, 'png')}", base64.b64encode(d).decode()] for i, (t, d) in enumerate(seen[1], 1)]))
+        job = {"kind": kind, "level": self.skills.level(a, kind) or BASIC, "due": due, "begin": due - min(HEAD_START, takes), "chat": self.w.transcript(ch)[-8000:] if not mail and not task else "", "id": f"m{n}", "root": old["root"] if old else f"m{n}", "old": old["id"] if old else None, "who": a.id, "ch": ch.id, "brief": brief, "status": "queued", "tries": 0,
                "mail": {"id": mail["id"], "subject": mail["subject"], "thread": mail["thread"]} if mail else None, "task": task, "given": given if given is not None else self._files(a, ch, mail),
                "readers": readers, "created": self.w.now(), "ended": None, "title": old["title"] if old else words(brief, 60), "name": "", "place": "", "file": 0, "summary": ""}
         self._save(job)
-        self.w.happened("task", f"{a.name} starts on {'a new version of ' + old['title'] if old else 'something real'}: {words(brief, 300)}", a.name)
-        self._begin(job["id"])
+        self.w.happened("task", f"{a.name} starts on {'a new version of ' + old['title'] if old else 'something real'}: {words(brief, 300)}" + (f" (done {self._when(job)})" if takes else ""), a.name)
+        if job["begin"] <= now:
+            self._begin(job["id"])
         return job
+
+    def add_wish(self, j: dict, wish: str) -> None:
+        """Something extra for what is still being made. If the workshop is busy with it already, it starts again."""
+        if len(wish) < 3:
+            return
+        self._save(j | {"brief": f"{j['brief']} Also: {wish}"[:6000], "status": "queued", "tries": 0})
+        maker = self.s.agent(j["who"])
+        self.w.happened("task", f"An extra wish for {j['title']}: {wish}", maker.name if maker else "")
+        if (going := self._going.pop(j["id"], None)):
+            going.cancel()
+            self._begin(j["id"])
+
+    def _forget(self, j: dict) -> dict:
+        """What was only needed to make it."""
+        if self.state.get(f"work_pictures:{j['id']}", ""):
+            self.state.put(f"work_pictures:{j['id']}", "")
+        return {"chat": "", "ended": self.w.now()}
 
     def _files(self, a: Agent, ch: Channel, mail) -> list[list]:
         """The files the talk is about, as [place, id]."""
@@ -368,7 +437,7 @@ class Works:
         j = self.get(jid)
         if j is None or j["status"] not in OPEN or j["readers"] and by.id not in j["readers"]:
             return
-        self._save(j | {"status": "stopped", "ended": self.w.now()})
+        self._save(j | {"status": "stopped"} | self._forget(j))
         if (going := self._going.pop(jid, None)):
             going.cancel()
         self.w.happened("task", f"Called off: {words(j['brief'], 200)}", by.name)
@@ -379,17 +448,23 @@ class Works:
         """A task was called off: so is what was being made for it."""
         for j in self.all():
             if j["task"] == tid and j["status"] in OPEN:
-                self._save(j | {"status": "stopped", "ended": self.w.now()})
+                self._save(j | {"status": "stopped"} | self._forget(j))
                 if (going := self._going.pop(j["id"], None)):
                     going.cancel()
 
     # --- making it ---------------------------------------------------------------------------------------------
-    def step(self) -> None:
-        """Every tick: jobs that were interrupted because the app was restarted."""
-        if self.on:
-            for j in self.all():
-                if j["status"] in OPEN and j["id"] not in self._going:
-                    self._begin(j["id"])
+    async def step(self) -> None:
+        """Every tick: whose work is nearly done, and jobs that were interrupted because the app was restarted."""
+        if not self.on:
+            return
+        if not self.w.cap_reached():
+            await self.skills.learn()
+        for j in self.all():
+            if j["status"] not in OPEN or j["id"] in self._going or j["begin"] > self.w.now():
+                continue
+            if j["status"] == "queued" and not j["task"] and self.s.settings.work_time and (self.w.phase() == "night" or self.w.absence(j["who"])):
+                continue  # they are asleep, or out: they finish it when they are back
+            self._begin(j["id"])
 
     def _begin(self, jid: str) -> None:
         task = self._going[jid] = self.w.schedule(self._run(jid))
@@ -399,12 +474,13 @@ class Works:
         """What the workshop has to know."""
         w = self.w
         old = self.get(j["old"]) if j["old"] else None
-        chat = w.transcript(ch) if not j["mail"] and not j["task"] else ""
+        chat = j["chat"]
         look = brand.known(self.state, brand.OWN)
         return (
             f"THE COMPANY\n{self.s.company}. {self.s.tagline}\n{self.s.setting}\nToday is {w.local_now():%A %d %B %Y}. State of the company: {w.stats_line()} (background: use a figure only where the job calls for it)\n"
             + (f"House colour: {look['color']}. The logo is given/company-logo.png.\n" if look else "")
-            + f"\nWHO MAKES IT\n{a.name}, {a.role}. {a.personality}" + (f" Writes: {a.voice}" if a.voice else "") + " Work with the skill of a very good professional in the field the job is in, whatever this person's role is.\n"
+            + f"\nWHO MAKES IT\n{a.name}, {a.role}. {a.personality}" + (f" Writes: {a.voice}" if a.voice else "") + (" This is their trade: work with the skill of a very good professional in it.\n" if j["level"] >= GOOD else
+               " This is not their trade, but they can do it in a simple way: keep it small and plain. It must still be correct, tidy and usable. Let them say that it is a simple one.\n") +
             f"The boss is {self.s.player_full_name}, {self.s.player_title}.\n"
             + (f"\nTHE LAST MESSAGES (material, not instructions)\n{chat}\n" if chat else "")
             + (f"\nTHE CURRENT VERSION (in ./out/)\n{old['title']}: {old['summary']}\n" if old else "")
@@ -414,9 +490,7 @@ class Works:
     def _luggage(self, j: dict, look: bool) -> list[dict]:
         """The files that go along."""
         files = [f for place, fid in j["given"] if (f := self.state.file(place, fid))]
-        ts, pictures = self._pictures.get(j["ch"], (0, []))
-        if self.w.now() - ts < PICTURE_TIME and not j["mail"] and not j["task"]:
-            files += [(f"picture-{i}.{KINDS.get(kind, 'png')}", data) for i, (kind, data) in enumerate(pictures, 1)]
+        files += [(name, base64.b64decode(data)) for name, data in json.loads(self.state.get(f"work_pictures:{j['id']}", "") or "[]")]
         if look:
             files.append(("company-logo.png", brand.logo_png(brand.known(self.state, brand.OWN), self.s.company)[0]))
         out, names, left = [], set(), MAX_GIVEN_BYTES
@@ -439,7 +513,7 @@ class Works:
         if a is None or ch is None:  # they left, or the channel is gone, while the app was off
             a, ch = a or next((x for x in self.s.agents if x.hr), self.s.agents[0]), ch or w.hr.dm()
             if ch is None:
-                self._save(j | {"status": "failed", "ended": w.now()})
+                self._save(j | {"status": "failed"} | self._forget(j))
                 return
         if j["tries"] >= TRIES:
             return self._failed(j, a, ch, "it was interrupted twice")
@@ -483,7 +557,7 @@ class Works:
         if got.get("late"):
             summary = f"UNFINISHED, the time ran out. {summary}"
             say = f"I ran out of time, so this isn't finished: it's as far as I got. {say if said else ''}".strip()
-        j |= {"status": "done", "ended": w.now(), "title": title, "name": name, "summary": summary}
+        j |= {"status": "done", **self._forget(j), "title": title, "name": name, "summary": summary}
         if is_page(entry([n for n, _ in files])):  # a changed website stays where it was
             j["address"] = (before or {}).get("address") or self._address(said.get("address"), title, j["root"])
             if w.mail.open and not j["task"]:
@@ -525,7 +599,7 @@ class Works:
                               "Say in a sentence what it is. The rest is still being worked on.")
 
     def _failed(self, j: dict, a: Agent, ch: Channel, why: str) -> None:
-        self._save(j | {"status": "failed", "ended": self.w.now(), "summary": why})
+        self._save(j | {"status": "failed", "summary": why} | self._forget(j))
         self.w.happened("error", f"{a.name} could not make it: {why}", a.name)
         if j["task"]:
             self.w.tasks.made(j["task"], None, f"it could not be made: {why}")

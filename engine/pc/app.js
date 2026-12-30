@@ -12,6 +12,7 @@ const APPS = {
   contacts: { name: "Contacts", color: "#a3336b", icon: "M4 4h14v16H4zM8 16v-1a3 3 0 0 1 6 0v1M11 11a2 2 0 1 0 0-4 2 2 0 0 0 0 4M21 7v3M21 13v3" },
   company: { name: "Company", color: "#23744a", icon: "M4 20V10M10 20V4M16 20v-7M22 20H2" },
   commands: { name: "Commands", color: "#7a3fa0", icon: "M10 4L8 20M16 4l-2 16M4 9h16M4 15h16" },
+  settings: { name: "Settings", color: "#3d4f66", icon: "M4 7h9M19 7h1M4 17h1M11 17h9M16 4.500a2.500 2.500 0 1 0 0 5 2.500 2.500 0 0 0 0-5zM8 14.500a2.500 2.500 0 1 0 0 5 2.500 2.500 0 0 0 0-5z" },
   debug: { name: "Debug", color: "#52606f", icon: "M4 5h16v14H4zM7 9l3 3-3 3M12 15h5" },
   viewer: { name: "Document", color: "#8a5a12", icon: "M6 3h9l4 4v14H6zM15 3v4h4M9 12h7M9 16h7", hidden: true },
   setup: { name: "New company", icon: "M4 21V8l8-5 8 5v13M12 11v6M9 14h6", hidden: true },
@@ -38,7 +39,7 @@ still.addEventListener("change", drawMotion);
 let data = null;
 let company = memory.get("company", null);
 let open = memory.get("open", { mail: true, company: true });
-let order = ["chat", "company", "intranet", "calendar", "mail", "employees", "tree", "files", "commands", "debug", "setup", "remove", "away", "write", "viewer"]; // back to front
+let order = ["chat", "company", "intranet", "calendar", "mail", "employees", "tree", "files", "commands", "debug", "settings", "setup", "remove", "away", "write", "viewer"]; // back to front
 let folder = "in";
 let current = null; // the mail being read
 let person = null; // the employee being looked at
@@ -57,6 +58,7 @@ let debugTab = memory.get("debug-tab", "happened");
 let debugFilter = { happened: "all", work: "all", calls: "useful", ...memory.get("debug-filter", {}) };
 let chosen = {}, callText = null; // what you are looking at on each tab, and the full text of an AI call
 let callSearch = "", commandSearch = "";
+let settings = null, settingsTyped = {}; // limits and choices, and what you changed but did not save; only fetched while the window is open
 let setup = null, setupTyped = {}; // the company in the making; only fetched while its window is open
 let deleting = false; // a company is being deleted right now
 let draft = null; // { reply_to, to, subject, body }
@@ -133,10 +135,11 @@ function refresh() { // one at a time; a request during a refresh makes it run o
 async function load() {
   if (deleting) return; // it is gone before the answer comes
   const asked = company;
-  let got, gotDebug = null, gotSetup = null;
+  let got, gotDebug = null, gotSetup = null, gotSettings = null;
   try {
     got = await call("/api/state");
     if (open.debug) gotDebug = await call("/api/debug");
+    if (open.settings && got.settings) gotSettings = await call("/api/settings");
     if (open.setup && got.setup) gotSetup = await call("/api/setup");
   } catch (e) {
     if (e.status === 404 && company) { company = null; memory.set("company", null); again = true; return; } // that company is gone
@@ -154,6 +157,7 @@ async function load() {
   gotAt = performance.now();
   debug = gotDebug;
   setup = gotSetup;
+  if (!savingSettings) settings = gotSettings; // or an answer from just before you saved puts the old values back
   $("login").hidden = true;
   $("desktop").hidden = false;
   draw();
@@ -164,8 +168,9 @@ async function load() {
   lookOut();
 }
 function showLogin() {
-  data = debug = callText = setup = null;
+  data = debug = callText = setup = settings = null;
   setupTyped = {};
+  settingsTyped = {};
   chosen = {};
   draft = null;
   open.write = open.remove = false;
@@ -192,7 +197,7 @@ function shortTime(ts) {
 const longTime = (ts) => `${format(ts, { weekday: "long", day: "numeric", month: "long" })}, ${clock(ts)}`;
 
 // --- windows
-const usable = () => Object.entries(APPS).filter(([id]) => (id !== "chat" || data?.chat) && (id !== "commands" || data?.commands.length) && (!["setup", "remove"].includes(id) || data?.setup)); // there is only a chat with Matrix
+const usable = () => Object.entries(APPS).filter(([id]) => (id !== "chat" || data?.chat) && (id !== "commands" || data?.commands.length) && (id !== "settings" || data?.settings) && (!["setup", "remove"].includes(id) || data?.setup)); // there is only a chat with Matrix
 function setOpen(id, value) {
   const fresh = value && !$("w-" + id), hidden = minimized.has(id);
   open[id] = value;
@@ -205,7 +210,7 @@ function setOpen(id, value) {
   const win = $("w-" + id);
   if (win && (fresh || hidden)) pop(win, id);
   if (win && fresh && !["write", "remove", "viewer"].includes(id)) splash(win, id);
-  if ((id === "debug" || id === "setup") && value && data) attempt(refresh);
+  if ((id === "debug" || id === "setup" || id === "settings") && value && data) attempt(refresh);
 }
 function front(id) {
   order = [...order.filter((x) => x !== id), id];
@@ -368,11 +373,11 @@ function draw() {
   }
   if (open.viewer && viewing?.key !== data.key) { open.viewer = false; viewing = null; } // a file of another company
   for (const id of Object.keys(APPS)) {
-    if ((id === "chat" && !data.chat) || (id === "commands" && !data.commands.length) || (["setup", "remove"].includes(id) && !data.setup)) continue;
+    if ((id === "chat" && !data.chat) || (id === "commands" && !data.commands.length) || (id === "settings" && !data.settings) || (["setup", "remove"].includes(id) && !data.setup)) continue;
     if (!open[id]) { $("w-" + id)?.remove(); delete drawn[id]; delete drawn[id + "-read"]; continue; }
     if (!$("w-" + id)) { $("windows").append(makeWindow(id)); front(order.at(-1)); }
     const body = $("w-" + id).querySelector(".content");
-    ({ chat: drawChat, mail: drawMail, employees: drawEmployees, tree: drawTree, company: drawCompany, contacts: drawContacts, calendar: drawCalendar, files: drawFiles, commands: drawCommands, debug: drawDebug, setup: drawSetup, remove: drawRemove, write: drawWrite, away: drawAway, viewer: drawViewer, intranet: drawIntranet })[id](body);
+    ({ chat: drawChat, mail: drawMail, employees: drawEmployees, tree: drawTree, company: drawCompany, contacts: drawContacts, calendar: drawCalendar, files: drawFiles, commands: drawCommands, debug: drawDebug, settings: drawSettings, setup: drawSetup, remove: drawRemove, write: drawWrite, away: drawAway, viewer: drawViewer, intranet: drawIntranet })[id](body);
   }
   if (open.mail) $("w-mail").querySelector("h2").textContent = unread ? `Mail, ${unread} unread` : "Mail";
   if (changed("tasks", [open, data.chat, data.commands.length, !!data.setup])) {
@@ -423,7 +428,8 @@ function goToCompany(key) {
   memory.set("company", key);
   current = null;
   person = branch = null;
-  debug = callText = null;
+  debug = callText = settings = null;
+  settingsTyped = {};
   chosen = {};
   draft = null;
   open.write = false;
@@ -976,6 +982,7 @@ function profile(p) {
     ["Reports to", p.manager],
     ["Direct reports", p.reports?.join(", ")],
     ["Team", p.team ? `${p.team} ${p.team === 1 ? "person" : "people"}. ${p.team_about}` : ""],
+    ["Can make", p.skills],
     ["Salary", p.salary && `${number(p.salary)} a year`],
     ["Here since", p.hired && date(p.hired)],
     ["Last raise", "raised" in p && (p.raised ? date(p.raised) : "None yet")],
@@ -1849,6 +1856,96 @@ async function setAway(change) {
   }
   setOpen("away", false);
   toast(change.on ? "Your away message is set." : "Your away message is off.");
+  attempt(refresh);
+}
+
+// --- settings: what you change is only sent when you press Save, and counts at once
+let savingSettings = false;
+const settingChanged = (o) => o.name in settingsTyped && JSON.stringify(settingsTyped[o.name]) !== JSON.stringify(o.value);
+const allSettings = () => (settings ? settings.groups.flatMap((g) => g.options) : []);
+function markSettings() { // the bar at the bottom, and which ones can go back
+  const n = allSettings().filter(settingChanged).length;
+  $("settings-count").textContent = n ? `${n} ${n === 1 ? "change" : "changes"} not saved` : "Everything is saved";
+  $("settings-save").disabled = $("settings-undo").disabled = !n || savingSettings;
+}
+function settingField(o) {
+  const id = "set-" + o.name, value = o.name in settingsTyped ? settingsTyped[o.name] : o.value;
+  const type = (v) => { settingsTyped[o.name] = v; $("settings-error").textContent = ""; markSettings(); };
+  const about = o.hint || o.note || o.changed ? id + "-hint" : null;
+  let input;
+  if (o.kind === "switch") {
+    input = el("input", { id, type: "checkbox", role: "switch", "aria-describedby": about, onchange: () => type(input.checked) });
+    input.checked = value;
+  } else if (o.kind === "choice") {
+    input = el("select", { id, "aria-describedby": about, onchange: () => type(o.choices[input.selectedIndex][0]) }, ...o.choices.map(([, name]) => el("option", {}, name)));
+    input.selectedIndex = o.choices.findIndex(([v]) => v === value);
+  } else if (o.kind === "hours") {
+    const [from, to] = ["Start", "End"].map((name, i) => {
+      const time = el("input", { id: i ? id + "-end" : id, type: "time", "aria-label": `${o.label}: ${name}`, "aria-describedby": about, oninput: () => type([from.value, to.value]) });
+      time.value = value[i];
+      return time;
+    });
+    input = el("div", { class: "span" }, from, "to", to);
+  } else if (o.kind === "lines") {
+    input = el("textarea", { id, rows: 3, spellcheck: "false", "aria-describedby": about, oninput: () => type(input.value) });
+    input.value = value;
+  } else {
+    const count = o.kind !== "text";
+    input = el("input", { id, "aria-describedby": about, ...(count ? { type: "number", min: o.low, max: o.high, step: o.kind === "whole" ? 1 : "any" } : { maxlength: o.high, spellcheck: "false" }),
+      oninput: () => type(count ? (input.value === "" ? "" : Number(input.value)) : input.value) });
+    input.value = value;
+  }
+  const plain = (v) => (o.kind === "switch" ? (v ? "on" : "off") : o.kind === "choice" ? o.choices.find(([x]) => x === v)?.[1] : o.kind === "hours" ? v.join(" to ") : o.kind === "lines" ? (v ? v.split("\n").length + " lines" : "none") : v === "" ? "empty" : String(v));
+  return el("div", { class: `setting for-${o.kind}` },
+    el("div", {}, el("label", { for: id }, o.label),
+      about && el("p", { class: "hint", id: about }, [o.hint, o.note].filter(Boolean).join(" "), (o.hint || o.note) && o.changed && " ",
+        o.changed && el("button", { type: "button", class: "link", "aria-label": `${o.label}: back to ${plain(o.usual)}`, onclick: () => { settingsTyped[o.name] = o.usual; redrawSettings(id); } }, `Back to ${plain(o.usual)}`))),
+    input);
+}
+function redrawSettings(focus) {
+  delete drawn.settings;
+  draw();
+  if (focus) $(focus)?.focus();
+}
+function drawSettings(body) {
+  if (!settings) { if (changed("settings", null)) body.replaceChildren(el("p", { class: "empty" }, "One moment...")); return; }
+  if (changed("settings", [data.key, data.companies.length, settings.groups])) {
+    const scroll = body.querySelector(".settings")?.scrollTop || 0, focused = document.activeElement?.id, error = $("settings-error")?.textContent || "";
+    body.replaceChildren(el("form", { class: "settings-form", novalidate: "", onsubmit: (event) => { event.preventDefault(); saveSettings(); } },
+      el("div", { class: "settings" },
+        el("p", { class: "hint", id: "settings-used" }),
+        ...settings.groups.map((g) => el("fieldset", {}, el("legend", {}, g.name), g.shared && data.companies.length > 1 && el("p", { class: "hint" }, "For all your companies together."), ...g.options.map(settingField))),
+        el("p", { class: "hint" }, "Tokens, passwords and the kind of chat are not here: those stay in the .env file.")),
+      el("div", { class: "savebar" }, el("p", { class: "error", id: "settings-error", role: "alert" }, error), el("span", { class: "hint", id: "settings-count" }),
+        el("button", { type: "button", class: "plain", id: "settings-undo", onclick: () => { settingsTyped = {}; redrawSettings(); } }, "Undo"),
+        el("button", { class: "primary", id: "settings-save" }, "Save"))));
+    body.querySelector(".settings").scrollTop = scroll;
+    if (focused?.startsWith("set-")) $(focused)?.focus();
+    markSettings();
+  }
+  const u = settings.used;
+  $("settings-used").textContent = `Today: ${number(u.messages)} of ${number(u.message_cap)} messages and ${number(u.calls)} of ${number(u.call_cap)} calls to Claude.`;
+}
+async function saveSettings() {
+  const changes = Object.fromEntries(allSettings().filter(settingChanged).map((o) => [o.name, settingsTyped[o.name]]));
+  if (!Object.keys(changes).length || savingSettings) return;
+  const asked = data.key;
+  savingSettings = true;
+  markSettings();
+  try {
+    const got = await call("/api/settings", { changes });
+    if (data?.key !== asked) return; // you went to another company in the meantime
+    settings = got;
+    for (const [name, value] of Object.entries(changes)) if (JSON.stringify(settingsTyped[name]) === JSON.stringify(value)) delete settingsTyped[name]; // not what you typed since
+    toast("Saved. It counts from now on.");
+  } catch (e) {
+    if ($("settings-error")) $("settings-error").textContent = e.message;
+    return;
+  } finally {
+    savingSettings = false;
+    if ($("settings-count")) markSettings();
+  }
+  redrawSettings();
   attempt(refresh);
 }
 

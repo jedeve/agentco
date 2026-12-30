@@ -57,6 +57,8 @@ from .works import MAKE_RE, Works
 log = logging.getLogger("agentco.world")
 TOO_LONG = "That file is too long for me to write out again in full. Tell me which part should change and I'll do that part."  # also in language.LABELS
 ON_DRIVE = "I've updated {name} on the shared drive."  # also in language.LABELS
+LEFT_OUT = "That file can't have the pay and reviews you asked for, because not everybody who gets it may know them. Ask me in private."  # also in language.LABELS
+OWN_COPY = "Not everybody who gets that file may know the pay and reviews you asked for, so I've sent you a separate mail with your own copy: {name}."  # also in language.LABELS
 REVISE_TOKENS = 8000  # a new version of a file is written out in full
 DOC_WHOLE = "\nFor a new version the limits on the length and the number of sections above don't count: use as many as the file has."
 SHEET_WHOLE = ("\nFor a new version the limits on tables, columns and rows above don't count: every sheet of the file is a table with the same name, columns and rows. "
@@ -210,31 +212,7 @@ class World:
         self._silence: tuple[float, float] | None = None  # (last message, when somebody breaks the silence after it)
         self._quirk_gap: dict[str, int] = {}
         self._last_quirk: dict[str, str] = {}
-        try:
-            self.tz = ZoneInfo(scenario.settings.timezone or os.getenv("TZ") or "UTC")
-        except ZoneInfoNotFoundError:
-            log.warning("Unknown timezone, using UTC")
-            self.tz = ZoneInfo("UTC")
-        self.holidays = None
-        self.country = ""
-        if scenario.settings.holidays_enabled:
-            self.country = scenario.settings.country or country_for_timezone(getattr(self.tz, "key", "UTC")) or ""
-            if not self.country:
-                log.warning("No country known (timezone %s): set COUNTRY in .env so public holidays are followed.", getattr(self.tz, "key", "UTC"))
-            else:
-                try:
-                    import holidays as holidays_lib
-
-                    for kw in ({"language": "en_US"}, {}):
-                        try:
-                            self.holidays = holidays_lib.country_holidays(self.country, **kw)
-                            break
-                        except Exception:
-                            continue
-                except ImportError:
-                    pass
-                if self.holidays is None:
-                    log.warning("No holiday calendar for country '%s'", self.country)
+        self.set_place()
         self.state.init_stats(scenario.stats)
         self.hr = HRDesk(self)
         self.social = Social(self)
@@ -262,6 +240,34 @@ class World:
         self.chans.sync()  # channels added in earlier runs
         self.chans.restore_dms([a for a in self.s.agents if (r := self.state.person(a.id)) and r["spec"]])
         self.teams.adopt()
+
+    def set_place(self) -> None:
+        """The time zone and the public holidays; again when you change them in the settings."""
+        try:
+            self.tz = ZoneInfo(self.s.settings.timezone or os.getenv("TZ") or "UTC")
+        except ZoneInfoNotFoundError:
+            log.warning("Unknown timezone, using UTC")
+            self.tz = ZoneInfo("UTC")
+        self.holidays = None
+        self.country = ""
+        if self.s.settings.holidays_enabled:
+            self.country = self.s.settings.country or country_for_timezone(getattr(self.tz, "key", "UTC")) or ""
+            if not self.country:
+                log.warning("No country known (timezone %s): set COUNTRY in .env so public holidays are followed.", getattr(self.tz, "key", "UTC"))
+            else:
+                try:
+                    import holidays as holidays_lib
+
+                    for kw in ({"language": "en_US"}, {}):
+                        try:
+                            self.holidays = holidays_lib.country_holidays(self.country, **kw)
+                            break
+                        except Exception:
+                            continue
+                except ImportError:
+                    pass
+                if self.holidays is None:
+                    log.warning("No holiday calendar for country '%s'", self.country)
 
     @staticmethod
     def _threaded(fn):
@@ -354,7 +360,7 @@ class World:
         if self.paused:
             return "The company is paused. Use /resume first."
         if self.cap_reached():
-            return "Today's limit is reached, so everyone is quiet until midnight. Raise DAILY_MESSAGE_CAP or DAILY_CALL_CAP to allow more."
+            return "Today's limit is reached, so everyone is quiet until midnight. You can allow more in Settings on the office PC, or with DAILY_MESSAGE_CAP and DAILY_CALL_CAP in .env."
         return ""
 
     # --- the real world: holidays and people being out ------------------
@@ -1283,6 +1289,8 @@ class World:
         model = st.chatter_model if mode in CHATTER_MODEL_MODES else st.main_model
         tokens = max(st.max_tokens, 900) if mode in BOSS_MODES else st.max_tokens
         target = self.reactions.target(ch, a) if mode in REACT_MODES else None
+        if mode in BOSS_MODES and self.works.on:
+            await self.works.skills.learn()
         try:
             prompt = self.user_prompt(a, ch, mode, subject, addressee)
             raw = await self.complete(model, self.system_prompt(a, ch, mode), prompt, tokens, what=mode_name(mode), who=a.name, place=f"#{ch.label}")
@@ -1703,7 +1711,10 @@ class World:
 
     async def chatter_tick(self) -> bool:
         """One scheduler step. Returns True if something happened."""
-        if self.paused or self.cap_reached():
+        if self.paused:
+            return False
+        await self.works.step()  # what you asked for is still finished when the rest is quiet for today
+        if self.cap_reached():
             return False
         st = self.s.settings
         phase = self.phase()
@@ -1712,7 +1723,6 @@ class World:
         self.mail.step()
         self.private.check()
         self.upkeep.step()
-        self.works.step()
         if phase != "night" and await self._untold_step():
             return True
         if phase == "work":
@@ -2296,32 +2306,57 @@ class World:
         if old:
             await self._change_file(a, ch, old, request, where)
             return
-        if (made := await self.make_sheet(a, request, private=self.only_boss(a, ch, where))) is None:
+        if (made := await self.make_sheet(a, request, others=self.also_get(a, ch, where))) is None:
             await self._file_failed(a, ch, "Hm, the file didn't come out right. Ask me again in a bit?")
+            return
+        if isinstance(made, str):
+            await self._file_failed(a, ch, await self.own_copy(a, ch, request, "sheet"))
             return
         data, filename, blob = made
         await self._hand_over(a, ch, where, data["title"], filename, blob, f"(shared the file {filename})")
 
-    async def revise(self, a: Agent, ch: Channel, old, request: str) -> str | tuple[dict, str, bytes]:
-        """Change a file on the shared drive. (content, file name, file), or what went wrong, in words for the boss (one of language.LABELS)."""
+    async def revise(self, a: Agent, ch: Channel, old, request: str, also: list[str] | None = ()) -> str | tuple[dict, str, bytes]:
+        """Change a file on the shared drive. (content, file name, file), or what went wrong, in words for the boss (one of language.LABELS).
+        `also`: who gets it now, besides those who have it; None = anybody."""
         async with self.papers.lock(old["root"]):
             old = self.papers.latest(old["id"])  # somebody may have changed it while we waited
             if self.papers.too_long(old):
                 return TOO_LONG
             sheet = self.papers.is_sheet(old)
-            private = not old["shared"] and set(self.papers.readers(old)) <= {a.id}
-            made = await (self.make_sheet(a, request, old, private) if sheet else self.make_doc(a, ch, request, "doc", old, private))
+            others = None if old["shared"] or also is None else [i for i in {*self.papers.readers(old), *also} if i != a.id]
+            made = await (self.make_sheet(a, request, old, others) if sheet else self.make_doc(a, ch, request, "doc", old, others))
             if made is None:
                 return "Hm, the file didn't come out right. Ask me again in a bit?" if sheet else "Hm, the document didn't come out right. Ask me again in a bit?"
+            if isinstance(made, str):
+                return made
             data, filename, blob = made
             fid = self.state.add_file(self.now(), a.id, a.name, data["title"], filename, blob)
             self.papers.made(a, data["title"], filename, blob, [], old=old, file=fid)
         self.happened("task", f"{a.name} changed the file {filename}: {request[:300]}", a.name)
         return made
 
+    async def own_copy(self, a: Agent, ch: Channel, request: str, kind: str, old=None) -> str:
+        """The boss asked for pay or reviews that not everybody who gets the file may know (LEFT_OUT): they get one of their own by mail, and that other file stays as it is.
+        What to tell them, in the company's language."""
+        t = await language.labels(self)
+        if not self.mail.open:
+            return t(LEFT_OUT)
+        old = self.papers.latest(old["id"]) if old else None
+        made = await (self.make_sheet(a, request, old, []) if kind == "sheet" else self.make_doc(a, ch, request, kind, old, []))
+        if made is None or isinstance(made, str):
+            return t("Hm, the file didn't come out right. Ask me again in a bit?")
+        data, filename, blob = made
+        if old:  # a name of its own, or nobody could tell the two apart
+            stem, ext = filename.rsplit(".", 1)
+            filename = f"{stem.removesuffix('-private')}-private.{ext}"
+        self.papers.made(a, data["title"], filename, blob, [], self.mail.document(a, data["title"], filename, blob))
+        return t(OWN_COPY, name=filename)
+
     async def _change_file(self, a: Agent, ch: Channel, old, request: str, where: str) -> None:
         """The boss asked for a change. They open the file on the shared drive, and only get it sent if they want that (or if there is no office PC to open it on)."""
-        got = await self.revise(a, ch, old, request)
+        got = await self.revise(a, ch, old, request, self.also_get(a, ch, where) if where in ("chat", "both") else ())
+        if got == LEFT_OUT:
+            got = await self.own_copy(a, ch, request, "sheet" if self.papers.is_sheet(old) else "doc", old)
         if isinstance(got, str):
             await self._file_failed(a, ch, got)
             return
@@ -2358,7 +2393,7 @@ class World:
             self.state.add_message(ch.id, a.id, a.name, a.role, f"(updated the shared file {got[1]}: {' '.join(request.split())[:200]})", True, ts=self.now())
 
     async def _file_failed(self, a: Agent, ch: Channel, text: str) -> None:
-        note = (await language.labels(self))(text)
+        note = (await language.labels(self))(text) if text in language.LABELS else text
         await self.say(ch.id, a, note)
         self.state.add_message(ch.id, a.id, a.name, a.role, note, True, ts=self.now())
 
@@ -2376,22 +2411,25 @@ class World:
             note = f"(mailed the boss {filename})"
         self.state.add_message(ch.id, a.id, a.name, a.role, note, True, ts=self.now())
 
-    def only_boss(self, a: Agent, ch: Channel, where: str = "chat") -> bool:
-        """Will nobody but the boss (and whoever makes it) get this file?"""
-        return where == "mail" or ch.private and all(x.id == a.id for x in self.s.members(ch.id))
+    def also_get(self, a: Agent, ch: Channel, where: str = "chat") -> list[str] | None:
+        """Who gets this file apart from the boss and whoever makes it. None: it is posted in public."""
+        return [] if where == "mail" else [x.id for x in self.s.members(ch.id) if x.id != a.id] if ch.private else None
 
     def _own_look(self, given) -> dict | None:
         """The company's logo and colour: what it has, or what was chosen just now."""
         return brand.known(self.state, brand.OWN) or (brand.keep(self.state, brand.OWN, given, self.s.company) if given else None)
 
-    async def make_sheet(self, a: Agent, request: str, old=None, private: bool = False) -> tuple[dict, str, bytes] | None:
-        """(content, file name, file), or None if the model's answer was no good. `old`: the file this is a new version of. `private`: only the boss gets it."""
-        data, look, records = None, None, Records(self, a, private)
+    async def make_sheet(self, a: Agent, request: str, old=None, others: list[str] | None = None) -> tuple[dict, str, bytes] | str | None:
+        """(content, file name, file), or None if the model's answer was no good. `old`: the file this is a new version of. `others`: who gets it apart from the boss (engine/records.py).
+        LEFT_OUT: the boss asked for pay or reviews that not everybody who gets this file may know."""
+        data, look, records = None, None, Records(self, a, others)
         try:
             raw = await self.complete(self.s.settings.main_model, self.SHEET_SYSTEM, self.sheet_prompt(a, request, records) + (self.papers.revise_prompt(old) + SHEET_WHOLE if old else ""), REVISE_TOKENS if old else 3000, what="Makes a spreadsheet", who=a.name)
             start, end = raw.find("{"), raw.rfind("}")
             if start != -1 and end > start:
                 got = json.loads(raw[start : end + 1])
+                if records.hidden and got.get("left_out") is True:
+                    return LEFT_OUT
                 data = sanitize_sheet(got, set(self.state.stats()), bool(old), records)
                 look = got.get("brand") if data else None
         except Exception:
@@ -2481,18 +2519,22 @@ class World:
         if old:
             await self._change_file(a, ch, old, request, where)
             return
-        if (made := await self.make_doc(a, ch, request, kind, private=self.only_boss(a, ch, where))) is None:
+        if (made := await self.make_doc(a, ch, request, kind, others=self.also_get(a, ch, where))) is None:
             if asked:  # a document nobody asked for just never shows up
                 await self._file_failed(a, ch, "Hm, the document didn't come out right. Ask me again in a bit?")
+            return
+        if isinstance(made, str):
+            if asked:
+                await self._file_failed(a, ch, await self.own_copy(a, ch, request, kind))
             return
         data, filename, blob = made
         await self._hand_over(a, ch, where, data["title"], filename, blob, f"(shared the document {filename}: {data['title']})", data if kind == "external" else None)
         self.remember_doc(a, data, kind)
 
-    async def make_doc(self, a: Agent, ch: Channel, request: str, kind: str, old=None, private: bool = False) -> tuple[dict, str, bytes] | None:
-        """(content, file name, file), or None if the model's answer was no good. `old`: the file this is a new version of."""
+    async def make_doc(self, a: Agent, ch: Channel, request: str, kind: str, old=None, others: list[str] | None = None) -> tuple[dict, str, bytes] | str | None:
+        """(content, file name, file), or None if the model's answer was no good. `old`: the file this is a new version of. LEFT_OUT: as with make_sheet."""
         external = kind == "external"
-        data, look, records = None, None, Records(self, a, private) if kind != "external" else None
+        data, look, records = None, None, Records(self, a, others) if kind != "external" else None
         try:
             system, prompt, clean = (
                 (self.EXTERNAL_SYSTEM, self.external_prompt(a, ch, request), sanitize_external) if external
@@ -2502,6 +2544,8 @@ class World:
             start, end = raw.find("{"), raw.rfind("}")
             if start != -1 and end > start:
                 got = json.loads(raw[start : end + 1])
+                if records and records.hidden and got.get("left_out") is True:
+                    return LEFT_OUT
                 data = clean(got)
                 look = got.get("brand") if data else None
         except Exception:

@@ -75,7 +75,7 @@ them all, each in its own Discord category with its own people, memories, money 
 - The channel you are in decides which company you talk to, for messages and for slash commands. `/pause` and `/resume` have an
   `everywhere` option.
 - They share one daily limit (`DAILY_MESSAGE_CAP`, `DAILY_CALL_CAP`), and unprompted chatter slows down with the number of
-  companies, so a second one doesn't double your usage. Raise the limit if it gets too quiet.
+  companies, so a second one doesn't double your usage. Raise the limit in [Settings](#settings) if it gets too quiet.
 - Company names must differ, because the category is found by name. `make reset` needs `S=<company>`.
 
 ## The office PC
@@ -114,6 +114,7 @@ is the boss: they can answer mail and so decide on proposals.
 - **Contacts:** the people from outside who have been in touch, what you agreed with them, and what was in the news about you. See [People from outside](#people-from-outside).
 - **Commands** (only with `CHAT=matrix`): every command you can type in the chat, by subject, with what it does and an example with your own people in it. Search for one, and
   press *Copy* to paste the example in the chat (without the number, if it needs one: fill in your own). `!help` gives the same list there, without the examples.
+- **Settings:** the limits, your name, the office hours, how busy the chat is and more, without editing files. See [Settings](#settings).
 - **Debug:** what goes on behind the scenes, on three tabs. It contains spoilers, such as storylines and what people really think.
   - *What happened:* one line in plain words for everything that goes on in the background, newest first: work, team decisions, private talks, hiring, people, projects,
     meetings, promises, stories, money, and problems with the AI. Choose a kind at the top right, or search a name. Click a line for all of it, such as the whole conversation. It starts
@@ -150,6 +151,19 @@ is the boss: they can answer mail and so decide on proposals.
 - **Effects:** a welcome screen, loading splashes and window animations. Switch them off in the start menu; they are off by default if your device asks for less motion.
 - The start button (the rocket) has dark mode, pause and resume, log out, your other companies if you run several, *Start a new company* and *Delete this company*.
 
+### Settings
+
+*Settings* on the office PC changes most of what is in `.env` and under `settings:` in a `scenario.yaml`. Press *Save* and it counts from then on, without a restart.
+
+- **What is in it:** daily limits (with today's count), time zone and holidays, your name and title, office hours, how busy the chat is, mail and people from outside, work and big
+  jobs, sick days and days off, life at the office, news feeds and the Claude models.
+- **For whom:** *Limits* and *Place and time* are for all your companies together. The rest is for the company you are looking at.
+- **It goes before the files.** What you change is kept in `data/settings.json`; your `.env` and `scenario.yaml` are not touched. A changed setting has a *Back to ...* link, which makes it
+  follow the files again. So if you edit a file and nothing happens, look here first.
+- **Not in it:** tokens, passwords, addresses and the kind of chat, which stay in `.env`, and the people, channels and projects, which stay in `scenario.yaml` (or change while you play, through HR).
+- **Agreements with HR** (see [Company policies](#company-policies)) are in it too: working hours, flexible hours, how often there are meetings, how lively the chat is and the house rules. The last
+  word counts. What you agree with HR changes what you see here, and what you change here replaces what you agreed. Your people keep to it, but nobody announces it.
+
 ### A new company from the office PC
 
 Start button > *Start a new company*. It asks what `make setup` asks, shows the proposal, and changes it until you like it. *Start this company*
@@ -181,7 +195,7 @@ applies at once; if you are still thinking aloud, they talk it through with you 
 - *"Fewer meetings"*, *"a bit more chatter"* (more chatter also means more AI calls).
 - Anything else becomes a standing rule that everyone is told: *"no work talk at lunch"*. A rule changes how people talk, not how the app works.
 
-Ask them to drop a policy to undo it. On Matrix, `!policy` lists what is in force.
+Ask them to drop a policy to undo it, or change it in [Settings](#settings) on the office PC. On Matrix, `!policy` lists what is in force.
 
 On Matrix and Discord alike, the app posts no notices of its own about the company: what you need to know comes from a person, in chat or
 by mail. With the office PC on, meeting notes, reviews and applicants arrive in your mail there. The exceptions are answers to typed commands, and a warning when the
@@ -334,13 +348,19 @@ Files are not sent back and forth in versions. A file is there once, in *Files* 
 Whatever you would normally ask Claude for, you can ask somebody here, and you get a real file: a website, web app or game, a poster, flyer or logo, a presentation, a program, research with sources, a
 translation, an analysis of a file you give them.
 
-- **Just ask**, in the chat or by mail: "@priya make a poster for the launch in May", "can someone build us a company website?". Whoever takes it on may pass it to the colleague it suits. They hand it over
-  by themselves when it is ready, usually after some minutes and at most `work_minutes` (30). One job is made at a time; others wait their turn.
+- **Just ask**, in the chat or by mail: "make a poster for the open day", "find someone who can build us a website". What you get is handed over by itself when it is ready.
+- **Everybody has their own skills:** websites, design, presentations, programs, data, research, writing and translations. They follow from somebody's job and personality: an engineer can't make a website, and somebody in PR
+  designs posters only if that suits who they are. Somebody who can't, says so and names a colleague who can; if nobody can, hire somebody. Some can only do something in a simple way. You see it under *Can make* in the
+  Employees window. Everybody can write an ordinary memo or make a table. Claude judges it once for each person, and again when they get another job; `skills: [website, design]` for a person in `scenario.yaml` goes before that
+  (`skills: []` = none).
+- **It takes time:** about three hours for a website, two and a half for a program, one and a half for a poster or research, and an hour or so for the rest; a change takes about a third of that, and somebody who can only do it
+  simply takes half as long again. People do one thing at a time, and don't finish anything at night or while they are out. Until shortly before the end you can add a wish or call it off. Ask how far they are, and they know
+  when they'll be done. Longer, shorter or no time at all: *How long people take for a big job* in Settings, or `work_time`.
 - **Files and pictures** you were just talking about go along: "translate this", "use this photo on the poster".
 - **Open it on the office PC**, in *Files*: a drawing opens in a window, and a website in the browser (*Internet*) on an address of its own. In the chat you get the file, with a picture of it when there is something to see. A website of several files is a zip.
 - **Changes:** "make the title bigger" continues from what is there. "Never mind the poster" calls it off.
 - **Through a supervisor:** when you give a supervisor something bigger ([Work goes down the line](#work-goes-down-the-line)), up to two of the tasks can end in a real file. Such a task is only finished when the file is there.
-- **Hiring a web developer** works as it always did, vacancy and all, and afterwards you can give them the website. You don't have to: anybody here can make it.
+- **Hiring a web developer** works as it always did, vacancy and all. Once they have started, they can make the website.
 - **Not possible:** photographs, putting something online, sending or buying anything in the real world, and getting into your own accounts (your mail, Drive, GitHub).
 
 How it works: characters themselves still can't do anything but write. The job goes to the **workshop**, a container of its own (`workshop/`) where a full Claude Code session makes it. Only your own words start a job.
@@ -348,7 +368,7 @@ The workshop has no internet (Claude can search the web, but nothing can be down
 with it. Its only neighbour is the **gate**, which passes on calls to Claude and adds the token, so the workshop never has it. A finished website runs in a sandbox: it can't see the office PC or reach the internet.
 Docker does let a container talk to the machine it runs on, so a service on that machine that listens on all addresses and has no password could be reached from the workshop.
 
-**It uses much more of your Claude limit than chat**, which is why there are at most `max_works_per_day` (6) jobs a day; set `WORKSHOP_DAILY_CAP` in `.env` to change that. `WORKSHOP_MODEL` chooses the model. The first
+**It uses much more of your Claude limit than chat**, which is why there are at most `max_works_per_day` (6) jobs a day; change that in [Settings](#settings), or with `WORKSHOP_DAILY_CAP` in `.env`. The model for it can be chosen there too (`WORKSHOP_MODEL`). The first
 start takes longer, because the workshop is a big image (it has a browser and office tools). To go without: `works_enabled: false` under `settings:`, or remove `gate`, `workshop` and `WORKSHOP_URL` from `docker-compose.yml`.
 
 ## What makes it feel alive
@@ -454,7 +474,8 @@ start takes longer, because the workshop is a big image (it has a browser and of
   real `.xlsx` a bit later. It opens on what you asked for, with the company's logo; totals are formulas. What the company has on file (employees, projects, work, days off, deals, the
   figures and their history) is filled in by **code**; the model only chooses the columns, the order and which rows. Other tables it writes itself, and those say so when their numbers are
   estimates. Dividing a real figure, such as a budget, goes by percentages that code applies, so it always adds up exactly.
-  Pay and reviews only come from HR, or from a manager about their own people, and only in a private chat or by mail to you alone. Turn off with `sheets_enabled: false`.
+  Pay and reviews only come from HR, or from a supervisor about the people below them, and a file only has them if everybody who gets it may know them. If not, you get a
+  copy of your own in a separate mail. Turn off with `sheets_enabled: false`.
 - **Documents.** Ask for a memo, report, plan or brief ("@vera send me that launch checklist you mentioned") and that character replies,
   then sends a real Word file (`.docx`) a few seconds later, written from the conversation and what they know, on the company's own letterhead. They may also
   attach one on their own when they are talking about something they have prepared: rarely (`doc_offer_chance`, default 5% of unprompted
@@ -479,7 +500,7 @@ start takes longer, because the workshop is a big image (it has a browser and of
   `OWNER_ID`). In their DM (or a channel with `private: true`, visible only to you and the bot) people whisper
   gossip, worries and warnings. Reply there and the whisperer answers.
 
-Tuning knobs live under `settings:` in the yaml (`quirk_chance`, `busy_chance`, `ping_chance`,
+Most of this can be tuned in [Settings](#settings) on the office PC. All knobs live under `settings:` in the yaml (`quirk_chance`, `busy_chance`, `ping_chance`,
 `whisper_chance`, `storyline_chance`, `memory_enabled`, `time_of_day`...).
 
 ## People from outside
@@ -677,7 +698,7 @@ open proposals):
 
 Hires, firings, promotions and raises are saved in the database, so a restart keeps them (the yaml is only the starting
 roster; `--reset` starts over). HR knows the exact roster,
-pay and reviews and may only discuss them with you; everyone knows their own pay. Settings: `payroll_stat`,
+pay and reviews and may only discuss them with you; everyone knows their own pay, and supervisors that of the people below them. Settings: `payroll_stat`,
 `morale_stat`, `hr_chance`, `hr_gap_minutes`, `review_interval_days`, `raise_interval_days`, `max_staff`,
 `max_pending`, `severance_months`. A company without an `hr: true` person has none of this, except [days off](#days-off).
 

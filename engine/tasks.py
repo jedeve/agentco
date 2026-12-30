@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 from .projects import _json, _line, _num
 from .scenario import PLAYER, Agent, Channel
+from .skills import KINDS, guess
 
 if TYPE_CHECKING:  # pragma: no cover
     from .world import World
@@ -317,7 +318,8 @@ class Tasks:
         w = self.w
         return "\n".join(
             f"- {p.id}: {p.name}, {p.role}. {p.personality} Work so far: {self.record(p)}." + (f" OUT until {self.day(w.absence(p.id)['until'])}." if w.absence(p.id) else "")
-            + (" Has people of their own to pass work on to." if self.team(p) else "") for p in self.team(a))
+            + (" Has people of their own to pass work on to." if self.team(p) else "")
+            + (f" Can really make: {w.works.skills.text(p) or 'nothing on the list below'}." if w.works.on else "") for p in self.team(a))
 
     def plan_prompt(self, t: dict, a: Agent) -> str:
         w = self.w
@@ -336,8 +338,9 @@ class Tasks:
         )
 
     # --- real work (engine/works.py) ------------------------------------------------------------------------------------
-    MAKE_RULE = ("If what a task has to deliver can really be made on a computer (a website, poster, presentation, program, research, a longer text), fill \"make\" with the complete job for whoever makes it: "
-                 "what it is, for whom, what has to be in it, and every wish and fact the boss gave. It is then really made and the boss gets the file. At most two tasks have one, and only when the work asks for "
+    MAKE_RULE = ("THE LIST of what some people can really make: " + "; ".join(f"{k} = {what}" for k, (what, _) in KINDS.items()) + ".\n"
+                 "If what a task has to deliver can really be made on a computer (a website, poster, presentation, program, research, a longer text), fill \"make\" with the complete job for whoever makes it: "
+                 "the kind (" + ", ".join(KINDS) + "), a | and then what it is, for whom, what has to be in it, and every wish and fact the boss gave. Give such a task to somebody who can make that kind, if there is one. It is then really made and the boss gets the file. At most two tasks have one, and only when the work asks for "
                  "something like that; leave it empty for everything else, such as talking to people, checking or arranging.\n")
 
     def _real(self, t: dict) -> bool:
@@ -348,7 +351,7 @@ class Tasks:
         """Somebody's task is as good as done: now the real thing is made, and the task is finished when that is there."""
         k["progress"] = 99.0
         ch, _ = self.boss_channel(self._order(k))
-        p = self.s.agent(k["owner"])
+        p = self.s.agent(k.get("maker") or "") or self.s.agent(k["owner"])
         if p is None or ch is None or self.w.works.full():
             return self._note(k, "everything is ready, but it still has to be made" + (" (today's limit for that is reached)" if self.w.works.full() else ""), detail=text, call=True)
         k["job"] = True
@@ -358,7 +361,7 @@ class Tasks:
         beside = [x for x in self.kids(self.get(k["parent"])) if x["id"] != k["id"] and x["status"] == "done"] if k["parent"] else []
         brief = (f"{k['make']}\nIt is part of: {order['about']}" + ("\nDecided since: " + "; ".join(order["wishes"]) if order["wishes"] else "")
                  + ("\nWhat colleagues finished for it: " + " ".join(f"{x['title']}: {x['last']}" for x in beside) if beside else ""))
-        self.w.works.start(p, ch, brief, task=k["id"], given=[x["file"] for x in beside if x.get("file")])
+        self.w.works.start(p, ch, brief, task=k["id"], kind=k["kind"], given=[x["file"] for x in beside if x.get("file")])
 
     def made(self, tid: str, job: dict | None, text: str) -> None:
         """The workshop is done with a task. No `job`: it didn't work out, and `text` says why."""
@@ -388,6 +391,8 @@ class Tasks:
     async def divide(self, tid: str) -> bool:
         t, w = self.get(tid), self.w
         a = self.s.agent(t["owner"])
+        if self._real(t):
+            await w.works.skills.learn()
         try:
             d = _json(await w.complete(self.s.settings.main_model, PLAN_SYSTEM, self.plan_prompt(t, a), 1100, what="Divides work among their people", who=a.name))
         except Exception:
@@ -400,7 +405,7 @@ class Tasks:
         if not t["parent"]:  # a part keeps the name their supervisor gave it
             t["title"] = _line(d.get("title"), 60) or t["title"]
         t["due"] = t["due"] or self._due(round(_num(d.get("days"), 0, 15)))
-        pieces, said = [], []
+        pieces, said, lacking = [], [], []
         for x in d.get("tasks") if isinstance(d.get("tasks"), list) else []:
             p = who.get(str(x.get("who", "")).lstrip("@").lower()) if isinstance(x, dict) else None
             title = _line(x.get("title"), 80) if p else ""
@@ -410,7 +415,14 @@ class Tasks:
             k = self._new(title, _line(x.get("about"), 300) or title, p.id, a.id, min(max(t["due"], w.now() + 3600), self._due(round(_num(x.get("days"), 0, 15)))), t["id"],
                           "new" if deeper else "active", wait=w.rng.uniform(1200, 3600))
             if not deeper and self._real(t) and len(job := _line(x.get("make"), 2000)) > 10 and sum(bool(y.get("make")) for y in pieces) < 2:
-                k["make"] = job
+                kind, _, rest = job.partition("|")
+                kind, job = (kind.strip().lower(), rest.strip()) if kind.strip().lower() in KINDS else (guess(job), job)
+                able = w.works.skills
+                maker = p if able.level(p, kind) else next(iter(able.who(kind, list(who.values())) or able.who(kind)), None)  # or a colleague who can helps out
+                if maker:
+                    k |= {"make": job, "kind": kind, "maker": maker.id}
+                else:
+                    lacking.append(f"{title} ({KINDS[kind][0]})")
             pieces.append(k)
             if p is not a:
                 say = _line(x.get("say"), 300) or f"{title}. {k['about']}"
@@ -424,6 +436,9 @@ class Tasks:
         self._save(t, *pieces)
         if pieces:
             self._remember(a.id, f"I divided '{t['title']}': " + "; ".join(f"{self.name(k['owner'])} does {k['title']}" for k in pieces), 2)
+        if lacking:
+            self._tell_boss(self._order(t), f"For the work '{self._order(t)['title']}' something has to be made that nobody in the company can make: {'; '.join(lacking)}. The rest goes on, but there will be no file "
+                                            "for that part. Say so, and suggest hiring somebody who can.")
         return False  # nothing was said out loud
 
     # --- getting it done ----------------------------------------------------------------------------------------------------

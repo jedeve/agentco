@@ -47,12 +47,13 @@ HEADERS = {
 
 
 class OfficePC:
-    def __init__(self, bot, password: str, host: str = "127.0.0.1", port: int = 8765, chat: str = "", founder=None):
+    def __init__(self, bot, password: str, host: str = "127.0.0.1", port: int = 8765, chat: str = "", founder=None, options=None):
         password = password.strip()
         if not password:
             raise ValueError("the office PC needs a password")
         self.bot = bot
         self.founder = founder  # makes new companies (engine/founding.py)
+        self.options = options  # what you can change in the Settings window (engine/options.py)
         self.password = password
         self.host, self.port = host, port
         # Element, shown in the Chat window. Only its address may be framed, so it has to be a plain web address.
@@ -118,6 +119,9 @@ class OfficePC:
         app.router.add_post("/api/dm", self._open_dm)
         app.router.add_post("/api/pause", self._pause)
         app.router.add_post("/api/away", self._away)
+        if self.options:
+            app.router.add_get("/api/settings", self._settings)
+            app.router.add_post("/api/settings", self._change_settings)
         if self.founder:
             app.router.add_get("/api/setup", self._setup)
             app.router.add_post("/api/setup/{what:begin|change|open|cancel}", self._set_up)
@@ -205,7 +209,7 @@ class OfficePC:
         live = w.works.places()
         answer = web.json_response({
             "companies": [{"key": o.scenario.key, "name": o.scenario.company} for o in self.bot.offices],
-            "setup": self.founder.status if self.founder else None,
+            "setup": self.founder.status if self.founder else None, "settings": self.options is not None,
             "commands": overview(w.s.agents) if getattr(self.bot, "typed_commands", False) else [],
             "chat": self.chat, "key": w.s.key, "company": w.s.company, "boss": w.s.player_full_name, "tz": getattr(w.tz, "key", "UTC"), "now": w.now(),
             "paused": w.paused, "notice": self._notice(w), "plans": w.cal.enabled, "holiday": w.holiday_name(w.local_now().date()) or "",
@@ -254,7 +258,7 @@ class OfficePC:
                 "salary": a.salary or None, "hired": r["hired_ts"] if r else None, "raised": r["last_raise_ts"] if r else None,
                 "hours": [clock(h) for h in hours] if hours else None, "channels": channels(a.channels),
                 "reports": [x.name for x in w.s.reports_of(a.id)],
-                "pto": w.leave.file(a),
+                "pto": w.leave.file(a), "skills": (w.works.skills.text(a) or "Ordinary documents and tables only") if w.works.on and w.works.skills.of(a) is not None else "",
                 "team": w.teams.size(a) if teams else 0, "unnamed": w.teams.unnamed(a) if teams else 0, "team_about": a.team_about,
                 "reviews": [{"ts": v["ts"], "rating": v["rating"], "strengths": v["strengths"], "improve": v["improve"]} for v in w.state.reviews(a.id, 3)],
                 "proposals": [p["summary"] for p in w.state.pending_proposals() if p["agent_id"] == a.id],
@@ -581,6 +585,18 @@ class OfficePC:
         except ValueError as e:
             return self._no(str(e))
         return web.json_response({"ok": True})
+
+    # --- settings ------------------------------------------------------------------------------
+    async def _settings(self, request: web.Request) -> web.Response:
+        return web.json_response(self.options.view(self._world(request)))
+
+    async def _change_settings(self, request: web.Request) -> web.Response:
+        w = self._world(request)
+        try:
+            self.options.change(w, (await self._json(request)).get("changes"), [o.world for o in self.bot.offices])
+        except ValueError as e:
+            return self._no(str(e))
+        return web.json_response(self.options.view(w))
 
     # --- a new company ---------------------------------------------------------------------
     async def _setup(self, request: web.Request) -> web.Response:

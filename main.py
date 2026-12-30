@@ -85,8 +85,11 @@ def main() -> int:
     from engine.state import State
 
     (HERE / "data").mkdir(exist_ok=True)
+    from engine.options import Options
+
+    options = Options(HERE, apply_env)
     for scenario in scenarios:
-        apply_env(scenario)
+        options.tune(scenario)
     print(f"LLM backend: {backend}")
     companies = [(s, State(str(HERE / "data" / f"{s.key}.db"))) for s in scenarios]
     llm = make_llm(backend, os.getenv("ANTHROPIC_API_KEY"))
@@ -115,8 +118,8 @@ def main() -> int:
         designer = make_llm(backend, os.getenv("ANTHROPIC_API_KEY"))  # one of its own, so the chat doesn't wait for it
         if hasattr(designer, "timeout"):
             designer.timeout = 400  # inventing a company takes much longer than a chat message
-        founder = Founder(HERE, bot, designer, apply_env)
-        bot.pc = OfficePC(bot, password, os.getenv("PC_BIND") or "127.0.0.1", int(os.getenv("PC_PORT") or 8765), chat=element, founder=founder)
+        founder = Founder(HERE, bot, designer, options.tune, options.forget)
+        bot.pc = OfficePC(bot, password, os.getenv("PC_BIND") or "127.0.0.1", int(os.getenv("PC_PORT") or 8765), chat=element, founder=founder, options=options)
     else:
         print("The office PC is off (set PC_PASSWORD in .env to switch it on)")
     if chat == "matrix":
