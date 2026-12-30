@@ -34,7 +34,7 @@ def at(y, m, d, h, mi=0):
 
 TUESDAY_11 = at(2026, 12, 29, 11)
 # New random behaviours are off by default so each test only sees what it switches on.
-OFF = dict(human_latency=False, holidays_enabled=False, news_defaults=False, news_chance=0.0, news_feeds=[], sick_chance=0.0, pto_enabled=False, group_chime_chance=0.0, chatter_cooling=False, event_chance=0.0, busy_chance=0.0, ping_chance=0.0, whisper_chance=0.0, storyline_chance=0.0, memory_enabled=False, quirk_chance=0.0, hr_chance=0.0, payroll_stat="", social_enabled=False, arc_chance=0.0, gag_chance=0.0, doc_offer_chance=0.0, share_chance=0.0, quiet_gap_minutes=(0, 0), teams_enabled=False, calendar_enabled=False, projects_enabled=False, private_talks_enabled=False, team_agents=False, supervisors_decide=False, tasks_enabled=False, contacts_enabled=False, appointment_results=False, everyday_enabled=False)
+OFF = dict(human_latency=False, holidays_enabled=False, news_defaults=False, news_chance=0.0, news_feeds=[], sick_chance=0.0, pto_enabled=False, group_chime_chance=0.0, chatter_cooling=False, event_chance=0.0, busy_chance=0.0, ping_chance=0.0, whisper_chance=0.0, storyline_chance=0.0, memory_enabled=False, quirk_chance=0.0, hr_chance=0.0, payroll_stat="", social_enabled=False, arc_chance=0.0, gag_chance=0.0, doc_offer_chance=0.0, share_chance=0.0, quiet_gap_minutes=(0, 0), teams_enabled=False, calendar_enabled=False, projects_enabled=False, private_talks_enabled=False, team_agents=False, supervisors_decide=False, tasks_enabled=False, contacts_enabled=False, appointment_results=False, everyday_enabled=False, everyday_results=False)
 
 
 class HalfRng(random.Random):

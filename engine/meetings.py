@@ -854,6 +854,7 @@ class Meetings:
             text = said = f"'{m['title']}' is over. Nobody took notes."
         else:
             text = self._interview_result(m, d) if m["guest"] else self._meeting_result(m, d)
+            w.cal.noted(m["event"], m["thread"])
             w.mail.notes(chair, m["title"], text.split("\n", 1)[-1], self.staff(m)[1:])
             said = text
             if w.mail.open:  # the notes come by mail; the chat only gets what a person would say on the way out
@@ -943,7 +944,7 @@ class Meetings:
             self._follow_ups(m, d.get("meetings"))
         if (booked := self._arranged(m)):
             out += ["**On the calendar**", *(f"- {x}" for x in booked)]
-        todo = []
+        todo, taken = [], []
         here = {a.id: a for a in self.staff(m)}
         for x in [x for x in d.get("actions") or [] if isinstance(x, dict)][:5] if isinstance(d.get("actions"), list) else []:
             a, what = here.get(str(x.get("who", "")).strip().lower()), _line(x.get("what"), 140)
@@ -952,12 +953,21 @@ class Meetings:
             due = w.cal.next_workday_start(w.now() + 1)
             ch = self.s.channel(m["ch"])
             p = w.cal.add_promise(a, ch, _line(x.get("when"), 40), what, always=True) or w.cal.add_promise(a, ch, f"{due:%A} {due.hour + 4}:00", what, always=True)
+            if p:
+                taken.append({"id": p["id"], "who": a.name, "what": what})
             todo.append(f"- {a.name}: {what} ({w.cal.when_text(p) if p else 'was already on their list'})")
         if todo:
             out += ["**To do**", *todo]
+            w.cal.noted(m["event"], m["thread"], taken)
         if still:
             out += ["**Still open**", *(f"- {x}" for x in still)]
         return "\n".join(out)
+
+    def notes(self, e: dict) -> str:
+        """The notes of a meeting on the calendar, "" if there are none. When it went on after the end there can be several."""
+        thread = e.get("notes") or (self.get(f"m{e['id']}") or {}).get("thread")  # from before the calendar kept it
+        rows = self.state.recent(thread, 200) if thread else []
+        return "\n\n".join(r["text"] for r in rows if r["author_id"] == "system" and r["text"].startswith(("**Notes", "**Interview")))
 
     def _sent(self, m: dict) -> str:
         return next((r["text"] for r in reversed(self.state.recent(m["thread"], 80)) if r["author_id"] == "system" and r["text"].startswith("**Notes")), "") if m.get("again") else ""

@@ -241,6 +241,7 @@ class Settings:
     max_pending_promises: int = 3  # open promises per person
     appointment_results: bool = True  # a visit, test or call that is only on the calendar gets a result when it is over, which those who were there know (one call to the main model each)
     everyday_enabled: bool = True  # ordinary work on everybody's calendar: stand-ups, one-on-ones, reviews, supplier calls (engine/everyday.py)
+    everyday_results: bool = True  # an everyday meeting gets a short outcome when it is over (at most one call an hour to the main model, for all of them together)
     everyday_each: float = 5  # such entries per person per week, on top of the standing meetings (one call to the main model per 10 people per week; 0 = only standing meetings, no calls)
     meeting_recap_chance: float = 0.35  # chance someone says something about a meeting when it ends
     # meetings that are really held, in a channel of their own (Matrix) or a thread (Discord) (engine/meetings.py)

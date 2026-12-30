@@ -89,6 +89,7 @@ OPTIONS = [
         ("meetings", "How often there are meetings", "choice", dict(agreed=True, choices=(("fewer", "Less often"), ("normal", "Normal"), ("more", "More often")))),
         ("max_own_meetings", "Meetings a day they call themselves", "whole", dict(high=20)),
         ("everyday_enabled", "Everyday work in the calendars", "switch", {}),
+        ("everyday_results", "Everyday meetings have an outcome", "switch", dict(hint="Such as stand-ups and one-on-ones. At most one AI call an hour, for all of them together.")),
         ("works_enabled", "Big jobs, such as websites and posters", "switch", {}),
         ("work_time", "How long people take for a big job", "choice", dict(choices=((0.0, "No time at all"), (0.5, "Short"), (1.0, "Normal"), (2.0, "Long")), hint="Normal: a poster an hour and a half, a website three hours."))),
     *_o("Staff",

@@ -114,6 +114,7 @@ class OfficePC:
         app.router.add_get("/made/{key}/{place:chat|mail}/{id:[0-9]{1,15}}/{until:[0-9]{1,12}}/{sig:[0-9a-f]{64}}/{path:.*}", self._made)
         app.router.add_post("/api/calendar", self._plan)
         app.router.add_post("/api/calendar/{id:(?:c|leave)[0-9]{1,15}}/delete", self._unplan)
+        app.router.add_get("/api/calendar/{id:c[0-9]{1,20}}/notes", self._notes)
         app.router.add_get("/api/debug", self._calls)
         app.router.add_get("/api/debug/{id:[0-9]{1,15}}", self._call)
         app.router.add_post("/api/dm", self._open_dm)
@@ -318,7 +319,10 @@ class OfficePC:
                 continue
             people = [a for a in (w.s.agent(i) for i in [e["agent"], *e["with"]]) if a]
             mine = PLAYER in w.cal.attending(e)
-            out.append({"id": e["id"], "title": e["title"].replace("@", ""), "start": e["start"], "end": e["end"], "mine": mine, "allday": bool(e.get("allday")), "yours": w.cal.yours(e),
+            past = {k: e[k] for k in ("result", "action", "todo") if e.get(k)} if e["end"] <= w.now() or e["status"] == "done" else {}
+            if e.get("notes") or e["status"] == "done" and e.get("live"):
+                past["held"] = True  # the page asks for the notes when you open it
+            out.append({**past, "id": e["id"], "title": e["title"].replace("@", ""), "start": e["start"], "end": e["end"], "mine": mine, "allday": bool(e.get("allday")), "yours": w.cal.yours(e),
                         "ids": ([PLAYER] if mine else []) + [a.id for a in people], "who": (["You"] if mine else []) + [a.name for a in people]})
         return out
 
@@ -413,6 +417,12 @@ class OfficePC:
         if e.get("live"):
             w.meetings.soon(e)
         return web.json_response({"id": e["id"], "busy": (["You"] if PLAYER in busy else []) + [a.name for a in w.s.agents if a.id in busy]})
+
+    async def _notes(self, request: web.Request) -> web.Response:
+        w = self._world(request)
+        if (e := w.cal.entry(request.match_info["id"])) is None:
+            return self._no("That meeting is no longer in the calendar.", 404)
+        return web.json_response({"notes": w.meetings.notes(e)})
 
     async def _unplan(self, request: web.Request) -> web.Response:
         w, eid = self._world(request), request.match_info["id"]

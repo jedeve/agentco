@@ -331,7 +331,17 @@ progress::-moz-progress-bar { background: var(--link); border-radius: 5px; }
 #entry fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 #entry legend { padding: 0; font-weight: 600; }
 .invite { max-height: 156px; margin-top: 4px; padding: 2px 12px; overflow-y: auto; border: 1px solid var(--edge); border-radius: 10px; }
-.picked { flex: none; padding: 12px 18px; border-top: 1px solid var(--line); }
+.picked { flex: none; max-height: 45%; overflow-y: auto; padding: 12px 18px; border-top: 1px solid var(--line); }
+.outcome { max-width: 75ch; margin-top: 8px; line-height: 1.5; }
+.outcome p, .outcome ul { margin: 0 0 6px; }
+.outcome ul { padding-left: 20px; }
+.outcome h4 { margin: 10px 0 2px; font-size: inherit; }
+.outcome .quiet { opacity: .7; }
+.outcome .todo { padding: 0; list-style: none; }
+.outcome .todo li { margin-bottom: 4px; }
+.outcome .state { display: inline-block; margin-right: 4px; padding: 0 8px; border: 1px solid var(--edge); border-radius: 999px; font-size: 12px; font-weight: 600; }
+.outcome .state.done { border-color: #2f7d4f; background: #2f7d4f; color: #fff; }
+.outcome .state.late, .outcome .state.missed { border-color: #b5432a; background: #b5432a; color: #fff; }
 
 .form { height: 100%; padding: 18px; display: flex; flex-direction: column; gap: 6px; }
 .form label { font-weight: 600; margin-top: 4px; }

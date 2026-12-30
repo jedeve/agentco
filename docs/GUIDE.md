@@ -561,15 +561,18 @@ shows in the chat). Turn it off with `calendar_enabled: false`.
 - **Visible: meetings, calls, lunches, appointments.** Someone says "design review at 3 with Vera" and it goes on the calendar for both
   of them. While it is on they are away: they drop out of chatter and group answers, colleagues' prompts say who is in a meeting and
   until when, and if you address them anyway they answer in a few words from their phone ("in a meeting, back after"). When it ends they
-  sometimes say something about it (`meeting_recap_chance`). A visit, test or call that nobody acts out gets a result when it is over, in line with the storylines and what is
+  sometimes say something about it (`meeting_recap_chance`). **Click a past meeting in the calendar of the office PC to see what came of it**: the outcome, or the notes of one that was really held with
+  how far each to-do is. A visit, test or call that nobody acts out gets a result when it is over, in line with the storylines and what is
   already known. Only those who were there know it, so ask them (`appointment_results`, one call to the main model each). `/calendar [person]` lists what is on; `/meeting person when title` books
   one yourself ("now", "15:00-16:00", "tomorrow 09:30-10:30", "in 20 minutes"), and that one is really held (see below).
 - **Everyday work fills the rest.** Everybody has a few ordinary things a day, for this week and the next: reviews with colleagues, supplier calls, visits, desk work,
   now and then the dentist. On top of that come stand-ups, weekly team meetings, one-on-ones and a leads meeting, four weeks ahead, which follow from who reports to whom.
-  See them in the office PC by ticking colleagues, or with `/calendar person`. It is background: nobody acts it out or reports on it, people are away for the meetings (at most
+  See them in the office PC by ticking colleagues, or with `/calendar person`. It is background: nobody acts it out, people are away for the meetings (at most
   two hours a day each) but not for desk work, and it gives way to anything real, so it never moves your meetings or makes a promise late. You can have one removed or
   moved like any other entry, and *"fewer meetings"* means fewer of these too. The standing meetings cost nothing; the rest is one call to the main model per 10 people
-  per week. Settings: `everyday_each` (entries per person per week, default 5; 0 = only the standing meetings) and `everyday_enabled`.
+  per week. When meetings are over, one call decides for all of them together what they were about and what came of it: a step in something that is
+  going on, or something new and small, sometimes with a to-do. Those who were there remember it, and the next stand-up or one-on-one goes on from it. That is at most one call to the main model an
+  hour; turn it off with `everyday_results: false`. Settings: `everyday_each` (entries per person per week, default 5; 0 = only the standing meetings) and `everyday_enabled`.
 - **Ask, and it is added.** Ask someone to put something on the calendar and they do it in that same message, up to 60 days ahead, also for a
   colleague. If a time can't be read they tell you, instead of it silently not happening. Ask *everyone* to add their appointments ("can you all fill
   in your calendars?") and one model call works out what each person has coming up, from the chat, their memories, promises and job; code
@@ -592,6 +595,8 @@ shows in the chat). Turn it off with `calendar_enabled: false`.
     that creates a **new entry** for the next work day (skips weekends and holidays, never before they are back from sick leave) with a
     better chance of being kept. After `max_promise_carry` misses (default 2) they apologise plainly and drop it. Someone out sick when
     the deadline passes just rolls it over quietly.
+  - **Not there yet?** If they can only say that it still has to happen, or that they are waiting for somebody, it doesn't count as kept: they come back to it
+    just before the deadline or the next work day, at most twice.
   - **"I'll ask Vera"** is really done: just before delivering, that colleague is asked out of sight (one extra call to the main model) and
     answers from what they know and the company's figures; the answer is passed on. If they are out or unreachable, you are told so.
   - A promise said **without the marker** is picked up afterwards by the cheap model that also files memories (needs `memory_enabled`);

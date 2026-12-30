@@ -2249,6 +2249,41 @@ async function removeEntry(e) {
   if (!confirm(`Remove "${e.title}" from the calendar?`)) return;
   if (await attempt(() => call(`/api/calendar/${e.id}/delete`, {}))) { chosenEvent = null; await attempt(refresh); }
 }
+
+// What came of a meeting: the outcome of an ordinary one, or the notes of one that was really held, with how far the to-dos are.
+const meetingNotes = new Map();
+const TODO_TEXT = { open: "To do", late: "Late", done: "Done", missed: "Not done", dropped: "No longer needed", cancelled: "Cancelled" };
+function outcome(e) {
+  const out = [];
+  if (e.result) out.push(el("p", {}, e.result));
+  if (e.action) out.push(el("p", {}, el("b", {}, "To do: "), e.action));
+  if (e.todo) out.push(el("h4", {}, "To do"), el("ul", { class: "todo" }, ...e.todo.map((t) => el("li", {}, el("span", { class: "state " + t.status }, TODO_TEXT[t.status] || t.status), ` ${t.who}: ${t.what}`,
+    (t.status === "open" || t.status === "late") && t.by && el("small", {}, ` by ${longTime(t.by)}`)))));
+  if (e.held) {
+    const key = `${data.key}/${e.id}/${e.end}`;
+    if (!meetingNotes.has(key)) {
+      meetingNotes.set(key, null);
+      call(`/api/calendar/${e.id}/notes`).then((x) => meetingNotes.set(key, x.notes), () => meetingNotes.delete(key)).then(() => { if (meetingNotes.has(key)) { delete drawn.calendar; draw(); } });
+    }
+    const notes = meetingNotes.get(key);
+    let list = null, skip = false;
+    for (const line of (notes || "").split("\n").slice(1)) { // the first line is the title
+      const head = line.match(/^\*\*(.+)\*\*$/);
+      if (head) skip = head[1] === "To do" && !!e.todo; // shown above, as they are now
+      if (skip) continue;
+      if (line.startsWith("- ")) {
+        if (!list) out.push(list = el("ul", {}));
+        list.append(el("li", {}, line.slice(2)));
+      } else {
+        list = null;
+        if (line.trim()) out.push(head ? el("h4", {}, head[1]) : el("p", {}, line.replaceAll("**", "")));
+      }
+    }
+    if (notes === null) out.push(el("p", { class: "quiet" }, "Getting the notes..."));
+    if (notes === "") out.push(el("p", { class: "quiet" }, "There are no notes of this meeting."));
+  }
+  return out.length ? [el("div", { class: "outcome" }, ...out)] : [];
+}
 const mondayOf = (date) => addDays(date, -((new Date(date).getUTCDay() + 6) % 7));
 
 function turnWeek(n) {
@@ -2326,6 +2361,7 @@ function drawCalendar(body) {
   const picked = shownMeetings().find((e) => e.id === chosenEvent);
   const off = showOff && data.leave.find((x) => x.id === chosenEvent);
   $("picked").hidden = !picked && !off;
+  if ($("picked").dataset.id !== String(chosenEvent)) { $("picked").dataset.id = chosenEvent; $("picked").scrollTop = 0; }
   if (off) {
     const long = (date) => dateText(date, { weekday: "long", day: "numeric", month: "long" });
     $("picked").replaceChildren(el("strong", {}, `${off.name} ${offText(off)}`), ` ${long(off.first)}${off.last === off.first ? "" : ` to ${long(off.last)}`}`
@@ -2333,6 +2369,7 @@ function drawCalendar(body) {
       ...(off.yours ? [el("span", { class: "buttons" }, el("button", { class: "plain", onclick: () => removeEntry({ id: off.id, title: "Your time off" }) }, "Remove"))] : []));
   }
   if (picked) $("picked").replaceChildren(el("strong", {}, picked.title), ` ${picked.allday ? dateText(isoDay(picked.start), { weekday: "long", day: "numeric", month: "long" }) : `${longTime(picked.start)} – ${clock(picked.end)}`}.` + (picked.who.join() === "You" ? "" : ` With ${picked.who.join(", ")}.`),
+    ...outcome(picked),
     ...(picked.yours ? [el("span", { class: "buttons" }, el("button", { class: "plain", onclick: () => editEntry(picked) }, "Change"), el("button", { class: "plain", onclick: () => removeEntry(picked) }, "Remove"))] : []));
 }
 

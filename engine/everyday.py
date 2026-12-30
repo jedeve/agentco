@@ -4,7 +4,8 @@ Two sources. STANDING meetings follow from who reports to whom (a daily stand-up
 code plans them, some weeks ahead. The REST (reviews, supplier calls, visits, desk work, the dentist) fits each person's job: the model thinks
 it up, once per person per week, for this week and the next. So this week is full and later weeks are emptier, as in a real company.
 
-It is background, and kept apart from the calendar in agenda.py: nobody acts it out, it gets no result and no recap, and it GIVES WAY: whoever has
+It is background, and kept apart from the calendar in agenda.py: nobody acts it out. When meetings are over, one call decides for all of them together what
+came of each (OUTCOMES); those who were there remember it, and the next meeting of the same people goes on from it. It GIVES WAY: whoever has
 something real at that time (a meeting, a day off) simply isn't at the everyday one. A promise is never late because of it.
 People in an everyday meeting are away for a moment; during desk work they are not. The time away per person per day is limited, or the chat would die."""
 from __future__ import annotations
@@ -34,6 +35,10 @@ LUNCH = (12 * 60, 13 * 60)
 ONE_ON_ONES = 4  # per supervisor per week, at most
 MAX_WEEK = 9  # of the thought-up ones, those colleagues put you in included
 SHOW_DAYS = 2  # how far ahead they have it in mind themselves
+RESULT_GAP = 3600  # seconds between two looks at what the meetings came to
+RESULT_HOURS = 24  # one that ended while nobody could look (paused, bot off) still gets its outcome this long afterwards
+RESULT_BATCH = 12  # meetings in one call
+RESULT_SYSTEM = "You decide what came of ordinary meetings in a workplace roleplay. What is already known always stands. Output ONLY a JSON array, no prose."
 SYSTEM = "You fill in the ordinary work calendars of a company in a workplace roleplay. Output ONLY a JSON array, no prose."
 
 
@@ -46,6 +51,8 @@ class Everyday:
         self._planned: tuple | None = None  # what the standing meetings were last planned for
         self._busy = False
         self._retry = 0.0
+        self._deciding = False
+        self._look = 0.0  # when to look for meetings without an outcome again
 
     @property
     def on(self) -> bool:
@@ -297,6 +304,104 @@ class Everyday:
             w.happened("meeting", f"The calendars for the week of {monday.day} {monday:%B} have {total} new everyday entries")
         return total
 
+    # --- what came of them ------------------------------------------------------------------------------------
+    def _over(self) -> list[dict]:
+        """Meetings, calls and visits that ended and have no outcome yet, oldest first. Desk work has none."""
+        now = self.w.now()
+        return [e for e in self.all() if e["end"] <= now and now - e["end"] < RESULT_HOURS * 3600 and "result" not in e and not e.get("desk") and e["status"] != "cancelled"]
+
+    def _note(self, found: dict[str, dict]) -> None:
+        self._save([{**e, **found.get(e["id"], {})} for e in self.all()])
+
+    @staticmethod
+    def _series(e: dict) -> str:
+        """The same for every meeting of a row, such as all stand-ups of one team."""
+        return "" if e["key"].startswith("own:") else e["key"].rsplit(":", 1)[0]
+
+    def _before(self, e: dict) -> dict | None:
+        """The last one of the same row that came to something."""
+        return next((x for x in reversed(self.all()) if x["start"] < e["start"] and x.get("result") and self._series(e) and self._series(x) == self._series(e)), None)
+
+    def result_prompt(self, meetings: list[tuple[dict, list[Agent]]]) -> str:
+        """Only what everybody in the meeting may know goes in: their own memories can hold things that are nobody else's business."""
+        w, about = self.w, []
+        for e, people in meetings:
+            out = [f"[{e['id']}] {e['title']}, {w.cal._span(e)}. There: {', '.join(f'{a.name} ({a.id}, {a.role})' for a in people)}."]
+            ids = {a.id for a in people}
+            for p in w.cal.promises():
+                ch = self.s.channel(p["ch"])
+                if p["agent"] in ids and ch and not ch.private and ids <= {m.id for m in self.s.members(ch.id)}:
+                    out.append(f"  Still to do, {self.s.agent(p['agent']).name}: {p['what']}")
+            if (last := self._before(e)):
+                out.append(f"  Last time: {last['result']}" + (f" To do, {last['action']}" if last.get("action") else ""))
+            about.append("\n".join(out))
+        history = [r["text"] for r in reversed(self.state.memories("*", 25))]
+        return (
+            f"Company: {self.s.company}. {self.s.setting}\n\nWHAT EVERYBODY KNOWS\nGoing on now:\n" + ("\n".join(f"- {x}" for x in w.ongoing()) or "- nothing special")
+            + "\nCompany history, oldest first:\n" + ("\n".join(f"- {x}" for x in history) or "- nothing")
+            + "\n\nTHESE MEETINGS ARE OVER\n" + "\n".join(about)
+            + "\n\nNobody acted them out. Decide for each what it was about and what came of it. Rules:\n"
+            "- It fits who was there and their work. Either it takes something that is going on a small step further, or it brings up something new and ordinary: a snag, an idea, a request, "
+            "something somebody found out. Mix those, and don't let every meeting be about the same thing.\n"
+            "- Concrete: what was said, agreed or found, not \"they discussed progress\". Go on from last time if there was one: what was to be done then is done, or it isn't and they say why.\n"
+            "- Never contradict what is known, and never say that something still to be done or still going on is finished.\n"
+            f"- Small things only. No disasters, no amounts of money, no new dates, no new names, nothing about anybody's pay, health or job, and nothing decided that is up to {self.s.player_name} (the boss).\n"
+            "- \"action\": what one of those who were there will do next because of it, or null. About half of the meetings have one.\n"
+            "- Something private, such as the dentist: result null.\n"
+            'Output one object for every meeting: [{"id": "<id>", "result": "<one or two short sentences, at most 35 words>" or null, "action": {"who": "<person id>", "what": "<at most 12 words, starting with a verb: check the ...>"} or null}]'
+        )
+
+    async def decide(self) -> int:
+        """One call for everything that ended since the last time. Returns how many came to something."""
+        w, n = self.w, 0
+        self._deciding, self._look = True, w.now() + RESULT_GAP
+        try:
+            over = self._over()
+            real = {e["id"]: e for e in self.view(since=min(e["start"] for e in over))} if over else {}
+            meetings, skip = [], {}
+            for raw in over[:RESULT_BATCH]:
+                e = real.get(raw["id"])
+                people = [a for i in ([e["agent"], *e["with"]] if e else []) if (a := self.s.agent(i)) and not w.absence(i)]
+                if len(people) > (1 if raw["with"] else 0):
+                    meetings.append((e, people))
+                else:
+                    skip[raw["id"]] = {"result": ""}  # it didn't take place: they had something else, or were out
+            if skip:
+                self._note(skip)
+            if not meetings:
+                return 0
+            prompt = self.result_prompt(meetings)
+            raw = await w.complete(self.s.settings.main_model, RESULT_SYSTEM, prompt, 200 + 150 * len(meetings), what="Decides what everyday meetings came to")
+            got = json.loads(raw[raw.index("["): raw.rindex("]") + 1])
+            said = {x["id"]: x for x in got if isinstance(x, dict) and isinstance(x.get("id"), str)}
+            numbers, found, lines = set(re.findall(r"\d+", prompt)), {}, []
+
+            def clean(text, most: int) -> str:
+                text = re.sub(r"\s+", " ", text.replace("[[", "").replace("@", "")).strip() if isinstance(text, str) else ""
+                made_up = {x for x in re.findall(r"\d+", text) if len(x) > 1} - numbers
+                return "" if len(text) < 5 or made_up else text[:most]
+            for e, people in meetings:
+                x = said.get(e["id"], {})
+                result, act = clean(x.get("result"), 300), x.get("action") if isinstance(x.get("action"), dict) else {}
+                who, what = next((a for a in people if a.id == act.get("who")), None), clean(act.get("what"), 120).rstrip(".")
+                action = f"{who.name}: {what}" if result and who and what else ""
+                found[e["id"]] = {"result": result, **({"action": action} if action else {})}
+                if not result:
+                    continue
+                n += 1
+                lines.append(f"{e['title']} ({', '.join(a.name for a in people)}): {result}" + (f" To do, {action}." if action else ""))
+                if self.s.settings.memory_enabled:
+                    for a in people:  # the least important kind: the first to be forgotten
+                        self.state.add_memory(a.id, f"{e['title']} with {', '.join(b.name for b in people if b is not a) or 'somebody from outside'}: {result}" + (f" To do, {action}." if action else ""), 1, w.now())
+            self._note(found)
+            if lines:
+                w.happened("meeting", f"What {n} everyday meeting{'s' * (n > 1)} came to", detail="\n\n".join(lines), call=True)
+        except Exception:
+            log.warning("Could not decide what the everyday meetings came to", exc_info=True)
+        finally:
+            self._deciding = False
+        return n
+
     def step(self) -> None:
         """Every tick: cheap unless there is something to do."""
         if not self.on:
@@ -306,6 +411,9 @@ class Everyday:
         if now_for != self._planned:
             self._planned = now_for
             self.plan_standing()
+        if self.s.settings.everyday_results and not self._deciding and self.w.now() >= self._look and not self.w.blocked() and self._over():
+            self._deciding = True  # before it runs: the next tick must not start it again
+            self.w.schedule(self.decide())
         if self._busy or self.w.now() < self._retry or self.w.blocked() or not self.each(5):
             return
         filled = self._filled()

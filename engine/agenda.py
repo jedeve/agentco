@@ -32,6 +32,8 @@ LEAD_RE = re.compile(r"^(?:at|by|before|around|on) ")  # "tomorrow at 15:00", "b
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 DAY_RE = re.compile(
     r"(?:(?:later|sometime|some time|early|late) )?(today|tomorrow|(?:next )?(?:" + "|".join(WEEKDAYS) + r"))(?: (morning|afternoon|evening|eod))?")
+NOT_YET_RE = re.compile(r"\[\[\s*NOT[ _-]?YET\s*\]\]", re.I)  # "I haven't got it yet": the promise stays open
+MAX_WAITS = 2  # so often something promised can be put off that way
 MAX_ENTRIES = 200
 AHEAD_DAYS = 60  # how far ahead something can be planned
 OWN_AHEAD_DAYS, MAX_OWN = 366, 300  # the same for what the boss puts in, and how many of those can be waiting
@@ -250,6 +252,7 @@ class Agenda:
         return json.loads(self.state.get("agenda", "[]"))
 
     def save(self, entries: list[dict]) -> None:
+        self._follow_todos(entries)
         live = [e for e in entries if e["status"] in ("pending", "active")]
         done = [e for e in entries if e["status"] not in ("pending", "active")]
         since = self.w.now() - KEEP_DAYS * 86400
@@ -258,6 +261,24 @@ class Agenda:
         yours = {e["id"] for e in live if e.get("source") == "boss"}  # never pushed out by what people come up with
         room = yours | {e["id"] for e in [e for e in live if e["id"] not in yours][-MAX_ENTRIES:]}
         self.state.put("agenda", json.dumps([e for e in done if e["id"] in keep] + [e for e in live if e["id"] in room]))
+
+    @staticmethod
+    def _follow_todos(entries: list[dict]) -> None:
+        """What came out of a meeting is a promise, and those don't stay on file for long. So the meeting itself keeps how each of them ended."""
+        promises = {e["id"]: e for e in entries if e["kind"] == "promise"}
+        after = {e["was"]: e["id"] for e in promises.values() if e.get("was")}  # missed, and taken up again
+        for t in (t for e in entries for t in e.get("todo") or ()):
+            while t["id"] in after:
+                t["id"] = after[t["id"]]
+            if (p := promises.get(t["id"])):
+                late = p["carried"] or p.get("waited")
+                t["status"] = ("late" if late else "open") if p["status"] == "pending" else "dropped" if p.get("dropped") else p["status"]
+                t["by"] = p["deadline"]
+
+    def noted(self, eid: str, thread: str, todo: list[dict] = ()) -> None:
+        """A meeting was really held: where its notes are, and what people took on in it ({"id": the promise, "who", "what"})."""
+        if (e := self.entry(eid)):
+            self._update({**e, "notes": thread, "todo": [*(e.get("todo") or []), *todo]})
 
     def _update(self, entry: dict) -> None:
         if entry.get("everyday"):
@@ -795,14 +816,18 @@ class Agenda:
             if e.get("ask") and (told := await self._consult(e, a)) is None:
                 return False
             e["tries"] += 1
-            self._ctx[a.id] = {"told": told}
+            self._ctx[a.id], out = {"told": told}, {}
             try:
                 async with w.locks[ch.id]:
-                    said = await w.speak(a, ch, "deliver", subject=e["what"], answers=e.get("answers"))
+                    said = await w.speak(a, ch, "deliver", subject=e["what"], answers=e.get("answers"), out=out)
             finally:
                 self._ctx.pop(a.id, None)
+            if out.get("not_yet"):
+                self._put_off(e, a)
+                return said is not None
             if said is not None or e["tries"] >= 2:  # a PASS means the boss no longer needs it
                 e["status"] = "done"
+                e["dropped"] = said is None
                 w.happened("promise", f"{a.name} kept a promise: {e['what']}" if said is not None else f"{a.name} let a promise rest, it was no longer needed: {e['what']}", a.name)
             self._update(e)
             return said is not None
@@ -827,6 +852,20 @@ class Agenda:
             said = await w.speak(a, ch, "miss", subject=e["what"], answers=e.get("answers"))
         self._ctx.pop(a.id, None)
         return said is not None
+
+    def _put_off(self, e: dict, a: Agent) -> None:
+        """They had to say that it isn't there yet. That is not a kept promise: they come back to it, just before the deadline or else the next work day."""
+        w, now = self.w, self.w.now()
+        e["waited"] = e.get("waited", 0) + 1
+        if e["waited"] > MAX_WAITS:
+            e["status"] = "missed"
+        elif e["deadline"] - now > 3600:
+            e |= {"deliver_at": e["deadline"] - 600, "tries": 0}
+        else:
+            start = self.next_workday_start(now)
+            e |= {"deliver_at": (start + timedelta(hours=w.rng.uniform(1, 4))).timestamp(), "deadline": (start + timedelta(hours=5)).timestamp(), "tries": 0}
+        self._update(e)
+        w.happened("promise", f"{a.name} {'gave up on' if e['status'] == 'missed' else 'has not got it yet, and comes back to'} a promise: {e['what']}", a.name)
 
     async def _consult(self, e: dict, a: Agent) -> str | None:
         """Really ask the colleague this promise depends on, out of sight. Returns what `a` now knows, or None: not yet."""
@@ -874,7 +913,7 @@ class Agenda:
             start = back if back.hour + back.minute / 60 + 3 <= hi else self.next_workday_start(after + 86400)
         deadline = start + timedelta(hours=3)
         deliver_at = start + timedelta(hours=w.rng.uniform(0.3, 2.5))
-        new = self._promise_entry(a, e["ch"], e["what"], deadline.timestamp(), w.now(), e["carried"] + 1,
+        new = {"was": e["id"]} | self._promise_entry(a, e["ch"], e["what"], deadline.timestamp(), w.now(), e["carried"] + 1,
                                   min(0.95, st.promise_keep_chance + 0.15), deliver_at=deliver_at.timestamp(), ask=e.get("ask"), answers=e.get("answers"))
         self.save(self.entries() + [new])
         return new
@@ -944,7 +983,9 @@ class Agenda:
             return (
                 f"Earlier you promised to get back in this chat with: {subject}. The moment has come: deliver it now, in your own words, as "
                 "the real answer or update (see the chat for what was asked and what you know). Don't apologise for timing; you are on time. "
-                "If the chat shows nobody needs it any more, reply PASS."
+                "If the chat shows nobody needs it any more, reply PASS. "
+                "If it really isn't there yet (it still has to happen, or you are waiting for somebody), don't act as if it is: say in one sentence what it is waiting for and "
+                "end with the marker [[NOT YET]], then it stays on your list. An answer nobody hoped for, such as a no, is an answer: no marker."
                 + (f"\nWHAT YOU FOUND OUT: {told}\nPass on what this says and who it came from, and add no figures of your own. If there is no "
                    "answer, say so plainly." if told else "")
             )

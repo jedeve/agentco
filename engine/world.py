@@ -28,7 +28,7 @@ from .place import country_for_timezone
 from .scenario import PLAYER, STAFF_SHARE, Agent, Channel, Scenario, in_background
 from .social import Social
 from .teams import Teams
-from .agenda import CAL_MODES, CAL_RE, CAL_RULE, DELIVER_LENGTHS, FILL_RULE, MEETING_LENGTHS, MISS_LENGTHS, Agenda
+from .agenda import CAL_MODES, CAL_RE, CAL_RULE, DELIVER_LENGTHS, FILL_RULE, MEETING_LENGTHS, MISS_LENGTHS, NOT_YET_RE, Agenda
 from .channels import CHANNEL_MODES, CHANNEL_RE, Channels
 from .everyday import Everyday
 from .feeds import Feeds
@@ -1333,6 +1333,9 @@ class World:
         if out is not None and mode == "meeting_boss" and HOLD_RE.search(text):
             out["hold"] = True  # the boss wants silence for a moment
         text = HOLD_RE.sub("", text)
+        if out is not None and mode == "deliver" and NOT_YET_RE.search(text):
+            out["not_yet"] = True  # what they promised isn't there yet
+        text = NOT_YET_RE.sub("", text)
         text = NOTE_RE.sub("", RITUAL_RE.sub("", text))
         team_acts = TEAM_RE.findall(text) if mode in DECIDE_MODES and self.hr.lead.leads(a) else []
         text = TEAM_RE.sub("", text)
