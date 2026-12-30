@@ -628,6 +628,7 @@ class Agenda:
     def _catchable(self, ch: Channel, rows: list, since: float) -> set[str]:
         made = {p["agent"] for p in self.entries() if p["kind"] == "promise" and p["ch"] == ch.id and p["created"] >= since}
         made |= {e["a"] for e in self.w.private.errands() if e["ch"] == ch.id and e["created"] >= since}  # asking someone right now
+        made |= {j["who"] for j in self.w.works.all() if j["ch"] == ch.id and j["created"] >= since}  # really making it: that is handed over by itself
         return {r["author_id"] for r in rows if r["ts"] >= since and self.s.agent(r["author_id"]) and not self.w.absence(r["author_id"])} - made
 
     def catch(self, ch: Channel, rows: list, since: float, item: dict) -> dict | None:
@@ -795,6 +796,11 @@ class Agenda:
             e["status"] = "cancelled"
             self._update(e)
             return False
+        if self.w.works.handed_over(a, ch, e["what"], self._first_promised(e)):  # you already have the file
+            e["status"] = "done"
+            self._update(e)
+            w.happened("promise", f"{a.name} kept a promise: {e['what']}", a.name)
+            return False
         if now <= e["deadline"]:
             if not e["keeps"] or now < e["deliver_at"]:
                 return False
@@ -852,6 +858,13 @@ class Agenda:
             said = await w.speak(a, ch, "miss", subject=e["what"], answers=e.get("answers"))
         self._ctx.pop(a.id, None)
         return said is not None
+
+    def _first_promised(self, e: dict) -> float:
+        """When this was promised for the first time, before any missed deadlines."""
+        entries = {x["id"]: x for x in self.entries()}
+        while (was := entries.pop(e.get("was"), None)):
+            e = was
+        return e["created"]
 
     def _put_off(self, e: dict, a: Agent) -> None:
         """They had to say that it isn't there yet. That is not a kept promise: they come back to it, just before the deadline or else the next work day."""

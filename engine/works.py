@@ -274,6 +274,15 @@ class Works:
                 self._texts.pop(next(iter(self._texts)))
         return self._texts[j["id"]]
 
+    def handed_over(self, a: Agent, ch: Channel, what: str, since: float) -> bool:
+        """Did `a` finish and post something here after `since` that is what they promised (nearly all its words are in the job)?"""
+        def tokens(text: str) -> set[str]:
+            return {t for t in re.findall(r"\w+", text.lower()) if len(t) > 3}
+        promised = tokens(what)
+        return bool(promised) and any(
+            j["who"] == a.id and j["ch"] == ch.id and j["status"] == "done" and (j.get("ended") or 0) >= since
+            and len(promised & tokens(f"{j['title']} {j['brief']}")) >= 0.75 * len(promised) for j in self.all())
+
     def section(self, a: Agent, recent: str) -> str:
         """For somebody who answers you. `recent`: the last messages."""
         if not self.on:

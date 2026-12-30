@@ -284,6 +284,56 @@ class SkillTests(unittest.TestCase):
         self.assertEqual(len(s.jobs), 1)
 
 
+class PromiseTests(unittest.TestCase):
+    """Something that is really made is handed over by itself, so it can't also be "missed"."""
+
+    def world(self):
+        w, said, _ = make(reply="On it. [[MAKE: design | A launch poster for Boss]]", calendar_enabled=True, promise_keep_chance=0.0)
+        shop(w, result({"p.pdf": b"%PDF"}))
+        return w, said, w.s.agent("priya"), w.s.channel(CH)
+
+    def late(self, w, said):
+        said.clear()
+        w.clock[0] += 5 * 3600
+        run(w.cal.step())
+        return [e["status"] for e in w.cal.entries() if e["kind"] == "promise"]
+
+    def test_no_promise_is_noted_for_what_is_being_made(self):
+        w, _, a, ch = self.world()
+        ask(w, "@priya make us a poster")
+        rows = w.state.recent(ch.id, 10)
+        since = max(r["ts"] for r in rows if r["author_id"] == "player")
+        self.assertIsNone(w.cal.catch(ch, rows, since, {"promise": "Launch poster", "who": a.id, "when": "today"}))
+
+    def test_a_promise_is_kept_once_the_file_is_there(self):
+        w, said, a, ch = self.world()
+        w.cal.add_promise(a, ch, "15:00", "Launch poster for Boss's launch")
+        ask(w, "@priya make us a poster")
+        self.assertEqual((self.late(w, said), said), (["done"], []))
+
+    def test_also_one_that_was_already_carried_over(self):
+        w, said, a, ch = self.world()
+        e = w.cal.add_promise(a, ch, "15:00", "Launch poster")
+        ask(w, "@priya make us a poster")
+        w.clock[0] += 4 * 3600 + 60
+        w.cal._update({**e, "status": "missed"})
+        w.cal._carry(e, a, w.now())
+        run(w.cal.step())
+        self.assertEqual([x["status"] for x in w.cal.entries() if x["kind"] == "promise"], ["missed", "done"])
+
+    def test_another_promise_or_an_older_file_does_not_count(self):
+        for what, first in (("Budget for the launch website", False), ("Launch poster", True)):
+            with self.subTest(what=what):
+                w, said, a, ch = self.world()
+                if first:
+                    ask(w, "@priya make us a poster")
+                    w.clock[0] += 60
+                w.cal.add_promise(a, ch, "15:00", what)
+                if not first:
+                    ask(w, "@priya make us a poster")
+                self.assertEqual(self.late(w, said)[0], "missed")
+
+
 class TimeTests(unittest.TestCase):
     def world(self, reply="On it. [[MAKE: design | A poster for the launch]]", **kw):
         w, said, llm = make(reply=reply, work_time=1.0, **kw)
