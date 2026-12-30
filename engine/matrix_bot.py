@@ -49,13 +49,15 @@ def formatted(text: str) -> str | None:
     return out.replace("\n", "<br>")
 
 
-def message(text: str, kind: str = "m.text", thread: str | None = None) -> dict:
+def message(text: str, kind: str = "m.text", thread: str | None = None, quote: str | None = None) -> dict:
     content = {"msgtype": kind, "body": text}
     if (rich := formatted(text)):
         content |= {"format": "org.matrix.custom.html", "formatted_body": rich}
     if thread:
-        content["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread, "is_falling_back": True,
-                                   "m.in_reply_to": {"event_id": thread}}
+        content["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread, "is_falling_back": quote is None,
+                                   "m.in_reply_to": {"event_id": quote or thread}}
+    elif quote:
+        content["m.relates_to"] = {"m.in_reply_to": {"event_id": quote}}
     return content
 
 
@@ -71,6 +73,7 @@ class Office:
         self.world.meeting_rooms = True
         self.world.show_typing = self._show_typing
         self.world.max_channels = 500  # no limit of its own
+        self.world.can_quote = True
         self.world.own_reactions = True  # everyone reacts under their own name
         self.rooms: dict[str, str] = {}  # channel id -> room id
         self.keys_by_room: dict[str, str] = {}
@@ -530,7 +533,7 @@ class Office:
         if uid in (self.members.get(room) or ()):  # somebody who still has to walk in isn't typing yet
             await self._typing(room, uid, on)
 
-    async def _say(self, channel_id: str, agent: Agent | None, text: str, waited: float = 0.0) -> str | None:
+    async def _say(self, channel_id: str, agent: Agent | None, text: str, waited: float = 0.0, quote: str | None = None) -> str | None:
         if agent is None:
             await self.notice(channel_id, text)
             return None
@@ -553,7 +556,7 @@ class Office:
             await self._typing(room, uid, True)
             await asyncio.sleep(typing)
             await self._typing(room, uid, False)
-        content = message(text, thread=thread)
+        content = message(text, thread=thread, quote=quote)
         boss = self.scenario.player_name
         if re.search(rf"@{re.escape(boss)}\b", text, flags=re.I):  # "@Boss" written by an agent becomes a real ping
             content["m.mentions"] = {"user_ids": [self.mx.uid(BOSS)]}

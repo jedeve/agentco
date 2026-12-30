@@ -231,7 +231,7 @@ it to your own devices. `tailscale funnel` would open it to the whole internet: 
 - Everyone has a status: a green dot at work, grey when away (in a meeting, in the evening, or still owing you an answer), a ring when
   offline (sick, on leave, night, weekend). Element web also shows a reason next to the name, such as 🗓️ *In a meeting*. That part is new
   in Matrix, so other apps may show only the dot. Set up before this existed? `make start`, then `make restart`.
-- A reply or a thread works as in Discord. A meeting gets a channel of its own instead of a thread (see below).
+- A reply or a thread works as in Discord, and here people also quote your message when they answer it late. A meeting gets a channel of its own instead of a thread (see below).
 - A second device may be asked to "confirm your digital identity": choose *Use another device* and confirm on the first one.
 - Nothing is encrypted end to end (it is your own server). Element says so in each room.
 - `matrix/data` holds the keys, the passwords and the chat itself. It is not in git; back it up if you want to keep it.
@@ -258,8 +258,10 @@ it to your own devices. `tailscale funnel` would open it to the whole internet: 
   replying to. This works for team members too.
 - **Threads:** open a thread on a message and write in it: the person whose message it was answers there, and keeps answering you.
   Name others to bring them in. A thread has its own history, everyone in the channel can take part, and nobody starts
-  background talk there. Characters can't open threads or use the Reply button themselves: Discord doesn't offer replies to webhooks,
-  which is what gives everyone their own name and face, so among themselves they keep using `@name`.
+  background talk there. Characters don't open threads themselves; among each other they use `@name`.
+- **They quote you** (Matrix only) when it would otherwise be unclear what they are answering: they were away or busy, you asked several
+  things in a row, or they come back to something they promised, and others wrote in the channel since. An answer right under your message has no quote.
+  Messages from before a restart can't be quoted. Discord doesn't offer replies to webhooks, which is what gives everyone their own name and face.
 
 ### New channels
 

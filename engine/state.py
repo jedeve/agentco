@@ -220,6 +220,10 @@ class State:
         row = self.db.execute("SELECT ts FROM messages WHERE channel=? ORDER BY id DESC LIMIT 1", (channel,)).fetchone()
         return row[0] if row else None
 
+    def moved_on(self, channel: str, mid: int, author_id: str) -> bool:
+        """Has anybody else said something in this channel since that message?"""
+        return self.db.execute("SELECT 1 FROM messages WHERE channel=? AND id>? AND author_id NOT IN (?,'system') LIMIT 1", (channel, mid, author_id)).fetchone() is not None
+
     def last_message_by(self, channel: str, author_id: str) -> float | None:
         row = self.db.execute("SELECT ts FROM messages WHERE channel=? AND author_id=? ORDER BY id DESC LIMIT 1", (channel, author_id)).fetchone()
         return row[0] if row else None

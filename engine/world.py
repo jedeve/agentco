@@ -65,6 +65,7 @@ SHEET_WHOLE = ("\nFor a new version the limits on tables, columns and rows above
                "No allocation, unless the file has that. A total row that is in the file is the only total: then \"totals\" is false.")
 
 # say(channel_id, agent_or_None, text, waited=seconds already spent generating) -> id of the posted message, if known; agent None = narrator
+# With World.can_quote it may also get quote=<id of the message this replies to>.
 SayFn = Callable[[str, "Agent | None", str], Awaitable["int | None"]]
 # put_reaction(channel_id, message id, emoji) -> whether it worked
 ReactFn = Callable[[str, int, str], Awaitable[bool]]
@@ -189,6 +190,7 @@ class World:
         self.send_file = send_file
         self.put_reaction = put_reaction
         self.answering_later: defaultdict[str, int] = defaultdict(int)  # who still owes you an answer
+        self.can_quote = False  # the front-end can post a message as a reply to another one
         self.own_reactions = False  # the front-end can react in a character's own name: put_reaction also gets who
         self.start_thread = start_thread
         self.show_typing: Callable[[str, Agent, bool], Awaitable[None]] | None = None  # set by the front-end: someone starts or stops typing
@@ -275,9 +277,16 @@ class World:
             return await asyncio.to_thread(fn, *args)
         return call
 
-    async def say(self, ch_id: str, a: Agent | None, text: str, waited: float = 0.0):
-        """Post it in the chat, unless it is said in a meeting you are not in."""
-        return None if in_background(ch_id) else await self._say(ch_id, a, text, waited)
+    async def say(self, ch_id: str, a: Agent | None, text: str, waited: float = 0.0, quote: int | str | None = None):
+        """Post it in the chat, unless it is said in a meeting you are not in. `quote`: the chat's id of the message it replies to."""
+        return None if in_background(ch_id) else await self._say(ch_id, a, text, waited, **({"quote": quote} if quote is not None else {}))
+
+    def quote(self, ch: Channel, a: Agent, answers: int | None) -> int | str | None:
+        """What to post an answer to the message `answers` (its id in the history) as a reply to: that message, but only if
+        others wrote something since. Right under it, a quote says nothing new."""
+        if answers is None or not self.can_quote or not self.state.moved_on(ch.id, answers, a.id):
+            return None
+        return self.reactions.ref(ch, answers)
 
     # --- background tasks ---------------------------------------------
     def schedule(self, coro) -> asyncio.Task:
@@ -1276,9 +1285,10 @@ class World:
 
     async def speak(
         self, a: Agent, ch: Channel, mode: str, subject: str | None = None, addressee: Agent | None = None, depth: int = 0,
-        out: dict | None = None, link: dict | None = None, credit: str | None = None,
+        out: dict | None = None, link: dict | None = None, credit: str | None = None, answers: int | None = None,
     ) -> str | None:
-        """`link`: {"url", "title"} that code puts under the message. `credit`: for a photo that is uploaded right after it."""
+        """`link`: {"url", "title"} that code puts under the message. `credit`: for a photo that is uploaded right after it.
+        `answers`: the boss's message this is an answer to (its id in the history), quoted if the chat has moved on."""
         if self.blocked():
             return None
         st = self.s.settings
@@ -1293,6 +1303,9 @@ class World:
             await self.works.skills.learn()
         try:
             prompt = self.user_prompt(a, ch, mode, subject, addressee)
+            if mode in ("reply", "callback") and self.quote(ch, a, answers) is not None:  # what they say has to fit what is quoted
+                prompt += (f"\nWHICH MESSAGE: others wrote more since. You are answering this message of the boss, which is quoted above yours: "
+                           f"\"{self.reactions.plain(answers)[:400]}\". Keep in mind what was said after it, but don't answer the later messages here.")
             raw = await self.complete(model, self.system_prompt(a, ch, mode), prompt, tokens, what=mode_name(mode), who=a.name, place=f"#{ch.label}")
         except Exception:
             log.exception("LLM call failed for %s", a.id)
@@ -1402,7 +1415,7 @@ class World:
         elif credit:
             shown += f"\n-# Photo: {credit}"
             noted += f" (posted a photo: {subject})"
-        ref = await self.say(ch.id, a, shown, waited=OUT_LOUD if mode in MEETING_MODES else max(0.0, self.now() - started))
+        ref = await self.say(ch.id, a, shown, waited=OUT_LOUD if mode in MEETING_MODES else max(0.0, self.now() - started), quote=self.quote(ch, a, answers))
         self.reactions.posted(ch, ref, self.state.add_message(ch.id, a.id, a.name, a.role, noted, True, ts=self.now()), a.id)
         self.state.call_shown(raw)
         if photo:
@@ -1420,7 +1433,7 @@ class World:
             cal_markers = [(k, b) for k, b in cal_markers if k.upper() != "PROMISE" or not self.mentioned_at(handles, b.split("|")[-1])]
             self.private.send(a, ch, asks)
         if cal_markers:
-            self.cal.register(a, ch, cal_markers, boss=mode in BOSS_MODES or mode == "meeting_boss")
+            self.cal.register(a, ch, cal_markers, boss=mode in BOSS_MODES or mode == "meeting_boss", answers=answers)
         if doc_request:
             asked = mode in BOSS_MODES
             if not asked:
@@ -1509,37 +1522,37 @@ class World:
         chance = a.busy_chance if a.busy_chance is not None else self.s.settings.busy_chance
         return not ch.private and not self.meetings.still_here(ch.id) and not self.absence(a.id) and self.rng.random() < chance
 
-    async def _callback(self, a: Agent, ch: Channel, responders: list[Agent], addressed: bool) -> None:
+    async def _callback(self, a: Agent, ch: Channel, responders: list[Agent], addressed: bool, answers: int | None = None) -> None:
         self.answering_later[a.id] += 1  # shows as away until the answer is there
         try:
             await self.sleep(self.rng.uniform(*self.s.settings.callback_delay_seconds))
             if self.paused:
                 return
             async with self.locks[ch.id]:
-                await self._answer(a, ch, "callback", responders, addressed)
+                await self._answer(a, ch, "callback", responders, addressed, answers)
             if self.s.settings.memory_enabled:
                 await self.reflect(ch, notes=False)
         finally:
             self.answering_later[a.id] -= 1
 
-    async def _late_reply(self, a: Agent, ch: Channel, delay: float, responders: list[Agent], addressed: bool) -> None:
+    async def _late_reply(self, a: Agent, ch: Channel, delay: float, responders: list[Agent], addressed: bool, answers: int | None = None) -> None:
         self.answering_later[a.id] += 1  # shows as away until the answer is there
         try:
             await self.sleep(delay)
             if self.paused:
                 return
             async with self.locks[ch.id]:
-                await self._answer(a, ch, "reply", responders, addressed)
+                await self._answer(a, ch, "reply", responders, addressed, answers)
             if self.s.settings.memory_enabled:
                 await self.reflect(ch, notes=False)
         finally:
             self.answering_later[a.id] -= 1
 
-    async def _answer(self, a: Agent, ch: Channel, mode: str, responders: list[Agent], addressed: bool) -> None:
+    async def _answer(self, a: Agent, ch: Channel, mode: str, responders: list[Agent], addressed: bool, answers: int | None = None) -> None:
         """The real answer to the boss, now or later. A message meant for everyone then opens the floor: a few colleagues
         may answer too (each can pass). Otherwise someone occasionally chimes in anyway, like in a real office."""
         info: dict = {}
-        if await self.speak(a, ch, mode, out=info) is None or addressed or ch.private:
+        if await self.speak(a, ch, mode, out=info, answers=answers) is None or addressed or ch.private:
             return
         st = self.s.settings
         if info.get("group"):
@@ -1606,7 +1619,7 @@ class World:
                 last = self.state.last_agent_speaker(ch.id) if ch.thread else None
                 staff_hits = [p for p in (self.teams.by_id(ch, to), self.teams.by_id(ch, last)) if p]
             if staff_hits:
-                await self.teams.answer_boss(staff_hits[0], ch, text)  # you spoke to someone on a team
+                await self.teams.answer_boss(staff_hits[0], ch, text, mid)  # you spoke to someone on a team
                 if self.s.settings.memory_enabled:
                     self.schedule(self.reflect(ch))
                 return
@@ -1619,15 +1632,15 @@ class World:
                 if i > 0:
                     await self.speak(a, ch, "react")
                 elif self._is_busy(a, ch) and await self.speak(a, ch, "stall") is not None:
-                    self.schedule(self._callback(a, ch, responders, addressed))  # "give me a few minutes" ... then the real answer
+                    self.schedule(self._callback(a, ch, responders, addressed, mid))  # "give me a few minutes" ... then the real answer
                 else:
                     delay = self.attention_delay(a, ch, addressed)
                     if delay >= LONG_WAIT:  # away from the keyboard: answers later, without blocking the channel
-                        self.schedule(self._late_reply(a, ch, delay, responders, addressed))
+                        self.schedule(self._late_reply(a, ch, delay, responders, addressed, mid))
                     else:
                         if delay > 0:
                             await self.sleep(delay)
-                        await self._answer(a, ch, "reply", responders, addressed)
+                        await self._answer(a, ch, "reply", responders, addressed, mid)
         if self.s.settings.memory_enabled:
             self.schedule(self.reflect(ch))
 

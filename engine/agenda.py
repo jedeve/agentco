@@ -550,8 +550,10 @@ class Agenda:
     def promises(self, aid: str | None = None) -> list[dict]:
         return [e for e in self.entries() if e["kind"] == "promise" and e["status"] == "pending" and (aid is None or e["agent"] == aid)]
 
-    def add_promise(self, a: Agent, ch: Channel, when: str, what: str, ask: Agent | None = None, always: bool = False) -> dict | None:
-        """`ask`: the colleague they have to ask before they can deliver. `always`: also when they have a lot open already (agreed in a meeting)."""
+    def add_promise(self, a: Agent, ch: Channel, when: str, what: str, ask: Agent | None = None, always: bool = False,
+                    answers: int | None = None) -> dict | None:
+        """`ask`: the colleague they have to ask before they can deliver. `always`: also when they have a lot open already (agreed in a meeting).
+        `answers`: the boss's message it was promised in answer to (its id in the history)."""
         w, st = self.w, self.s.settings
         parsed = parse_when(when, w.local_now(), st.work_hours, day_only_ok=True)
         what = re.sub(r"\s+", " ", what).strip()[:140]
@@ -564,7 +566,7 @@ class Agenda:
         mine = self.promises(a.id)
         if (len(mine) >= st.max_pending_promises and not always) or any(p["ch"] == ch.id and (p["what"].lower() in what.lower() or what.lower() in p["what"].lower()) for p in mine):
             return None
-        entry = self._promise_entry(a, ch.id, what, deadline, now, 0, st.promise_keep_chance, ask=ask.id if ask else None)
+        entry = self._promise_entry(a, ch.id, what, deadline, now, 0, st.promise_keep_chance, ask=ask.id if ask else None, answers=answers)
         self.save(self.entries() + [entry])
         w.happened("promise", f"{a.name} promised, by {self._day_label(deadline)} {hhmm(deadline, w.tz)}: {what}", a.name)
         if st.memory_enabled:
@@ -572,13 +574,13 @@ class Agenda:
         return entry
 
     def _promise_entry(self, a: Agent, ch_id: str, what: str, deadline: float, now: float, carried: int, keep_chance: float,
-                       deliver_at: float | None = None, ask: str | None = None) -> dict:
+                       deliver_at: float | None = None, ask: str | None = None, answers: int | None = None) -> dict:
         w = self.w
         if deliver_at is None:  # they deliver somewhere in the window before the deadline, not exactly on it
             deliver_at = now + (deadline - now) * w.rng.uniform(0.35, 0.9)
         return {"id": self._new_id(), "kind": "promise", "agent": a.id, "what": what, "ch": ch_id, "deadline": deadline,
                 "deliver_at": deliver_at, "keeps": w.rng.random() < keep_chance, "carried": carried, "tries": 0,
-                "status": "pending", "created": now, "ask": ask}
+                "status": "pending", "created": now, "ask": ask, "answers": answers}
 
     def settle(self, a: Agent, ch: Channel, b: Agent) -> None:
         """`a` has just asked `b` and reported back here: an open promise to do exactly that is kept."""
@@ -619,7 +621,7 @@ class Agenda:
             return None  # the same errand, said again in other words
         if parse_when(when, self.w.local_now(), self.s.settings.work_hours, day_only_ok=True) is None and not re.search(r"week|month|year", when, re.I):
             when = "today"
-        p = self.add_promise(a, ch, when, what, ask)
+        p = self.add_promise(a, ch, when, what, ask, answers=next((r["id"] for r in reversed(rows) if r["author_id"] == PLAYER), None))
         log.info("Promise without a marker from %s (%s): %s", a.id, when, "stored" if p else "not stored")
         return p
 
@@ -796,7 +798,7 @@ class Agenda:
             self._ctx[a.id] = {"told": told}
             try:
                 async with w.locks[ch.id]:
-                    said = await w.speak(a, ch, "deliver", subject=e["what"])
+                    said = await w.speak(a, ch, "deliver", subject=e["what"], answers=e.get("answers"))
             finally:
                 self._ctx.pop(a.id, None)
             if said is not None or e["tries"] >= 2:  # a PASS means the boss no longer needs it
@@ -822,7 +824,7 @@ class Agenda:
         if self.s.settings.memory_enabled:
             self.state.add_memory(a.id, f"I missed my deadline for '{e['what']}'" + ("" if final else " and said I'd do it " + self._ctx[a.id]["when"]), 2, now)
         async with w.locks[ch.id]:
-            said = await w.speak(a, ch, "miss", subject=e["what"])
+            said = await w.speak(a, ch, "miss", subject=e["what"], answers=e.get("answers"))
         self._ctx.pop(a.id, None)
         return said is not None
 
@@ -873,7 +875,7 @@ class Agenda:
         deadline = start + timedelta(hours=3)
         deliver_at = start + timedelta(hours=w.rng.uniform(0.3, 2.5))
         new = self._promise_entry(a, e["ch"], e["what"], deadline.timestamp(), w.now(), e["carried"] + 1,
-                                  min(0.95, st.promise_keep_chance + 0.15), deliver_at=deliver_at.timestamp(), ask=e.get("ask"))
+                                  min(0.95, st.promise_keep_chance + 0.15), deliver_at=deliver_at.timestamp(), ask=e.get("ask"), answers=e.get("answers"))
         self.save(self.entries() + [new])
         return new
 
@@ -991,8 +993,9 @@ class Agenda:
         return text[:1900]
 
     # --- from the speak() hook ------------------------------------------------------------------------------------
-    def register(self, a: Agent, ch: Channel, markers: list[tuple[str, str]], boss: bool = False) -> None:
-        """Markers found in something `a` just said. `boss`: it was an answer to the boss, who then hears what could not be added."""
+    def register(self, a: Agent, ch: Channel, markers: list[tuple[str, str]], boss: bool = False, answers: int | None = None) -> None:
+        """Markers found in something `a` just said. `boss`: it was an answer to the boss, who then hears what could not be added.
+        `answers`: the id of the boss's message it was an answer to."""
         if not self.enabled or self.w.absence(a.id):
             return
         failed, clashes, promises = [], [], 0
@@ -1032,7 +1035,7 @@ class Agenda:
             elif promises < 2:
                 promises += 1
                 ask = [m for m in named if m.id != a.id]
-                if self.add_promise(a, ch, when, what, ask[0] if ask else None) is None:
+                if self.add_promise(a, ch, when, what, ask[0] if ask else None, answers=answers) is None:
                     log.info("Promise from %s not stored (unreadable or too far away, a duplicate, or too many open): %s", a.id, body.strip())
         self.w.leave.adopt()
         if (text := " ".join(x for x in clashes if x)):

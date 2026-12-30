@@ -584,7 +584,7 @@ class Teams:
     def by_id(self, ch: Channel, pid: str | None) -> Agent | None:
         return next((p for p in self.in_channel(ch) if p.id == pid), None)
 
-    async def staff_say(self, p: Agent, ch: Channel, task: str, must: bool, hint: str = "SHORT: one short sentence.") -> str | None:
+    async def staff_say(self, p: Agent, ch: Channel, task: str, must: bool, hint: str = "SHORT: one short sentence.", answers: int | None = None) -> str | None:
         w, st = self.w, self.s.settings
         if w.blocked():
             return None
@@ -607,13 +607,13 @@ class Teams:
         text = w.trim(re.sub(rf"@{re.escape(self.s.player_name)}\b[,:]?\s*", "", text, flags=re.I).strip())
         if not text or is_pass(text) or (not must and w.echoes(ch, text)):
             return None
-        ref = await w.say(ch.id, p, text, waited=max(0.0, w.now() - started))
+        ref = await w.say(ch.id, p, text, waited=max(0.0, w.now() - started), quote=w.quote(ch, p, answers))
         w.reactions.posted(ch, ref, w.state.add_message(ch.id, p.id, p.name, p.role, text, True, ts=w.now()), p.id)
         w.state.call_shown(raw)
         return text
 
-    async def answer_boss(self, p: Agent, ch: Channel, boss_text: str) -> bool:
-        """The boss addressed a team member directly: they answer, and their manager may step in."""
+    async def answer_boss(self, p: Agent, ch: Channel, boss_text: str, answers: int | None = None) -> bool:
+        """The boss addressed a team member directly: they answer, and their manager may step in. `answers`: the id of that message in the history."""
         w = self.w
         m = self.manager_of(p)
         if self.s.settings.human_latency:
@@ -626,7 +626,7 @@ class Teams:
             f"Answer them directly, as someone who works for {m.name} and doesn't often get the founder's attention. "
             "You only know your own work; if it's beyond you, say so or point to your manager."
         )
-        said = await self.staff_say(p, ch, task, True, hint)
+        said = await self.staff_say(p, ch, task, True, hint, answers)
         if said and m and not w.absence(m.id) and w.rng.random() < self.s.settings.staff_manager_chance:
             await w.speak(m, ch, "react")
         return said is not None

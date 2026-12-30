@@ -47,6 +47,14 @@ class Reactions:
         t = next((t for t in reversed(self.refs.values()) if last and t["mid"] == last[0]["id"]), None)
         return t if t and t["author"] != a.id and a.name not in self._names(t) and len(self._names(t)) < MAX_PER_MESSAGE else None
 
+    def ref(self, ch: Channel, mid: int) -> int | str | None:
+        """The chat's own id of a message in the history, if it is still known."""
+        return next((t["ref"] for t in reversed(self.refs.values()) if t["mid"] == mid and t["channel"] == ch.id), None)
+
+    def plain(self, mid: int) -> str:
+        """What a message said, without the reactions noted behind it."""
+        return NOTE_RE.sub("", self.state.message_text(mid) or "")
+
     def rule(self, mode: str) -> str:
         return (
             "EMOJI REACTION: people often just put an emoji on a message. To do that to the LAST message above, write only [[REACT: one emoji]] "

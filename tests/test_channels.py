@@ -106,7 +106,7 @@ class BossFirstTests(unittest.TestCase):
         w.s.settings.memory_enabled = False
         inner, typing = w.say, asyncio.Event()
 
-        async def slow(ch, agent, text, waited=0.0):
+        async def slow(ch, agent, text, waited=0.0, quote=None):
             if text == "two":
                 typing.set()
                 await asyncio.sleep(5)

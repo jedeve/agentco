@@ -150,7 +150,7 @@ class TeamTests(unittest.TestCase):
 
         said = []
 
-        async def cap(ch, a, t, waited=0.0):
+        async def cap(ch, a, t, waited=0.0, quote=None):
             said.append(a.id)
 
         w.say = cap
