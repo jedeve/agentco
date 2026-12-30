@@ -195,7 +195,7 @@ class OfficePC:
     async def _state(self, request: web.Request) -> web.Response:
         w = self._world(request)
         limits = w.s.stat_limits
-        return web.json_response({
+        answer = web.json_response({
             "companies": [{"key": o.scenario.key, "name": o.scenario.company} for o in self.bot.offices],
             "setup": self.founder.status if self.founder else None,
             "commands": overview(w.s.agents) if getattr(self.bot, "typed_commands", False) else [],
@@ -204,15 +204,18 @@ class OfficePC:
             "stats": [{"name": k, "value": v, "max": limits[k][1] if k in limits and limits[k][0] == 0 and limits[k][1] <= 1000 else None} for k, v in w.state.stats().items()],
             "ongoing": w.story_lines(), "projects": w.projects.view(), "holidays": self._holidays(w), "leave": w.leave.view(),
             "out": [{"name": w.s.agent(i).name, "back": w.back_day(w.absence(i)['until'])} for i in sorted(w.absent_ids())],
-            "people": [{"id": a.id, "name": a.name, "role": a.role} for a in w.s.agents],
+            "people": [{"id": a.id, "name": a.name, "role": a.role, "email": w.mail.email(a.id)} for a in w.s.agents],
+            "email": w.mail.email("player"), "company_email": w.mail.company_email(),
             "away": w.away.view(), "can_away": w.s.settings.contacts_enabled, "days_off": w.leave.coming(),
             "contacts": w.contacts.view(), "press": w.contacts.press() if w.s.settings.contacts_enabled else [], "money": w.projects.money(),
             "calendar": self._calendar(w), "mails": w.mail.view(), "employees": self._employees(w), "tree": self._tree(w),
             "files": [{"place": f["place"], "id": f["id"], "ts": f["ts"], "from": f["author"] or w.s.player_full_name, "title": f["title"], "name": f["name"], "size": f["size"],
                        "outside": bool(f["outside"]), "root": f["root"], "shared": f["shared"],
                        "versions": [{**v, "by": v["by"] or w.s.player_full_name} for v in f["versions"]]} for f in w.state.files()],
-            "groups": [{"id": f"group:{g}", "name": f"{g}@", "size": len(m)} for g, m in w.mail.groups().items()],
+            "groups": [{"id": f"group:{g}", "name": f"{g}@", "email": w.mail.email(f"group:{g}"), "size": len(m)} for g, m in w.mail.groups().items()],
         })
+        answer.enable_compression()  # it is asked for every ten seconds, and full calendars are long
+        return answer
 
     @staticmethod
     def _notice(w) -> str:
@@ -235,7 +238,7 @@ class OfficePC:
             hours = w.policy.hours_of(a.id)
             boss = w.s.agent(a.reports_to)
             out.append({
-                "id": a.id, "name": a.name, "role": a.role, "manager": boss.name if boss else "You",
+                "id": a.id, "name": a.name, "role": a.role, "email": w.mail.email(a.id), "manager": boss.name if boss else "You",
                 "status": text or {"online": "At work", "away": "Away", "offline": "Not in"}[presence],
                 "back": w.back_day(away["until"]) if away else "",
                 "salary": a.salary or None, "hired": r["hired_ts"] if r else None, "raised": r["last_raise_ts"] if r else None,
@@ -296,7 +299,7 @@ class OfficePC:
         if not w.cal.enabled:
             return []
         out = []
-        for e in sorted(w.cal.entries(), key=lambda e: e.get("start", 0)):
+        for e in sorted(w.cal.entries() + w.everyday.view(), key=lambda e: e.get("start", 0)):
             if e["kind"] != "event" or e["status"] == "cancelled":
                 continue
             people = [a for a in (w.s.agent(i) for i in [e["agent"], *e["with"]]) if a]

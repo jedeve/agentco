@@ -477,6 +477,10 @@ somebody because of what is going on, and gives them something they want, someth
 - Tune with `max_contacts` (6), `contact_gap_days` (4) and `contact_mails_per_day` (2), or turn it off with `contacts_enabled: false`. A contact costs one call to the main model every few days or when
   something concerns them, and an answer to your mail costs two (one cheap).
 
+**E-mail addresses.** Everybody has one that looks real. They only work in here, since nothing is sent outside the program: `first.last@` your company's domain for colleagues, `<channel>@` for groups and
+`info@` for the company itself (one person looks after it). The domain is made from the company name and ends as it would in your country (`.nl`, `.at`, `.co.uk`, otherwise `.com`), so it may happen to exist in real life: don't copy one into
+your real mail program. `domain:` in `scenario.yaml` picks another one. In *Write mail* you can type an address. Type one outside the company that nobody has, and somebody is invented to read it and answers you.
+
 ## Social life: relationships, running gags, personal arcs, polls
 
 Switch the whole layer off with `social_enabled: false`.
@@ -509,6 +513,12 @@ shows in the chat). Turn it off with `calendar_enabled: false`.
   sometimes say something about it (`meeting_recap_chance`). A visit, test or call that nobody acts out gets a result when it is over, in line with the storylines and what is
   already known. Only those who were there know it, so ask them (`appointment_results`, one call to the main model each). `/calendar [person]` lists what is on; `/meeting person when title` books
   one yourself ("now", "15:00-16:00", "tomorrow 09:30-10:30", "in 20 minutes"), and that one is really held (see below).
+- **Everyday work fills the rest.** Everybody has a few ordinary things a day, for this week and the next: reviews with colleagues, supplier calls, visits, desk work,
+  now and then the dentist. On top of that come stand-ups, weekly team meetings, one-on-ones and a leads meeting, four weeks ahead, which follow from who reports to whom.
+  See them in the office PC by ticking colleagues, or with `/calendar person`. It is background: nobody acts it out or reports on it, people are away for the meetings (at most
+  two hours a day each) but not for desk work, and it gives way to anything real, so it never moves your meetings or makes a promise late. You can have one removed or
+  moved like any other entry, and *"fewer meetings"* means fewer of these too. The standing meetings cost nothing; the rest is one call to the main model per 10 people
+  per week. Settings: `everyday_each` (entries per person per week, default 5; 0 = only the standing meetings) and `everyday_enabled`.
 - **Ask, and it is added.** Ask someone to put something on the calendar and they do it in that same message, up to 60 days ahead, also for a
   colleague. If a time can't be read they tell you, instead of it silently not happening. Ask *everyone* to add their appointments ("can you all fill
   in your calendars?") and one model call works out what each person has coming up, from the chat, their memories, promises and job; code
@@ -728,6 +738,7 @@ Fields:
 | field | meaning |
 |---|---|
 | `company`, `tagline`, `setting` | injected into every agent's prompt |
+| `domain` | optional, of the e-mail addresses (made from the company name and the country if left out) |
 | `language` | what everyone writes in; default English |
 | `player` | `name` (what people call you in chat, and your `@name`), optional `last_name` (added in documents), `title` |
 | `stats` / `stat_limits` | any numbers you want to track, with optional `[min, max]` |

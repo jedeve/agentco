@@ -76,6 +76,8 @@ class Channel:
     @property
     def label(self) -> str:
         """How prompts name this place."""
+        if in_background(self.id):
+            return f"{self.thread} (a meeting without the boss)"
         if self.id.partition(THREAD_SEP)[2].startswith("!"):  # a Matrix room of its own
             return f"{self.thread} (a channel just for this meeting)"
         return f"{base_id(self.id)} (in the thread \"{self.thread}\")" if self.thread else self.id
@@ -85,8 +87,15 @@ THREAD_SEP = "~"  # a thread is a channel with id "<channel>~<thread id>"; it ha
 # A meeting on Matrix has a room of its own: "<channel>~!<room id>". Only the people in the meeting are in it (Scenario.attending).
 
 
+BACKGROUND = "background-"  # "<channel>~background-<meeting id>": a meeting you are not in. It is kept, but nothing of it is ever posted.
+
+
 def base_id(cid: str) -> str:
     return cid.split(THREAD_SEP, 1)[0]
+
+
+def in_background(cid: str) -> bool:
+    return cid.partition(THREAD_SEP)[2].startswith(BACKGROUND)
 
 
 SOCIAL_IDS = {"off-topic", "offtopic", "random", "social", "lounge", "banter", "canteen", "fun"}
@@ -229,6 +238,8 @@ class Settings:
     max_promise_carry: int = 2  # how many times a missed promise is rescheduled before they give up and apologise
     max_pending_promises: int = 3  # open promises per person
     appointment_results: bool = True  # a visit, test or call that is only on the calendar gets a result when it is over, which those who were there know (one call to the main model each)
+    everyday_enabled: bool = True  # ordinary work on everybody's calendar: stand-ups, one-on-ones, reviews, supplier calls (engine/everyday.py)
+    everyday_each: float = 5  # such entries per person per week, on top of the standing meetings (one call to the main model per 10 people per week; 0 = only standing meetings, no calls)
     meeting_recap_chance: float = 0.35  # chance someone says something about a meeting when it ends
     # meetings that are really held, in a channel of their own (Matrix) or a thread (Discord) (engine/meetings.py)
     meetings_enabled: bool = True
@@ -295,6 +306,7 @@ class Scenario:
     attending: dict[str, list[str]] = field(default_factory=dict)  # meeting room -> who is in it, where that differs from the parent channel
     language: str = ""  # what everyone writes in; empty = English
     player_last_name: str = ""  # optional; only used where a full name belongs, such as documents
+    domain: str = ""  # of the e-mail addresses; empty = made from the company name and the country
 
     @property
     def player_full_name(self) -> str:
@@ -442,6 +454,10 @@ def load_scenario(path: str | Path) -> Scenario:
     stats = {str(k): float(v) for k, v in (raw.get("stats") or {}).items()}
     limits = {str(k): (float(v[0]), float(v[1])) for k, v in (raw.get("stat_limits") or {}).items()}
 
+    domain = str(raw.get("domain") or "").strip().lower()
+    if domain and not re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z]{2,24}", domain):
+        raise ScenarioError("domain: use a name such as mycompany.com")
+
     return Scenario(
         key=key,
         company=str(_req(raw, "company", "scenario")),
@@ -449,6 +465,7 @@ def load_scenario(path: str | Path) -> Scenario:
         setting=str(_req(raw, "setting", "scenario")).strip(),
         player_name=str(player.get("name", "Boss")),
         player_title=str(player.get("title", "Founder & CEO")),
+        domain=domain,
         language=" ".join(str(raw.get("language") or "").split())[:40],
         player_last_name=str(player.get("last_name") or "").strip(),
         settings=settings,

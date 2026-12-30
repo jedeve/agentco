@@ -1,8 +1,9 @@
-"""Meetings that are really held, in a chat channel of their own (Matrix) or a thread (Discord) you can walk into.
+"""Meetings that are really held: with you in a chat channel of their own (Matrix) or a thread (Discord), without you in the background.
 
 Meetings come out of the conversation: you say you want to sit down with someone, a character feels something needs a meeting, or
 HR wants to talk to an applicant. The model marks that in its message ([[MEETING: ...]]); code books it. The calendar (agenda.py)
 decides when it starts: the channel opens, people talk their way through an agenda, you can join in, and at the end there are notes.
+A meeting you are not expected at goes the same way, but no channel opens and nothing is posted: you only get the notes (the Debug window has the talk).
 Decisions are remembered and action items become promises. Other calendar entries just mean that people are away for a while.
 
 A job interview is the same thing with a guest: the applicant. A guest is not staff. They know what an outsider knows (never the
@@ -19,7 +20,7 @@ from typing import TYPE_CHECKING
 
 from .agenda import parse_when
 from .debug import mode_name
-from .scenario import THREAD_SEP, Agent, Channel, base_id
+from .scenario import BACKGROUND, THREAD_SEP, Agent, Channel, base_id, in_background
 
 if TYPE_CHECKING:  # pragma: no cover
     from .world import World
@@ -174,7 +175,8 @@ class Meetings:
             "If the boss named no time, choose one soon when nobody who attends is busy. If they just want your answer here in the chat, answer; don't make a meeting of it. "
             "For a meeting use this marker and not EVENT. Never mention the marker."
         )
-        out += (f"\nWHERE MEETINGS ARE: at the start time each one opens by itself in {self.where} in this chat, and the boss is called in there if invited. "
+        out += (f"\nWHERE MEETINGS ARE: at the start time a meeting with the boss opens by itself in {self.where} in this chat, and the boss is called in there. "
+                "One without the boss is held among yourselves: there is nothing in the chat to read or join, and the boss gets the notes. If the boss wants to be at one, it has to be changed before it starts. "
                 "Until then there is nothing to join. If the boss asks where to go, say that in your own words.")
         if a.hr:
             out += " For a job interview use the HR interview marker instead."
@@ -292,7 +294,7 @@ class Meetings:
         """You haven't picked anybody and nobody has been interviewed yet: HR arranges it. For a new colleague you are invited, for a team member they
         do it themselves. At most two per vacancy, one after the other."""
         w, hr, home = self.w, self.w.hr.agent, self.w.hr.dm()
-        if not (hr and home) or w.absence(hr.id) or w.cal.in_meeting(hr.id) or w.local_now().hour + 1.5 > self.s.settings.work_hours[1] and self.s.settings.time_of_day:
+        if not (hr and home) or w.absence(hr.id) or w.cal.in_meeting(hr.id, everyday=False) or w.local_now().hour + 1.5 > self.s.settings.work_hours[1] and self.s.settings.time_of_day:
             return False
         pool = self.candidates()
         done: dict[int, int] = {}
@@ -365,8 +367,8 @@ class Meetings:
         who = " and ".join(a.name for a in (self.s.agent(i) for i in [hr.id, *e["with"]]) if a)
         return (
             f"Interview with **{c['name']}** ({c['role']}) booked: {self.w.cal.when_text(e)}, with {who}. "
-            + (f"It opens in {self.where}" + ("" if self.w.meeting_rooms else f" in #{self.w.hr.dm().id}") + " when it starts. ")
-            + ("You will be called in." if join else "They do it without you; you can read along and join in.")
+            + (f"It opens in {self.where}" + ("" if self.w.meeting_rooms else f" in #{self.w.hr.dm().id}") + " when it starts. You will be called in."
+               if join else "They do it without you, and you hear how it went.")
             + (f" {clash}" if clash else "")
         )
 
@@ -465,6 +467,8 @@ class Meetings:
             m = self.get(mid)
             if m["thread"]:
                 w.s.threads.setdefault(m["thread"], m["title"])
+                if in_background(m["thread"]):
+                    w.s.attending[m["thread"]] = m["people"]
             elif not await self._open(m):
                 return
             while (m := self.get(mid)) and m["status"] == "active":
@@ -500,7 +504,7 @@ class Meetings:
             self._set(m["id"], status="skipped")
             return False
         m = self._set(m["id"], **prepared)
-        tid = await w.start_thread(m["ch"], m["title"])
+        tid = await w.start_thread(m["ch"], m["title"]) if m["boss"] else f"{BACKGROUND}{m['id']}"
         if tid is None:
             self._set(m["id"], status="skipped")
             if m["asked"] and w.meeting_rooms:
@@ -510,6 +514,8 @@ class Meetings:
             return False
         key = f"{m['ch']}{THREAD_SEP}{tid}"
         self.s.threads[key] = m["title"]
+        if not m["boss"]:
+            self.s.attending[key] = m["people"]
         m = self._set(m["id"], thread=key, opened=w.now(), plan=self._plan(m))
         names = ", ".join(f"{a.name} ({a.role})" for a in self.room(m)) + (f", {self.s.player_name}" if m["boss"] else "")
         self.state.add_message(key, "system", "Meeting", "system", f"The meeting starts. Present: {names}. Agenda: {'; '.join(m['agenda'])}", False, ts=w.now())
@@ -786,7 +792,7 @@ class Meetings:
     def reopen(self, channel_id: str) -> None:
         """You write in the room just after the end: for you the meeting is not over, so it isn't."""
         m, cal = self._ended_at(channel_id), self.w.cal
-        if m is None or m["guest"] or not (staff := self.staff(m)) or any(cal.in_meeting(a.id) for a in staff) or not (e := cal.entry(m["event"])):
+        if m is None or m["guest"] or not (staff := self.staff(m)) or any(cal.in_meeting(a.id, everyday=False) for a in staff) or not (e := cal.entry(m["event"])):
             return
         held = m["turn"] > 0 or m["boss_ts"]
         last = self.state.recent(channel_id, 2)  # the newest is what you wrote just now
@@ -857,11 +863,32 @@ class Meetings:
                     said = "The notes are in your mail." + (f" Shall we hire {m['guest']['name']}?" if row and row["status"] == "pending" else "")
         lines = "\n".join(f"{r['author_name']}: {r['text']}" for r in self.state.recent(m["thread"], 80) if r["author_id"] != "system")
         w.happened("meeting", f"Meeting over: {m['title']}" if talked else text, ", ".join(a.name for a in self.staff(m)), (f"{text}\n\n{lines}" if talked else ""), call=bool(d))
-        if chair:
+        if in_background(m["thread"]):
+            await self._report(m, chair, text, said, talked)
+        elif chair:
             await w.say(m["thread"], chair, said[:1900])
         self.state.add_message(m["thread"], "system", "Meeting", "system", text, False, ts=w.now())
         if m["guest"] and d:  # HR and you go on talking about it in the ordinary private chat
             self.state.add_message(m["ch"], "system", "HR", "system", text, False, ts=w.now())
+        if in_background(m["thread"]):  # nobody can come back to it
+            self.s.threads.pop(m["thread"], None)
+            self.s.attending.pop(m["thread"], None)
+
+    async def _report(self, m: dict, chair: Agent | None, text: str, said: str, talked: bool) -> None:
+        """You weren't there, so what you have to hear about it can't be said in the room. Their own meetings are their business: the notes will do."""
+        w = self.w
+        if chair is None or not m["asked"]:
+            return
+        if not talked:
+            return w.tell(self.s.channel(m["ch"]), chair, f"{text} The boss wanted it to happen. You can suggest another time.")
+        if m["guest"] and w.mail.open:
+            said = f"The interview with {m['guest']['name']} is over. {said}"
+        elif w.mail.open and said != text:
+            return  # the notes are in your mail
+        said = said[:1900]
+        async with w.locks[m["ch"]]:
+            await w.say(m["ch"], chair, said)
+            self.state.add_message(m["ch"], chair.id, chair.name, chair.role, said, True, ts=w.now())
 
     async def _notes(self, m: dict, said: list) -> dict:
         chat = "\n".join(f"{r['author_name']} ({r['author_role']}): {r['text']}" for r in said)

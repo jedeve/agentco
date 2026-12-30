@@ -15,7 +15,7 @@ import re
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from . import language
+from . import addresses, language
 from .hr import ACTION_RE, ACTION_RULE
 from .contacts import CONTACT_RE, is_contact
 from .papers import SHOW_RE
@@ -104,12 +104,51 @@ class Mail:
     def address(self, text: str) -> str | None:
         """An agent id or 'group:<id>' for what somebody typed or a model wrote ('vera', 'group:finance', 'finance@')."""
         text = str(text or "").strip().lower()
+        if addresses.EMAIL_RE.fullmatch(text):
+            return self._by_email(text)
         if is_contact(text):
             return text if self.w.contacts.get(text) else None
         name = text.removeprefix(GROUP).rstrip("@").lstrip("#@")
         if not text.startswith(GROUP) and not text.endswith("@") and self.s.agent(name):
             return name
         return GROUP + name if name in self.groups() else None
+
+    def _by_email(self, text: str) -> str | None:
+        local, host = text.split("@")
+        if host != addresses.domain(self.w):
+            return next((c["id"] for c in self.w.contacts.all() if self.w.contacts.email(c) == text), None)
+        if local == addresses.INFO:  # the company's own address: one person looks after it
+            a = self.w.hr.agent or next(iter(self.s.agents), None)
+            return a.id if a else None
+        if local in self.groups():
+            return GROUP + local
+        return next((i for i, x in addresses.locals_of(self.s).items() if x == local), None)
+
+    def email(self, i: str) -> str:
+        """The address of the boss, a colleague, a group or somebody outside; empty for who has none."""
+        host = addresses.domain(self.w)
+        if i == PLAYER:
+            return f"{addresses.slug(self.s.player_full_name, '.') or 'boss'}@{host}"
+        if i.startswith(GROUP):
+            return f"{i.removeprefix(GROUP)}@{host}"
+        if (c := self.w.contacts.get(i)):
+            return self.w.contacts.email(c)
+        local = addresses.locals_of(self.s).get(i)
+        return f"{local}@{host}" if local else ""
+
+    def company_email(self) -> str:
+        return f"{addresses.INFO}@{addresses.domain(self.w)}"
+
+    def _new_address(self, text: str) -> str:
+        """An address you typed that nobody has: somebody outside is behind it from now on. '' if `text` is no such thing."""
+        text = str(text or "").strip().lower()
+        if not addresses.EMAIL_RE.fullmatch(text) or self.address(text):
+            return ""
+        if text.split("@")[1] == addresses.domain(self.w):
+            raise ValueError(f"Nobody here has the address {text}.")
+        if not self.w.contacts.on:
+            raise ValueError("Nobody outside the company can be reached: outside contacts are off.")
+        return text
 
     def addresses(self, given) -> list[str]:
         if isinstance(given, str):
@@ -191,6 +230,11 @@ class Mail:
         # whoever sent the mail you answer stays addressable, also if they are outside the company ('') or have left
         other = old["person"] if old is not None else None
         given = [x for x in ([to] if isinstance(to, str) else list(to or [])) if x or other == ""]
+        cc = list(cc or [])
+        # all checked before anybody is made up, so a mail that is refused leaves nothing behind
+        new = {x: n for x in [*given, *cc] if (n := self._new_address(x))}
+        made = {n: self.w.contacts.add(n) for n in dict.fromkeys(new.values())}
+        given, cc = [made.get(new.get(x), x) for x in given], [made.get(new.get(x), x) for x in cc]
         ids = [x for x in (other if g == other else self.address(g) for g in given) if x is not None]
         if len(ids) != len(given):
             raise ValueError("Choose who it is for.")
@@ -199,7 +243,7 @@ class Mail:
                 raise ValueError("Choose who it is for.")
             ids = [other]
         ids = list(dict.fromkeys(ids))[:MAX_ADDRESSES]
-        copies = [x for x in self.addresses(list(cc or [])) if x not in ids]
+        copies = [x for x in self.addresses(cc) if x not in ids]
         first = self.s.agent(ids[0])
         if old is not None and ids[0] == other:
             name, role = old["name"], old["role"]
@@ -370,7 +414,8 @@ class Mail:
                 f"Write your answer to {self.s.player_name}'s mail with the subject '{row['subject']}'. Output only the text of the mail, without a subject line.")
         on_mail = [m["id"] for m in earlier if m["file_name"]]
         if a:
-            system = w.system_prompt(a, None, "mail")
+            system = w.system_prompt(a, None, "mail") + (f"\n\nE-MAIL ADDRESSES\nYours: {self.email(a.id)}. The boss: {self.email(PLAYER)}. "
+                                                        f"The company's general address: {self.company_email()}.")
             to, cc = recipients(row)
             meant = w.papers.meant(a.id, [f"{m['subject']} {m['file_name'] or ''} {m['body']}" for m in earlier], f"{row['subject']} {row['body']}")
             if (files := w.papers.section(a, meant, bool(w.send_file and (st.docs_enabled or st.sheets_enabled)))):
@@ -527,8 +572,8 @@ class Mail:
             away = next((x for i in pending if i and (x := self.w.absence(i))), None) if m["due"] is not None else None
             out.append({
                 "id": m["id"], "ts": m["ts"], "thread": m["thread"], "direction": m["direction"], "person": m["person"], "name": m["name"], "role": a.role if a else m["role"],
-                "subject": m["subject"], "body": m["body"], "seen": bool(m["seen"]), "file": m["file_name"], "asks": asks,
-                "to": [{"id": i, "name": self.label(i) if i else m["name"]} for i in to], "cc": [{"id": i, "name": self.label(i)} for i in cc],
+                "email": self.email(m["person"]) if m["person"] else "", "subject": m["subject"], "body": m["body"], "seen": bool(m["seen"]), "file": m["file_name"], "asks": asks,
+                "to": [{"id": i, "name": self.label(i) if i else m["name"], "email": self.email(i)} for i in to], "cc": [{"id": i, "name": self.label(i), "email": self.email(i)} for i in cc],
                 "waiting": m["due"] is not None, "answerable": m["person"] != SYSTEM_SENDER and (a is not None or not m["person"] or m["direction"] == "out" or self.w.contacts.get(m["person"]) is not None),
                 "back": self.w.back_day(away["until"]) if away else "",
                 "away": next((self.label(i) for i in pending if i and self.w.absence(i)), ""),

@@ -810,6 +810,7 @@ function readMail(m, earlier) {
     el("h3", {}, m.subject),
     el("div", { class: "from" }, face(m.name), el("div", {}, el("strong", {}, mine ? "To " + names(m.to) : m.name),
       el("small", {}, [!mine && m.role, longTime(m.ts)].filter(Boolean).join(", ")),
+      el("small", {}, mine ? m.to.map((x) => x.email).filter(Boolean).join(", ") : m.email),
       !mine && (m.to.length > 1 || m.cc.length > 0) && el("small", {}, "To " + names(m.to)),
       m.cc.length > 0 && el("small", {}, "CC " + names(m.cc)))),
     el("div", { class: "text" }, m.body),
@@ -910,6 +911,7 @@ function profile(p) {
     ["Hours today", p.hours?.join(" to ")],
     ["Vacation days", p.pto && `${p.pto.left} of ${p.pto.total} left in ${p.pto.year}`],
     ["Time off", p.pto?.plans.join("; ")],
+    ["E-mail", p.email],
     ["Channels", p.channels.join(", ")],
   ].filter(([, value]) => value);
   return [
@@ -1614,16 +1616,27 @@ function addresses(key) {
       if (found) { chosen.push({ id: found.id, name: found.name }); fill(true); }
     } },
     el("option", { value: "" }, chosen.length ? "Add more" : "Choose someone"),
-    el("optgroup", { label: "Groups" }, ...data.groups.map((g) => option(g, `${g.name} (${g.size})`))),
-    el("optgroup", { label: "People" }, ...data.people.map((p) => option(p, `${p.name}, ${p.role}`))),
-    data.contacts?.length > 0 && el("optgroup", { label: "Outside the company" }, ...data.contacts.map((c) => option(c, `${c.name}, ${c.org || c.what}`))));
-    box.replaceChildren(...chosen.map((x, i) => el("button", { type: "button", class: "chip", "aria-label": `Remove ${x.name}`, onclick: () => { chosen.splice(i, 1); for (const k of ["to", "cc"]) lines[k](); } }, x.name + " \u00d7")), select);
+    el("optgroup", { label: "Groups" }, ...data.groups.map((g) => option(g, `${g.email} (${g.size})`))),
+    el("optgroup", { label: "People" }, ...data.people.map((p) => option(p, `${p.name} <${p.email}>`))),
+    data.contacts?.length > 0 && el("optgroup", { label: "Outside the company" }, ...data.contacts.map((c) => option(c, `${c.name} <${c.email}>`))));
+    const redraw = () => { for (const k of ["to", "cc"]) lines[k](); };
+    const typed = el("input", { id: `write-${key}-new`, type: "text", inputmode: "email", autocapitalize: "off", "aria-label": `Type an address for ${key === "to" ? "To" : "CC"}`, placeholder: "Or type an address",
+      onkeydown: (e) => { if (e.key === "Enter" || e.key === ",") { e.preventDefault(); if (take(key)) { redraw(); $(`write-${key}-new`).focus(); } } } });
+    box.replaceChildren(...chosen.map((x, i) => el("button", { type: "button", class: "chip", "aria-label": `Remove ${x.name}`, onclick: () => { chosen.splice(i, 1); for (const k of ["to", "cc"]) lines[k](); } }, x.name + " \u00d7")), select, typed);
     if (focus) { lines[key === "to" ? "cc" : "to"](); $("write-" + key)?.focus(); }
   };
   lines[key] = () => fill(false);
   return box;
 }
 const lines = {}; // redraws each address line
+// What was typed on a line becomes one of its addresses. False = it is not an address (yet).
+function take(key) {
+  const box = $(`write-${key}-new`), text = box?.value.trim().replace(/[,;]+$/, "").toLowerCase();
+  if (!text || !/^[^\s@<>,;]+@[^\s@<>,;]+\.[a-z]{2,}$/.test(text)) return false;
+  if (![...draft.to, ...draft.cc].some((x) => x.id === text)) draft[key].push({ id: text, name: text });
+  box.value = "";
+  return true;
+}
 // One file on a mail: a new one from your computer, or one that is in the Files window already.
 const MAX_FILE = 10 * 1024 * 1024;
 function attachment() {
@@ -1674,6 +1687,10 @@ function drawWrite(body) {
 async function send(event) {
   event.preventDefault();
   const button = $("write-send");
+  for (const key of ["to", "cc"]) {
+    const left = $(`write-${key}-new`)?.value.trim();
+    if (left && !take(key)) { $("write-error").textContent = `${left} is not an e-mail address.`; return; }
+  }
   const mail = { subject: $("write-subject").value, body: $("write-body").value, to: draft.to.map((x) => x.id), cc: draft.cc.map((x) => x.id) };
   if (draft.reply_to) mail.reply_to = draft.reply_to;
   if (draft.file) mail.file = draft.file;
@@ -1852,8 +1869,9 @@ async function removeCompany(typed) {
 // --- the small windows
 const number = (v) => new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(v);
 function drawCompany(body) {
-  if (!changed("company", [data.stats, data.out, data.ongoing, data.projects, data.projects.map((p) => p.deadline < data.now), data.holiday, data.paused])) return;
+  if (!changed("company", [data.stats, data.out, data.ongoing, data.projects, data.projects.map((p) => p.deadline < data.now), data.holiday, data.paused, data.company_email])) return;
   body.replaceChildren(el("div", { class: "pad" },
+    el("p", { class: "small" }, "Company: " + data.company_email, el("br"), "You: " + data.email),
     data.paused && el("p", {}, "The company is paused."),
     data.holiday && el("p", {}, `Today is ${data.holiday}. The office is closed.`),
     ...data.stats.map((s) => s.max === null
@@ -1887,7 +1905,7 @@ function drawContacts(body) {
   const read = contact === "press" ? [el("h3", {}, "In the news"), ...press.flatMap((p) => [el("div", { class: "earlier" }, el("strong", {}, p.headline), el("div", { class: "hint" }, `${p.by}, ${longTime(p.ts)}`), el("div", { class: "text" }, p.text))])]
     : chosen ? [
       el("h3", {}, chosen.name),
-      el("p", { class: "hint" }, [chosen.what, chosen.org, chosen.gone && "no longer in touch"].filter(Boolean).join(", ")),
+      el("p", { class: "hint" }, [chosen.what, chosen.org, chosen.email, chosen.gone && "no longer in touch"].filter(Boolean).join(", ")),
       el("p", {}, el("button", { class: "primary", onclick: () => write({ to: [{ id: chosen.id, name: chosen.name }], cc: [], subject: "", body: "" }) }, "Write mail")),
       ...(chosen.deals.length ? [el("h4", {}, "Deals"), ...chosen.deals.map((d) => el("div", { class: "ask" }, el("strong", {}, `${d.title}: ${DEALS[d.status]}`), el("span", {}, d.about), dealTerms(d) && el("span", {}, dealTerms(d))))] : []),
       ...(mails.length ? [el("h4", {}, "Mails"), ...mails.map((m) => el("p", {}, el("button", { class: "plain", onclick: () => showMail(m) }, `${m.direction === "out" ? "You" : chosen.name}: ${m.subject}`), " ", el("small", { class: "hint" }, shortTime(m.ts))))] : []),

@@ -25,11 +25,12 @@ from .tasks import TASK_RE, Tasks
 from .leave import PTO_RE, Leave
 from .hr import ACTION_RE, ACTION_RULE, HR_LENGTHS, HR_MODES, HRDesk
 from .place import country_for_timezone
-from .scenario import PLAYER, STAFF_SHARE, Agent, Channel, Scenario
+from .scenario import PLAYER, STAFF_SHARE, Agent, Channel, Scenario, in_background
 from .social import Social
 from .teams import Teams
 from .agenda import CAL_MODES, CAL_RE, CAL_RULE, DELIVER_LENGTHS, FILL_RULE, MEETING_LENGTHS, MISS_LENGTHS, Agenda
 from .channels import CHANNEL_MODES, CHANNEL_RE, Channels
+from .everyday import Everyday
 from .feeds import Feeds
 from .mail import MAIL_RULES, VIA_CHAT_RULE, VIA_RE, Mail, via
 from .policy import POLICY_RE, Policy, clock
@@ -178,7 +179,7 @@ class World:
         self.s = scenario
         self.state = state
         self.llm = llm
-        self.say = say
+        self._say = say
         self.rng = rng or random.Random()
         self.now = now
         self.sleep = sleep
@@ -237,6 +238,7 @@ class World:
         self.hr = HRDesk(self)
         self.social = Social(self)
         self.cal = Agenda(self)
+        self.everyday = Everyday(self)
         self.policy = Policy(self)
         self.meetings = Meetings(self)
         self.teams = Teams(self)
@@ -264,6 +266,10 @@ class World:
         async def call(*args):
             return await asyncio.to_thread(fn, *args)
         return call
+
+    async def say(self, ch_id: str, a: Agent | None, text: str, waited: float = 0.0):
+        """Post it in the chat, unless it is said in a meeting you are not in."""
+        return None if in_background(ch_id) else await self._say(ch_id, a, text, waited)
 
     # --- background tasks ---------------------------------------------
     def schedule(self, coro) -> asyncio.Task:
@@ -1221,7 +1227,7 @@ class World:
         """They are seen typing while the model really writes their line, so it takes no extra time."""
         async def show(on: bool) -> None:
             try:
-                if self.show_typing:
+                if self.show_typing and not in_background(ch_id):
                     await self.show_typing(ch_id, a, on)
             except Exception:  # only decoration
                 log.debug("Could not show typing", exc_info=True)

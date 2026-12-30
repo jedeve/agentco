@@ -55,6 +55,11 @@ def book(w, boss=False, others=("vera",), agenda=(), when="in 10 minutes"):
                            live={"kind": "meeting", "boss": boss, "agenda": list(agenda)})
 
 
+def talk(w):
+    """What was said in the last meeting, also when it was in the background: (who, text)."""
+    return [(r["author_id"], r["text"]) for r in w.state.recent(w.meetings.all()[-1]["thread"], 80) if r["is_agent"]]
+
+
 def hold(w):
     w.clock[0] += 11 * 60
     go(w, w.cal.step())
@@ -113,16 +118,16 @@ class MeetingTests(unittest.TestCase):
         [m] = w.meetings.all()
         self.assertEqual((m["people"], m["boss"], m["title"]), (["nova", "teo"], True, "Launch plans"))
 
-    def test_held_in_a_thread_with_notes_decisions_and_promises(self):
+    def test_without_you_it_is_held_in_the_background_with_notes_decisions_and_promises(self):
         w, said, llm = world(memory_enabled=True)
         e = book(w)
         hold(w)
-        parent = w.start_thread.await_args.args[0]
+        self.assertEqual((w.start_thread.await_count, w.s.threads, w.s.attending), (0, {}, {}))  # no channel
+        [m] = w.meetings.all()
+        parent = m["ch"]
         self.assertFalse(w.s.channel(parent).private or w.s.channel(parent).social)
-        thread = f"{parent}~555"
-        self.assertEqual({c for c, _, _ in said}, {thread})
-        speakers = [a for _, a, _ in said if a]
-        self.assertEqual(speakers, ["nova", "vera"] * 4 + ["nova"])  # 2 points, 4 messages each, then the chair wraps up
+        self.assertEqual([a for a, _ in talk(w)], ["nova", "vera"] * 4)  # 2 points, 4 messages each
+        self.assertEqual([(c, a) for c, a, _ in said], [(parent, "nova")])  # you asked for it and there is no mail: only the notes
         self.assertTrue(any('Engine budget' in u for _, _, u in llm.calls))  # said by a person, in their own words
         self.assertIn("Delay the launch by a week", said[-1][2])
         self.assertNotIn("haunt", said[-1][2])
@@ -137,6 +142,27 @@ class MeetingTests(unittest.TestCase):
         n = len(said)
         go(w, w.cal.step())  # it is not held twice
         self.assertEqual(len(said), n)
+
+    def test_with_mail_nothing_of_it_is_in_the_chat(self):
+        w, said, _ = world()
+        w.mail.open = True
+        book(w)
+        hold(w)
+        self.assertEqual(said, [])
+        self.assertIn("Notes: engine review", [m["subject"] for m in w.mail.view()])
+
+    def test_their_own_business_is_never_posted(self):
+        w, said, _ = world()
+        w.cal.add_event(w.s.agent("nova"), None, "in 10 minutes", "valve plan", others=["vera"], live={"kind": "meeting", "boss": False, "agenda": []})
+        hold(w)
+        self.assertEqual((said, len(talk(w))), ([], 8))
+
+    def test_nobody_is_seen_typing_in_the_background(self):
+        w, _, _ = world()
+        w.show_typing = AsyncMock()
+        book(w)
+        hold(w)
+        w.show_typing.assert_not_awaited()
 
     def test_your_agenda_is_used(self):
         w, _, llm = world()
@@ -192,7 +218,7 @@ class MeetingTests(unittest.TestCase):
 
     def test_a_message_just_as_it_ends_is_still_answered(self):
         w, said, _ = world()
-        book(w)
+        book(w, boss=True)
         hold(w)
         m = w.meetings.all()[-1]
         self.assertFalse(run(w.meetings.on_boss(m["id"], "one more thing", None)))
@@ -203,7 +229,7 @@ class MeetingTests(unittest.TestCase):
 
     def test_a_pause_interrupts_and_it_goes_on_later(self):
         w, said, _ = world()
-        book(w)
+        book(w, boss=True)
         w.clock[0] += 11 * 60
 
         async def f():
@@ -220,12 +246,12 @@ class MeetingTests(unittest.TestCase):
             await w.drain()
             self.assertGreater(len(said), n)
         run(f())
-        self.assertEqual(sum(1 for _, a, _ in said if a), 9)  # eight turns and the wrap-up
+        self.assertEqual(sum(1 for _, a, _ in said if a), 10)  # calling you in, eight turns and the wrap-up
         self.assertIn("Notes", said[-1][2])
 
     def test_no_thread_possible_is_explained(self):
         w, said, _ = world(thread=None)
-        book(w)
+        book(w, boss=True)
         hold(w)
         self.assertEqual(len(said), 1)
         self.assertIn("Create Public Threads", said[0][2])
@@ -234,7 +260,7 @@ class MeetingTests(unittest.TestCase):
     def test_no_channel_possible_is_told_by_the_chair(self):
         w, said, llm = world(thread=None)
         w.meeting_rooms = True
-        book(w)
+        book(w, boss=True)
         hold(w)
         self.assertEqual({a for _, a, _ in said}, {"nova"})
         self.assertTrue(any("couldn't start" in u for _, _, u in llm.calls))
@@ -311,7 +337,8 @@ class MeetingTests(unittest.TestCase):
             w, said, _ = world(text, prep=prep, meeting_play_chance=chance)
             go(w, w.speak(w.s.agent("nova"), w.s.channel("engineering"), "chatter"))
             hold(w)
-            self.assertEqual(w.start_thread.await_count, int(held))
+            self.assertEqual([m["status"] for m in w.meetings.all()], (["done"] if held else ["skipped"] if chance else []))
+            w.start_thread.assert_not_awaited()
             self.assertIsNone(w.cal.in_meeting("nova")) if held else self.assertIsNotNone(w.cal.in_meeting("nova"))
 
     def test_now(self):
@@ -438,10 +465,10 @@ class GoalTests(unittest.TestCase):
             log.append((a.id, "said"))
             return await say(ch, a, text, **kw)
         w.show_typing, w.say = show, spy
-        book(w)
+        book(w, boss=True)
         hold(w)
         turns = log[:-1]  # the wrap-up
-        self.assertEqual(len(turns), 8 * 3)
+        self.assertEqual(len(turns), 9 * 3)
         for i in range(0, len(turns), 3):
             self.assertEqual([x for _, x in turns[i:i + 3]], [True, "said", False])
             self.assertEqual(len({a for a, _ in turns[i:i + 3]}), 1)
@@ -621,7 +648,7 @@ class NaturalTests(unittest.TestCase):
     def test_right_now_and_only_the_others(self):
         w, said, _ = world()
         self.ask(w, "On it. [[MEETING: now | the leak | @Teo @Vera | without boss]]")  # nova arranges it but isn't in it
-        self.assertEqual({a for c, a, _ in said if "~" in c and a}, {"teo", "vera"})
+        self.assertEqual({a for a, _ in talk(w)}, {"teo", "vera"})
         self.assertIn("Notes", said[-1][2])
 
     def test_one_to_one_in_private_stays_private(self):
@@ -694,8 +721,8 @@ class InterviewTests(unittest.TestCase):
         w, said, llm = with_shortlist()
         c = w.meetings.candidates()[0]
         self.assertIn("booked", self.interview(w, c["name"], "in 10 minutes", join=False))
-        self.assertEqual({ch for ch, _, _ in said}, {"dm-dana~555"})
-        self.assertEqual({a for _, a, _ in said if a}, {"dana", "marcus", c["id"]})  # HR, the future manager and the applicant
+        self.assertEqual({ch for ch, _, _ in said}, {"dm-dana"})
+        self.assertEqual({a for a, _ in talk(w)}, {"dana", "marcus", c["id"]})  # HR, the future manager and the applicant
         self.assertIn("Advice: **hire**", said[-1][2])
         self.assertIn("Shall we hire", said[-1][2])
         self.assertIn("Solid but was let go", w.transcript(w.s.channel("dm-dana")))
@@ -773,7 +800,7 @@ class InterviewTests(unittest.TestCase):
         said.clear()
         c = w.meetings.candidates()[0]
         self.interview(w, c["name"], "in 10 minutes", join=False)
-        self.assertEqual({a for _, a, _ in said if a}, {"dana", "nova", c["id"]})
+        self.assertEqual({a for a, _ in talk(w)}, {"dana", "nova", c["id"]})
 
     def test_by_asking_hr(self):
         w, _, _ = with_shortlist()

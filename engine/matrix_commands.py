@@ -280,7 +280,7 @@ async def calendar(c: Ctx):
     await c.reply(c.w.cal.calendar_text(c.person(name).id if name else None, hidden))
 
 
-@command("meeting name | when | title | with: a, b | agenda: x; y | join: no", "Plan a meeting; it gets its own channel when it starts")
+@command("meeting name | when | title | with: a, b | agenda: x; y | join: no", "Plan a meeting; with you there it gets its own channel when it starts")
 async def meeting(c: Ctx):
     plain, named = c.parts("with", "agenda", "join")
     name, when, title = plain[0], plain[1], plain[2]
@@ -296,7 +296,7 @@ async def meeting(c: Ctx):
         w.meetings.soon(entry)
     if not entry:
         raise Usage("I couldn't read that time (try 15:00-16:00, 'tomorrow 09:30' or 'in 20 minutes'), or it is already booked.")
-    await c.reply(f"Scheduled: {w.cal.when_text(entry)}." + (" A channel for it opens when it starts" + (", and you will be called in." if join else ".") if held else "") + (f"\n{clash}" if clash else ""))
+    await c.reply(f"Scheduled: {w.cal.when_text(entry)}." + (" A channel for it opens when it starts, and you will be called in." if held and join else " They hold it without you; you get the notes." if held else "") + (f"\n{clash}" if clash else ""))
 
 
 @command("policy", "The company policies you agreed on")

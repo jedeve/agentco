@@ -260,6 +260,8 @@ class Agenda:
         self.state.put("agenda", json.dumps([e for e in done if e["id"] in keep] + [e for e in live if e["id"] in room]))
 
     def _update(self, entry: dict) -> None:
+        if entry.get("everyday"):
+            return self.w.everyday.put(entry)
         entries = [entry if e["id"] == entry["id"] else e for e in self.entries()]
         self.save(entries)
 
@@ -288,14 +290,15 @@ class Agenda:
         return f"c{int(self.w.now())}{self.w.rng.randrange(1000, 9999)}"
 
     # --- visible layer: meetings ---------------------------------------------------------------------
-    def in_meeting(self, aid: str) -> dict | None:
+    def in_meeting(self, aid: str, everyday: bool = True) -> dict | None:
+        """`everyday`: ordinary work meetings count too. They don't for what matters more than those, such as a promise."""
         if not self.enabled:
             return None
         now = self.w.now()
         for e in self.entries():
             if e["kind"] == "event" and not e.get("free") and e["status"] != "cancelled" and e["start"] <= now < e["end"] and (e["agent"] == aid or aid in e["with"]):
                 return e
-        return None
+        return self.w.everyday.current(aid) if everyday else None
 
     def add_event(self, a: Agent, ch: Channel | None, when: str, what: str, source: str = "chat",
                   live: dict | None = None, others: list[str] | None = None, movable: bool = False, free: bool = False) -> dict | None:
@@ -324,6 +327,9 @@ class Agenda:
                 there, own = self.attending(e), e["agent"] in (a.id, PLAYER)
                 if own and (coming <= there or there <= coming) or source != "boss" and coming <= there:
                     return None
+        if source != "boss" and not free and any(abs(e["start"] - s_ts) < 600 and (e["title"].lower() == title.lower() or self._subject(e["title"]) & self._subject(title))
+                                                 for e in w.everyday.view(a.id, s_ts, s_ts + 600)):
+            return None  # it is on there already, as everyday work
         entry = {"id": self._new_id(), "kind": "event", "agent": a.id, "title": title, "start": s_ts, "end": e_ts, "with": others,
                  "ch": ch.id if ch else None, "status": "pending", "source": source, "created": w.now()}
         if live:
@@ -391,7 +397,10 @@ class Agenda:
                          and not e.get("live") and e["agent"] != PLAYER), key=lambda e: e["start"])
         mine = [e for e in coming if a.id in self.attending(e)]
         said = self._subject(" ".join([about, *(r["text"] for r in self.state.recent(ch.id, 8))]))
-        return mine[:12] + [e for e in coming if e not in mine and self._subject(e["title"]) & said][:12]
+        daily = [e for e in self.w.everyday.view(since=now, until=now + BUSY_DAYS * 86400)]
+        own = [e for e in daily if a.id in self.attending(e)]
+        return (mine[:12] + [e for e in coming if e not in mine and self._subject(e["title"]) & said][:12]
+                + own[:14] + [e for e in daily if e not in own and self._subject(e["title"]) & said][:6])
 
     def change_rule(self, a: Agent, ch: Channel, about: str = "") -> str:
         if not self.enabled:
@@ -630,6 +639,7 @@ class Agenda:
         if not self.enabled:
             return False
         w, now = self.w, self.w.now()
+        w.everyday.step()
         entries = self.entries()
         ids = {a.id for a in self.s.agents} | {PLAYER}
         if any(e["agent"] not in ids and e["status"] in ("pending", "active") for e in entries):  # people who left
@@ -767,7 +777,7 @@ class Agenda:
                 return False
             if w.absence(a.id):  # can't deliver from a sickbed: it will be missed (said when they are back)
                 return False
-            if (meet := self.in_meeting(a.id)):
+            if (meet := self.in_meeting(a.id, everyday=False)):
                 if meet["end"] < e["deadline"]:  # after the meeting, still in time
                     e["deliver_at"] = meet["end"] + 60
                     self._update(e)
@@ -801,7 +811,7 @@ class Agenda:
             self._update(e)
             self._carry(e, a, until)
             return False
-        if w.cap_reached() or (self.in_meeting(a.id) is not None):
+        if w.cap_reached() or (self.in_meeting(a.id, everyday=False) is not None):
             return False
         e["status"] = "missed"
         self._update(e)
@@ -826,7 +836,7 @@ class Agenda:
             return "The colleague you wanted to ask no longer works here, so you have no answer."
         if w.absence(b.id):
             return f"You could not ask {b.name}, who is out, so you have no answer yet."
-        if (meet := self.in_meeting(b.id)):
+        if (meet := self.in_meeting(b.id, everyday=False)):
             if meet["end"] + 60 < e["deadline"]:
                 e["deliver_at"] = meet["end"] + 60
                 self._update(e)
@@ -893,7 +903,8 @@ class Agenda:
         for e in sorted(self.entries(), key=lambda e: e["start"] if e["kind"] == "event" else 0):
             if e["kind"] == "event" and e["status"] in ("pending",) and e["start"] > now and (e["agent"] == a.id or a.id in e["with"]) and len(lines) < 10:
                 lines.append(f"- {self._span(e)}: {e['title']}")
-        if not lines:
+        daily = w.everyday.lines(a)
+        if not lines and not daily:
             lines.append("- Nothing is still to come on your calendar.")
         past = [e for e in self.entries() if e["kind"] == "event" and e["status"] != "cancelled" and e["start"] <= now and e["end"] > now - PAST_DAYS * 86400 and a.id in (e["agent"], *e["with"])]
         for e in sorted(past, key=lambda e: e["start"])[-6:]:
@@ -904,9 +915,12 @@ class Agenda:
         for p in self.promises(a.id):
             lines.append(f"- You promised to get back by {self._day_label(p['deadline'])} {hhmm(p['deadline'], w.tz)} with: {p['what']} (it's on your list; if asked, you're on it{self._still_to_ask(p)})")
         out = ["YOUR SCHEDULE AND PROMISES (mention only when relevant)", *lines]
+        if daily:
+            out += ["YOUR EVERYDAY WORK, today and tomorrow (ordinary things that nobody has to hear about; they give way when something important is planned. "
+                    "Asked how one went: as usual, and make up no news, figures or decisions)", *daily]
         if (busy := self._busy_lines(a)):
             out += [f"WHEN OTHERS ARE BUSY, today and the next {BUSY_DAYS - 1} days (from their calendars; you can't see what it is about. "
-                    "Nothing else is planned for them. Use it when you plan something or are asked who is free)", *busy]
+                    "Nothing else that matters is planned for them" + ("; everyday meetings are not listed, those can move" if daily else "") + ". Use it when you plan something or are asked who is free)", *busy]
         return "\n".join(out)
 
     def _still_to_ask(self, p: dict) -> str:
@@ -961,6 +975,9 @@ class Agenda:
             names = ", ".join((["You"] if PLAYER in self.attending(e) else []) + [x.name for x in who if x])
             on = "▶ **now** " if e["start"] <= now and not e.get("free") else ""
             out.append(f"{on}{self._span(e)}  {e['title']} ({names})")
+        if person:
+            daily = w.everyday.view(person, now, now + 3 * 86400)
+            out += ["", "Everyday work, the coming days:"] * bool(daily) + [f"{self._span(e)}  {e['title']}" for e in daily]
         text = "**Calendar**\n" + ("\n".join(out) if out else "Nothing scheduled.")
         text += self.w.leave.coming_text()
         if hidden:
@@ -1036,6 +1053,7 @@ class Agenda:
         for p in people:
             planned = [f"{self._span(e)}: {e['title']}" for e in self.entries()
                        if e["kind"] == "event" and e["status"] in ("pending", "active") and e["end"] > now and p.id in self.attending(e)]
+            planned += dict.fromkeys(e["title"] for e in w.everyday.view(p.id, now, now + 7 * 86400))
             about.append(
                 f"[{p.id}] {p.name}, {p.role}. {p.personality}\n  On their calendar: {'; '.join(planned) or 'nothing'}\n"
                 f"  Promised: {'; '.join(x['what'] + ' (' + self.when_text(x) + ')' for x in self.promises(p.id)) or 'nothing'}\n"
