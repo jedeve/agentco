@@ -14,11 +14,11 @@ log = logging.getLogger("agentco.language")
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
 LABELS = (
-    "Prepared for {recipient}", "Company figures when this was written",
-    "These are the company's recorded figures. Any other number in this document is the author's estimate.",
+    "Prepared for {recipient}",
     "Fictional document generated for the {company} simulation. The sender, names and amounts are invented.",
     "To: {boss}", "INVOICE", "Reference: {reference}", "Description", "Qty", "Unit price", "Amount", "Subtotal", "Tax ({percent}%)",
     "TOTAL", "Payment due within {days} days.",
+    "QUOTE", "CONTRACT", "NOTICE", "PERMIT", "Date", "Number", "Account", "Signed for {name}", "Page {page} of {pages}",
     "Prepared by {author}. {when}", "Prepared by {author} for {recipient}. {when}",
     "Sections marked REAL come from the live company state. Anything marked ESTIMATE is illustrative.",
     "Summary", "Company stats (REAL, right now)", "Stat", "Value", "Ongoing situations (REAL)",

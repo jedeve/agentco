@@ -1,17 +1,18 @@
 """Word documents that characters can share (memos, reports, plans, briefs).
 
-Honesty rule, as with the spreadsheets: the model writes the prose, code bounds it and adds a table with the
-company's real recorded figures, plus a note that any other number in the text is the author's estimate."""
+The model writes the prose and code bounds it. The company's figures are background for whoever writes: they are not added to the document."""
 from __future__ import annotations
 
 import io
+import logging
 
 from docx import Document
-from docx.shared import Pt, RGBColor
+from docx.shared import Inches, Pt, RGBColor
 
 from .language import Translate, english
 from .sheets import slug
 
+log = logging.getLogger("agentco.docs")
 MAX_SECTIONS, MAX_PARAS, MAX_BULLETS = 8, 6, 8
 WHOLE = 60  # of each, in a new version of a file that exists: nothing may get lost
 
@@ -38,10 +39,54 @@ def sanitize_doc(d, whole: bool = False) -> dict | None:
         return None
 
 
-def build_docx(data: dict, company: str, author: str, role: str, when: str, stats: dict[str, float], recipient: str = "", t: Translate = english) -> bytes:
+def _letterhead(doc, company: str, brand: dict) -> None:
+    """The company's logo above the first page, its colour in the headings, and page numbers."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    from .brand import logo_png
+
+    color = RGBColor.from_string(brand["color"][1:].upper())
+    for name in ("Title", "Heading 1", "Heading 2"):
+        style = doc.styles[name]
+        style.font.color.rgb = color
+        style.font.name = "Calibri"
+        style.element.get_or_add_rPr().get_or_add_rFonts().attrib.pop(qn("w:asciiTheme"), None)  # or Word keeps the letters of its own theme
+        for border in style.element.iter(qn("w:pBdr")):
+            for side in border:
+                side.set(qn("w:color"), brand["color"][1:].upper())
+                side.attrib.pop(qn("w:themeColor"), None)
+    section = doc.sections[0]
+    section.different_first_page_header_footer = False
+    head = section.header.paragraphs[0]
+    try:
+        png, ratio = logo_png(brand, company)
+        high = min(0.5, 4.5 / ratio)
+        head.add_run().add_picture(io.BytesIO(png), width=Inches(high * ratio))
+    except Exception:  # letters the logo can't be drawn with, for one
+        log.info("No logo in this document", exc_info=True)
+        run = head.add_run(company)
+        run.bold, run.font.size, run.font.color.rgb = True, Pt(14), color
+    foot = section.footer.paragraphs[0]
+    foot.alignment = 1
+    run = foot.add_run()
+    run.font.size = Pt(9)
+    for tag, text in (("begin", None), (None, "PAGE"), ("end", None)):
+        part = OxmlElement("w:fldChar" if tag else "w:instrText")
+        if tag:
+            part.set(qn("w:fldCharType"), tag)
+        else:
+            part.text = text
+        run._r.append(part)
+
+
+def build_docx(data: dict, company: str, author: str, role: str, when: str, recipient: str = "", t: Translate = english, brand: dict | None = None) -> bytes:
+    from .brand import from_name
+
     doc = Document()
     doc.styles["Normal"].font.name = "Calibri"
     doc.styles["Normal"].font.size = Pt(11)
+    _letterhead(doc, company, brand or from_name(company))
     doc.add_heading(data["title"], 0)
     meta = doc.add_paragraph(f"{company} · {author}, {role} · {when}" + ("\n" + t("Prepared for {recipient}", recipient=recipient) if recipient else ""))
     meta.runs[0].italic = True
@@ -53,17 +98,6 @@ def build_docx(data: dict, company: str, author: str, role: str, when: str, stat
             doc.add_paragraph(p)
         for b in s["bullets"]:
             doc.add_paragraph(b, style="List Bullet")
-    if stats:
-        doc.add_heading(t("Company figures when this was written"), 2)
-        table = doc.add_table(rows=0, cols=2)
-        table.style = "Light List Accent 1"
-        for k, v in stats.items():
-            row = table.add_row().cells
-            row[0].text = str(k)
-            row[1].text = f"{v:,.0f}" if abs(v) >= 1000 or float(v).is_integer() else f"{v:,.2f}"
-        note = doc.add_paragraph(t("These are the company's recorded figures. Any other number in this document is the author's estimate."))
-        note.runs[0].italic = True
-        note.runs[0].font.size = Pt(9)
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue()
@@ -72,6 +106,7 @@ def build_docx(data: dict, company: str, author: str, role: str, when: str, stat
 # --- documents from outside the company: letters, invoices, notices, quotes ---------------------------------
 CURRENCIES = {"$", "€", "£"}
 MAX_ITEMS = 12
+MAX_CLAUSES = 14
 EXTERNAL_NOTE = "Fictional document generated for the {company} simulation. The sender, names and amounts are invented."
 
 
@@ -97,7 +132,11 @@ def sanitize_external(d) -> dict | None:
             desc = _txt(i.get("description") or "", 100)
             if desc and math.isfinite(qty) and math.isfinite(price) and qty > 0 and price >= 0:
                 items.append({"description": desc, "quantity": qty, "unit_price": price})
-        if not name or not (paras or items) or (kind == "invoice" and not items):
+        clauses = []
+        for c in (d.get("clauses") or [])[:MAX_CLAUSES] if kind == "contract" else []:
+            if isinstance(c, dict) and (words := _txt(c.get("text") or "", 1200)):
+                clauses.append({"heading": _txt(c.get("heading") or "", 80), "text": words})
+        if not name or not (paras or items or clauses) or (kind == "invoice" and not items):
             return None
         try:
             tax = max(0.0, min(30.0, float(d.get("tax_percent") or 0)))
@@ -108,7 +147,7 @@ def sanitize_external(d) -> dict | None:
         return {
             "kind": kind, "sender": name, "address": [a for a in (_txt(x, 80) for x in (sender.get("address_lines") or [])[:4]) if a],
             "subject": subject, "title": subject or f"{kind.title()} from {name}", "reference": _txt(d.get("reference") or "", 40),
-            "salutation": _txt(d.get("salutation") or "", 60), "body": paras, "closing": _txt(d.get("closing") or "", 40),
+            "salutation": _txt(d.get("salutation") or "", 60), "body": paras, "clauses": clauses, "closing": _txt(d.get("closing") or "", 40),
             "signatory": _txt(d.get("signatory") or "", 80), "items": items, "tax_percent": tax,
             "currency": cur if cur in CURRENCIES else "$", "due_days": max(0, min(120, int(float(d.get("due_days") or 0)))),
             "filename": slug(d.get("filename") or f"{kind}-{name}", "document"),
@@ -125,6 +164,7 @@ def invoice_totals(data: dict) -> tuple[list[float], float, float, float]:
 
 
 def build_external_docx(data: dict, company: str, boss: str, boss_title: str, date: str, t: Translate = english) -> bytes:
+    """Only for a language the PDF fonts have no letters for; otherwise see engine/paper.py."""
     from docx.enum.text import WD_ALIGN_PARAGRAPH
 
     doc = Document()
@@ -146,6 +186,9 @@ def build_external_docx(data: dict, company: str, boss: str, boss_title: str, da
         doc.add_paragraph(data["salutation"])
     for para in data["body"]:
         doc.add_paragraph(para)
+    for i, clause in enumerate(data["clauses"], 1):
+        doc.add_paragraph().add_run(f"{i}. {clause['heading']}".strip()).bold = True
+        doc.add_paragraph(clause["text"])
     if data["items"]:
         cur = data["currency"]
         amounts, sub, tax, total = invoice_totals(data)

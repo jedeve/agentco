@@ -5,11 +5,11 @@ import sys
 import unittest
 from pathlib import Path
 
-from docx import Document
 from openpyxl import load_workbook
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from engine.reading import read_file  # noqa: E402
 from test_world import make, run  # noqa: E402
 
 DOC = {"title": "Plan", "filename": "plan", "sections": [{"heading": "A", "paragraphs": ["Text."]}]}
@@ -32,7 +32,7 @@ class PlayerNameTests(unittest.TestCase):
     def doc(self, last, kind):
         w, llm, sent = world(last, LETTER if kind == "external" else DOC)
         run(w._share_doc(w.s.agents[0], w.s.channel("boardroom"), "x", True, kind))
-        return "\n".join(p.text for p in Document(io.BytesIO(sent[0])).paragraphs), llm.calls[0][2]
+        return read_file("x.pdf" if kind == "external" else "x.docx", sent[0])[0], llm.calls[0][2]
 
     def test_documents_use_the_full_name(self):
         for kind, label in (("doc", "Prepared for"), ("external", "To:")):

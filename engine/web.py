@@ -20,8 +20,9 @@ from aiohttp import web
 from .agenda import KEEP_DAYS
 from .company_setup import SetupError
 from .matrix_commands import overview
+from .pages import as_pdf, can_show, page_png, page_sizes
 from .policy import clock
-from .reading import MAX_FILE, file_name, read_file
+from .reading import MAX_FILE, Unreadable, file_name, read_file
 from .scenario import PLAYER
 from .tasks import OPEN
 
@@ -60,6 +61,7 @@ class OfficePC:
         elif chat.strip():
             log.warning("No Chat window: %r is not a web address", chat)
         self._wrong: dict[str, list[float]] = {}
+        self._shown: dict[str, bytes] = {}  # the last files that were opened, as PDF
         self._runner: web.AppRunner | None = None
         # The login cookie is signed with this. It is kept, so a restart doesn't log you out; a new password does.
         state = bot.offices[0].world.state
@@ -99,6 +101,8 @@ class OfficePC:
         app.router.add_post("/api/mail/{id:[0-9]{1,15}}/{what:seen|delete}", self._mark)
         app.router.add_get("/api/mail/{id:[0-9]{1,15}}/file", self._file)
         app.router.add_get("/api/files/{place:chat|mail}/{id:[0-9]{1,15}}", self._any_file)
+        app.router.add_get("/api/files/{place:chat|mail}/{id:[0-9]{1,15}}/pages", self._pages)
+        app.router.add_get("/api/files/{place:chat|mail}/{id:[0-9]{1,15}}/pages/{page:[0-9]{1,4}}", self._page_picture)
         app.router.add_post("/api/files/{place:chat|mail}/{id:[0-9]{1,15}}/{what:share|replace}", self._change_file)
         app.router.add_post("/api/calendar", self._plan)
         app.router.add_post("/api/calendar/{id:(?:c|leave)[0-9]{1,15}}/delete", self._unplan)
@@ -415,6 +419,40 @@ class OfficePC:
             stem, dot, ext = found[0].rpartition(".")
             found = (f"{stem or ext} (version {p['version']}){dot}{ext if stem else ''}", found[1])
         return self._download(found)
+
+    async def _as_pdf(self, request: web.Request) -> tuple[str, bytes]:
+        """(a mark that is different for every content, the file as PDF). Raises Unreadable."""
+        found = self._world(request).state.file(request.match_info["place"], int(request.match_info["id"]))
+        if found is None:
+            raise web.HTTPNotFound()
+        if not can_show(found[0]):
+            raise Unreadable("This kind of file can't be shown here. Download it to open it on your own computer.")
+        mark = hashlib.sha256(found[0].encode() + b"\0" + found[1]).hexdigest()[:16]
+        if (pdf := self._shown.pop(mark, None)) is None:
+            pdf = await asyncio.to_thread(as_pdf, *found)
+        self._shown[mark] = pdf  # the last one used is the last to go
+        while len(self._shown) > 6:
+            self._shown.pop(next(iter(self._shown)))
+        return mark, pdf
+
+    async def _pages(self, request: web.Request) -> web.Response:
+        """How many pages a file has and how big they are, for the document window."""
+        try:
+            mark, pdf = await self._as_pdf(request)
+            return web.json_response({"mark": mark, "pages": await asyncio.to_thread(page_sizes, pdf)})
+        except Unreadable as e:
+            return self._no(str(e))
+
+    async def _page_picture(self, request: web.Request) -> web.Response:
+        width = request.query.get("w", "")
+        if not (width.isascii() and width.isdigit() and len(width) < 6):
+            raise web.HTTPBadRequest()
+        try:
+            _, pdf = await self._as_pdf(request)
+            png = await asyncio.to_thread(page_png, pdf, int(request.match_info["page"]), int(width))
+        except (Unreadable, IndexError):
+            raise web.HTTPNotFound() from None
+        return web.Response(body=png, content_type="image/png", headers={"Cache-Control": "private, max-age=86400"})  # the address has the mark in it
 
     async def _change_file(self, request: web.Request) -> web.Response:
         """The shared drive: let the whole company in a file (or not any more), or put your own new version in its place."""

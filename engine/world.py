@@ -43,8 +43,10 @@ from .projects import ASK_LENGTHS, PROJECT_RE, Projects
 from .meetings import FOCUS_RE, HOLD_RE, MEETING_LENGTHS as LIVE_LENGTHS, MEETING_MODES, MEETING_RE, OUT_LOUD, WRAP_RE, Meetings
 from .reactions import NOTE_RE, REACT_MODES, REACT_RE, Reactions
 from .rituals import RITUAL_RE, Rituals
-from . import language
-from .docs import build_docx, build_external_docx, sanitize_doc, sanitize_external
+from . import brand, language
+from .docs import EXTERNAL_NOTE, build_docx, build_external_docx, sanitize_doc, sanitize_external
+from .fonts import CantWrite
+from .paper import build_external_pdf
 from .sheets import build_workbook, sanitize_sheet
 from .state import State
 from .upkeep import Upkeep, number_list
@@ -2414,10 +2416,11 @@ class World:
             f"What {a.name} remembers: {self.memory_lines(a.id) or 'nothing special'}\n"
             f"Company history: {self.memory_lines('*') or 'none yet'}\n\n"
             "Write it as a real workplace document about one to two pages long: concrete, useful, in the author's role. Do not "
-            "invent precise figures that were not given; if a number is needed, make it plainly an estimate. Code adds the real "
-            "figures table, so don't repeat it.\n"
+            "invent precise figures that were not given; if a number is needed, make it plainly an estimate. The company figures above are "
+            "background for you: never list or sum them up, and name one only where the subject of the document calls for it.\n"
             'Output: {"title": "...", "filename": "short-name", "sections": [{"heading": "...", "paragraphs": ["..."], '
             '"bullets": ["..."]}]} with 2 to 6 sections; paragraphs and bullets are both optional per section.'
+            + ("" if brand.known(self.state, brand.OWN) else f"\nThe company has no logo yet. Also add {brand.ASK} to the object: one choice per field, whatever suits the company.")
         )
 
     EXTERNAL_SYSTEM = "You write documents that arrive from outside a fictional company in a roleplay. Output ONLY a JSON object, no prose."
@@ -2439,10 +2442,12 @@ class World:
             "invented organization or person that fits the setting. Never use a real company, agency, bank, brand or real person. "
             "Amounts must be plausible for this company's size. Letters have a body of 1-4 short paragraphs. Invoices have line items "
             "(code computes amounts and totals, so give only quantity and unit price) and a short body.\n"
-            'Output: {"kind": "letter|invoice|notice|quote|contract|complaint", "sender": {"name": "...", "address_lines": ["..."]}, '
+            'Output: {"kind": "letter|invoice|notice|permit|quote|contract|complaint", "sender": {"name": "...", "address_lines": ["..."]}, '
             '"subject": "...", "reference": "...", "salutation": "Dear ...,", "body": ["paragraph"], "closing": "Sincerely,", '
             '"signatory": "name and title", "currency": "$", "items": [{"description": "...", "quantity": 1, "unit_price": 100}], '
-            '"tax_percent": 0, "due_days": 30, "filename": "short-name"}. items only for invoices and quotes.'
+            '"tax_percent": 0, "due_days": 30, "filename": "short-name", ' + brand.ASK + '}. items only for invoices and quotes. A contract has "clauses": '
+            '[{"heading": "...", "text": "..."}] with 4 to 10 real clauses (what is agreed, price, term, ending it, liability...) and a body of one short paragraph; code numbers them and '
+            'adds the places to sign. brand is the look of the sender: one choice per field, whatever suits them.'
         )
 
     async def _share_doc(self, a: Agent, ch: Channel, request: str, asked: bool, kind: str = "doc", where: str = "chat") -> None:
@@ -2464,7 +2469,7 @@ class World:
     async def make_doc(self, a: Agent, ch: Channel, request: str, kind: str, old=None) -> tuple[dict, str, bytes] | None:
         """(content, file name, file), or None if the model's answer was no good. `old`: the file this is a new version of."""
         external = kind == "external"
-        data = None
+        data, look = None, None
         try:
             system, prompt, clean = (
                 (self.EXTERNAL_SYSTEM, self.external_prompt(a, ch, request), sanitize_external) if external
@@ -2473,16 +2478,24 @@ class World:
             raw = await self.complete(self.s.settings.main_model, system, prompt, REVISE_TOKENS if old else 3000, what="Writes a letter from outside" if external else "Writes a document", who=a.name, place=f"#{ch.label}")
             start, end = raw.find("{"), raw.rfind("}")
             if start != -1 and end > start:
-                data = clean(json.loads(raw[start : end + 1]))
+                got = json.loads(raw[start : end + 1])
+                data = clean(got)
+                look = got.get("brand") if data else None
         except Exception:
             log.warning("Document generation failed", exc_info=True)
         if data is None:
             return None
         t, now = await language.labels(self), self.local_now()
         if external:
-            blob = build_external_docx(data, self.s.company, self.s.player_full_name, self.s.player_title, language.date_text(now, t), t)
-        else:
-            blob = build_docx(data, self.s.company, a.name, a.role, f"{language.date_text(now, t, True)}, {now:%H:%M}", self.state.stats(), f"{self.s.player_full_name}, {self.s.player_title}", t)
+            about = (data, self.s.company, self.s.player_full_name, self.s.player_title, language.date_text(now, t), t)
+            look = brand.keep(self.state, data["sender"], look)
+            try:
+                return data, f"{data['filename']}.pdf", build_external_pdf(*about, look, t(EXTERNAL_NOTE, company=self.s.company))
+            except Exception as e:  # letters the fonts don't have, or a page that can't be laid out: a plain Word file always works
+                log.warning("Made a Word file instead of a PDF: %s", e, exc_info=not isinstance(e, CantWrite))
+            return data, f"{data['filename']}.docx", build_external_docx(*about)
+        look = brand.known(self.state, brand.OWN) or (brand.keep(self.state, brand.OWN, look, self.s.company) if look else None)
+        blob = build_docx(data, self.s.company, a.name, a.role, f"{language.date_text(now, t, True)}, {now:%H:%M}", f"{self.s.player_full_name}, {self.s.player_title}", t, look)
         return data, self.papers.next_name(old, "docx") if old else f"{data['filename']}.docx", blob
 
     def remember_doc(self, a: Agent, data: dict, kind: str) -> None:

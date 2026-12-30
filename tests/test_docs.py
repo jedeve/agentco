@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from docx import Document  # noqa: E402
 
+from engine.reading import read_file  # noqa: E402
 from engine.docs import invoice_totals, sanitize_doc, sanitize_external  # noqa: E402
 from test_world import make, run  # noqa: E402
 
@@ -47,8 +48,7 @@ class DocTests(unittest.TestCase):
         text = "\n".join(p.text for p in doc.paragraphs)
         self.assertIn("The pad is ready.", text)
         self.assertIn("Range slot booked", text)
-        self.assertIn("recorded figures", text)
-        self.assertEqual(doc.tables[0].rows[0].cells[0].text, "cash")  # real stats, written by code
+        self.assertEqual((len(doc.tables), "cash" in text), (0, False))  # the company's figures are only background for the writer
         self.assertTrue(all("[[" not in t for _, _, t in said))
         self.assertIn("launch-readiness.docx", w.state.recent("mission-control", 1)[0]["text"])
 
@@ -151,26 +151,23 @@ class ExternalDocTests(unittest.TestCase):
         w, said, _ = make(reply=ext_llm(INVOICE))
         self.ask(w)
         self.assertEqual(len(w.files), 1)
-        self.assertEqual(w.files[0][2], "invoice-4471.docx")
-        doc = Document(io.BytesIO(w.files[0][3]))
-        text = "\n".join(p.text for p in doc.paragraphs)
+        self.assertEqual(w.files[0][2], "invoice-4471.pdf")
+        text = read_file(*w.files[0][2:])[0]
         self.assertIn("Brightwater Cryogenics Ltd", text)
         self.assertIn("INVOICE", text)
         self.assertIn("Fictional document", text)
-        cells = [c.text for r in doc.tables[0].rows for c in r.cells]
         # 3 x 1250.50 = 3751.50 + 199.99 = 3951.49; tax 20% = 790.30; total 4741.79
         for expected in ("£3,751.50", "£3,951.49", "£790.30", "£4,741.79"):
-            self.assertIn(expected, cells)
+            self.assertIn(expected, text)
         self.assertTrue(all("[[" not in t for _, _, t in said))
 
     def test_letter_has_sender_addressee_and_body_and_is_remembered(self):
         w, _, _ = make(reply=ext_llm(LETTER), memory_enabled=True)
         self.ask(w, "@vera is there a letter from the range authority?")
-        doc = Document(io.BytesIO(w.files[0][3]))
-        text = "\n".join(p.text for p in doc.paragraphs)
+        text = read_file(*w.files[0][2:])[0]
         for part in ("Northern Range Authority", "Boss, Founder & CEO", "Stellar Dynamics", "Please file the safety case.", "R. Hale"):
             self.assertIn(part, text)
-        self.assertEqual(len(doc.tables), 0)
+        self.assertNotIn("TOTAL", text)
         self.assertEqual(w.inbox()[0]["sender"], "Northern Range Authority")
         self.assertIn("Northern Range Authority", " ".join(w.memory_lines("*")))
 

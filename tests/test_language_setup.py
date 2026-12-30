@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from engine import company_setup as cs  # noqa: E402
 from engine import language  # noqa: E402
+from engine.reading import read_file  # noqa: E402
 from engine.scenario import load_scenario  # noqa: E402
 from test_player_name import DOC, LETTER, SHEET  # noqa: E402
 from test_world import make, run  # noqa: E402
@@ -69,10 +70,9 @@ class LanguageTests(unittest.TestCase):
         text = "\n".join(p.text for p in Document(io.BytesIO(self.shared(DOC, "doc")[0])).paragraphs)
         self.assertIn("Opgesteld voor ", text)
         invoice = {**LETTER, "kind": "invoice", "items": [{"description": "x", "quantity": 2, "unit_price": 3}]}
-        d = Document(io.BytesIO(self.shared(invoice, "external")[0]))
-        self.assertIn("Aan: ", "\n".join(p.text for p in d.paragraphs))
-        self.assertIn("FACTUUR", [p.text for p in d.paragraphs])
-        self.assertEqual(d.tables[0].rows[-1].cells[2].text, "TOTAAL")
+        text = read_file("x.pdf", self.shared(invoice, "external")[0])[0]
+        for word in ("Aan: ", "FACTUUR", "TOTAAL"):
+            self.assertIn(word, text)
         self.assertIn("Overzicht", load_workbook(io.BytesIO(self.shared(SHEET, "sheet")[0])).sheetnames)
 
     def test_failed_translation_falls_back_to_english_and_is_not_kept(self):
@@ -96,7 +96,7 @@ class LanguageTests(unittest.TestCase):
             self.assertEqual(language.clean_labels(json.dumps({str(i): bad}))["To: {boss}"], "To: {boss}")
 
     def test_all_labels_and_dates_format(self):
-        kw = dict.fromkeys(("recipient", "company", "boss", "reference", "percent", "days", "author", "when", "stat", "name"), "x")
+        kw = dict.fromkeys(("recipient", "company", "boss", "reference", "percent", "days", "author", "when", "stat", "name", "page", "pages"), "x")
         for s in language.LABELS:
             language.english(s, **kw)
         self.assertEqual(language.date_text(date(2026, 12, 28), language.english, True), "Monday 28 December 2026")

@@ -13,6 +13,7 @@ const APPS = {
   company: { name: "Company", color: "#23744a", icon: "M4 20V10M10 20V4M16 20v-7M22 20H2" },
   commands: { name: "Commands", color: "#7a3fa0", icon: "M10 4L8 20M16 4l-2 16M4 9h16M4 15h16" },
   debug: { name: "Debug", color: "#52606f", icon: "M4 5h16v14H4zM7 9l3 3-3 3M12 15h5" },
+  viewer: { name: "Document", color: "#8a5a12", icon: "M6 3h9l4 4v14H6zM15 3v4h4M9 12h7M9 16h7", hidden: true },
   setup: { name: "New company", icon: "M4 21V8l8-5 8 5v13M12 11v6M9 14h6", hidden: true },
   remove: { name: "Delete", icon: "M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6", hidden: true },
   away: { name: "Away message", icon: "M4 20h16M12 20V9M4 11a8 8 0 0 1 16 0zM12 3v1", hidden: true },
@@ -37,7 +38,7 @@ still.addEventListener("change", drawMotion);
 let data = null;
 let company = memory.get("company", null);
 let open = memory.get("open", { mail: true, company: true });
-let order = ["chat", "company", "intranet", "calendar", "mail", "employees", "tree", "files", "commands", "debug", "setup", "remove", "away", "write"]; // back to front
+let order = ["chat", "company", "intranet", "calendar", "mail", "employees", "tree", "files", "commands", "debug", "setup", "remove", "away", "write", "viewer"]; // back to front
 let folder = "in";
 let current = null; // the mail being read
 let person = null; // the employee being looked at
@@ -47,6 +48,8 @@ let folded = new Set(memory.get("folded", [])); // whose people are folded away
 let fileSearch = "";
 let trail = ["all"], step = 0; // the folders you went through, and where you are in them
 let chosenFile = null;
+let viewing = null; // the file in the document window: { key, place, id, name, pages, mark, error }
+let pageZoom = memory.get("page-zoom", 1);
 let fileView = memory.get("file-view", "details");
 let fileSort = memory.get("file-sort", { by: "ts", down: true });
 let debug = null; // what happened, the work and the AI calls; only fetched while the Debug window is open
@@ -195,12 +198,13 @@ function setOpen(id, value) {
   open[id] = value;
   setMinimized(id, false);
   if (id === "write" && !value) draft = null;
-  memory.set("open", { ...open, write: false, remove: false });
+  if (id === "viewer" && !value) viewing = null;
+  memory.set("open", { ...open, write: false, remove: false, viewer: false });
   if (value) front(id);
   draw();
   const win = $("w-" + id);
   if (win && (fresh || hidden)) pop(win, id);
-  if (win && fresh && !["write", "remove"].includes(id)) splash(win, id);
+  if (win && fresh && !["write", "remove", "viewer"].includes(id)) splash(win, id);
   if ((id === "debug" || id === "setup") && value && data) attempt(refresh);
 }
 function front(id) {
@@ -362,12 +366,13 @@ function draw() {
     $("icons").replaceChildren(...apps.filter(([, app]) => !app.hidden).map(([id, app]) =>
       el("button", { onclick: () => setOpen(id, true) }, el("span", { class: "tile", color: app.color }, icon(app.icon, 30)), el("span", { class: "label" }, app.name))));
   }
+  if (open.viewer && viewing?.key !== data.key) { open.viewer = false; viewing = null; } // a file of another company
   for (const id of Object.keys(APPS)) {
     if ((id === "chat" && !data.chat) || (id === "commands" && !data.commands.length) || (["setup", "remove"].includes(id) && !data.setup)) continue;
     if (!open[id]) { $("w-" + id)?.remove(); delete drawn[id]; delete drawn[id + "-read"]; continue; }
     if (!$("w-" + id)) { $("windows").append(makeWindow(id)); front(order.at(-1)); }
     const body = $("w-" + id).querySelector(".content");
-    ({ chat: drawChat, mail: drawMail, employees: drawEmployees, tree: drawTree, company: drawCompany, contacts: drawContacts, calendar: drawCalendar, files: drawFiles, commands: drawCommands, debug: drawDebug, setup: drawSetup, remove: drawRemove, write: drawWrite, away: drawAway, intranet: drawIntranet })[id](body);
+    ({ chat: drawChat, mail: drawMail, employees: drawEmployees, tree: drawTree, company: drawCompany, contacts: drawContacts, calendar: drawCalendar, files: drawFiles, commands: drawCommands, debug: drawDebug, setup: drawSetup, remove: drawRemove, write: drawWrite, away: drawAway, viewer: drawViewer, intranet: drawIntranet })[id](body);
   }
   if (open.mail) $("w-mail").querySelector("h2").textContent = unread ? `Mail, ${unread} unread` : "Mail";
   if (changed("tasks", [open, data.chat, data.commands.length, !!data.setup])) {
@@ -808,7 +813,9 @@ function readMail(m, earlier) {
       !mine && (m.to.length > 1 || m.cc.length > 0) && el("small", {}, "To " + names(m.to)),
       m.cc.length > 0 && el("small", {}, "CC " + names(m.cc)))),
     el("div", { class: "text" }, m.body),
-    m.file && el("a", { class: "file", href: `/api/mail/${m.id}/file?c=${encodeURIComponent(data.key)}` }, "Download " + m.file),
+    m.file && el("div", { class: "file" }, el("span", {}, m.file),
+      canShow(m.file) && el("button", { class: "primary", onclick: () => view({ place: "mail", id: m.id, name: m.file }) }, "Open"),
+      el("a", { class: "plain", href: `/api/mail/${m.id}/file?c=${encodeURIComponent(data.key)}` }, "Download")),
     m.waiting && el("p", { class: "hint" }, m.back ? `${m.away} is out and answers after coming back on ${m.back}.` : "No answer yet."),
     ...m.asks.map((p) => el("div", { class: "ask" }, el("strong", {}, p.summary),
       el("span", {}, p.status === "pending" ? "Waiting for your answer. Reply to this mail." : p.status === "approved" ? "You approved this." : "This was declined."))),
@@ -1100,11 +1107,13 @@ function setView(view) {
   memory.set("file-view", fileView = view);
   draw();
 }
-function openEntry(key) { // a folder opens; a file is downloaded, because a browser can't show it
+function openEntry(key) { // a folder opens, and so does a document; a spreadsheet is downloaded
   if (key.startsWith("folder:")) { goTo(key.slice(7)); $("file-list").querySelector(".entry")?.focus(); return; }
   const f = data.files.find((x) => fileKey(x) === key);
-  if (f) download(f, f.name);
+  if (f) openFile(f);
 }
+const canShow = (name) => /\.(pdf|docx|docm|txt|md|log|json|ya?ml|xml|html?|ini|py|js|css|sql|srt|eml)$/i.test(name); // as in engine/pages.py
+const openFile = (f) => (canShow(f.name) ? view(f) : download(f, f.name));
 const fileUrl = (f) => `/api/files/${f.place}/${f.id}`;
 const download = (f, name) => el("a", { href: `${fileUrl(f)}?c=${encodeURIComponent(data.key)}`, download: name }).click();
 const changedBy = (f) => (f.versions.length > 1 ? `Version ${f.versions[0].version}, changed by ${f.versions[0].by}, ${fileDate(f.versions[0].ts)}. ` : "");
@@ -1175,11 +1184,12 @@ function fileMenu(e) {
   const m = mailOf(f);
   const item = (name, action) => el("button", { role: "menuitem", onclick: () => { closeFileMenu(); action(); } }, name);
   const box = el("div", { id: "file-menu", role: "menu" },
-    item(f ? "Download" : "Open", () => openEntry(key)),
+    (!f || canShow(f.name)) && item("Open", () => openEntry(key)),
+    f && item("Download", () => download(f, f.name)),
     f && item("Send by mail", () => write({ to: [], cc: [], subject: f.title || f.name, body: "", file: { place: f.place, id: f.id, name: f.name } })),
     f?.root && !f.outside && item("Upload a new version", () => replaceFile(f)),
     f?.root && item(f.shared ? "Stop sharing with everyone" : "Share with everyone", () => shareFile(f)),
-    ...(f ? f.versions.slice(1, 6).map((v) => item(`Version ${v.version}, ${fileDate(v.ts)}`, () => download(v, ""))) : []),
+    ...(f ? f.versions.slice(1, 6).map((v) => item(`Version ${v.version}, ${fileDate(v.ts)}`, () => (canShow(f.name) ? view({ ...v, name: f.name, version: v.version }) : download(v, "")))) : []),
     m && item("Show the mail", () => showMail(m)),
     f && !f.outside && here() !== "people/" + f.from && item(`More from ${f.from}`, () => goTo("people/" + f.from)));
   box.addEventListener("keydown", (k) => {
@@ -1276,8 +1286,61 @@ function drawFileInfo() { // the bar at the bottom: what is selected, or how muc
     art(kindOf(f), 40),
     el("div", {}, el("strong", {}, f.title || f.name), el("span", {}, `From ${f.from}, ${(f.versions.at(-1) || f).place === "mail" ? "by mail" : "in the chat"}, ${fileDate((f.versions.at(-1) || f).ts)}. ${changedBy(f)}${f.shared ? "Shared with everyone. " : ""}${typeOf(f)}, ${size(f.size)}`)),
     m && el("button", { class: "plain", onclick: () => showMail(m) }, "Show the mail"),
-    el("button", { class: "primary", onclick: () => openEntry(fileKey(f)) }, "Download"),
+    canShow(f.name) && el("button", { class: "plain", onclick: () => download(f, f.name) }, "Download"),
+    el("button", { class: "primary", onclick: () => openEntry(fileKey(f)) }, canShow(f.name) ? "Open" : "Download"),
   ].filter(Boolean) : [el("span", {}, `${count} ${count === 1 ? "item" : "items"}`)]));
+}
+
+// --- the document window: a file as it looks on paper. The bot makes pictures of the pages, so it looks the same everywhere.
+async function view(f) {
+  const asked = viewing = { key: data.key, place: f.place, id: f.id, name: f.name, version: f.version };
+  delete drawn.viewer;
+  if (minimized.has("viewer")) setMinimized("viewer", false);
+  setOpen("viewer", true);
+  try {
+    Object.assign(asked, await call(`${fileUrl(f)}/pages`));
+  } catch (e) {
+    asked.error = e.message;
+  }
+  if (viewing === asked) draw();
+}
+function zoom(to) {
+  memory.set("page-zoom", pageZoom = Math.min(3, Math.max(.5, to)));
+  draw();
+}
+function drawViewer(body) {
+  $("w-viewer").querySelector("h2").textContent = viewing.name + (viewing.version ? ` (version ${viewing.version})` : "");
+  if (!body.firstChild) {
+    const tool = (label, path, action) => el("button", { class: "nav", "aria-label": label, title: label, onclick: action }, icon(path));
+    const sheets = el("div", { class: "sheets", id: "sheets", tabindex: "0", role: "region", "aria-label": "Pages" });
+    sheets.addEventListener("scroll", countPages, { passive: true });
+    body.append(el("div", { class: "tools paper-tools" },
+      el("span", { id: "page-count", role: "status" }),
+      tool("Smaller", "M5 12h14", () => zoom(pageZoom / 1.25)),
+      el("button", { class: "plain", id: "page-zoom", title: "Back to 100%", onclick: () => zoom(1) }),
+      tool("Larger", "M5 12h14M12 5v14", () => zoom(pageZoom * 1.25)),
+      el("button", { class: "plain", onclick: () => download(viewing, viewing.name) }, "Download")), sheets);
+    delete drawn.viewer;
+  }
+  const sheets = $("sheets");
+  if (changed("viewer", [viewing.key, viewing.place, viewing.id, viewing.mark, viewing.error])) {
+    sheets.replaceChildren(...(viewing.pages || []).map(([w, h], i) => el("img", { width: w, height: h, loading: i ? "lazy" : null, alt: `Page ${i + 1} of ${viewing.pages.length}`,
+      src: `${fileUrl(viewing)}/pages/${i}?c=${encodeURIComponent(viewing.key)}&w=1600&m=${viewing.mark}` })));
+    if (!viewing.pages) sheets.append(el("p", { class: "empty" }, viewing.error || "Opening..."));
+    sheets.scrollTop = 0;
+  }
+  const middle = (sheets.scrollTop + sheets.clientHeight / 2) / Math.max(1, sheets.scrollHeight), before = sheets.style.getPropertyValue("--zoom");
+  sheets.style.setProperty("--zoom", pageZoom);
+  if (before && before !== String(pageZoom)) sheets.scrollTop = middle * sheets.scrollHeight - sheets.clientHeight / 2; // keep looking at the same place
+  $("page-zoom").textContent = `${Math.round(pageZoom * 100)}%`;
+  countPages();
+}
+function countPages() {
+  const sheets = $("sheets"), pages = [...sheets.querySelectorAll("img")];
+  const half = sheets.getBoundingClientRect().top + sheets.clientHeight / 2;
+  const at = Math.max(1, pages.filter((p) => p.getBoundingClientRect().top <= half).length);
+  const text = pages.length ? `Page ${at} of ${pages.length}` : "";
+  if ($("page-count").textContent !== text) $("page-count").textContent = text;
 }
 
 // --- commands: what you can type in the chat (Matrix only; Discord lists its own)

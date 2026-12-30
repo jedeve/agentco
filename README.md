@@ -103,8 +103,9 @@ is the boss: they can answer mail and so decide on proposals.
 - **Files:** the shared drive: every document, spreadsheet and outside letter you were given, and the files you gave to others, in the chat or by mail. Each file is there once and always
   up to date; right-click it for its earlier versions, to upload your own changed version, or to share it with everyone. See [The shared drive](#the-shared-drive). It works like the file
   explorer on a PC: folders by kind and by person, back, forward and up, a list you can sort or large icons, a right-click menu and arrow keys.
-  Double-click opens a folder or downloads a file; right-click to send one by mail. A file
+  Double-click opens a folder or a document, and downloads a spreadsheet; right-click to send one by mail. A file
   stays here when you delete its mail. Files posted in the chat before this app existed are only in the chat.
+- **Documents open on the PC:** PDF, Word and text files, from Files or from a mail, with pages, zoom and *Download*. A Word file looks close to what Word makes of it, not exactly the same.
 - **Contacts:** the people from outside who have been in touch, what you agreed with them, and what was in the news about you. See [People from outside](#people-from-outside).
 - **Commands** (only with `CHAT=matrix`): every command you can type in the chat, by subject, with what it does and an example with your own people in it. Search for one, and
   press *Copy* to paste the example in the chat (without the number, if it needs one: fill in your own). `!help` gives the same list there, without the examples.
@@ -427,20 +428,22 @@ Files are not sent back and forth in versions. A file is there once, in *Files* 
   figure, so it always adds up exactly) and up to two tables clearly marked ESTIMATE. Turn off with
   `sheets_enabled: false`.
 - **Documents.** Ask for a memo, report, plan or brief ("@vera send me that launch checklist you mentioned") and that character replies,
-  then sends a real Word file (`.docx`) a few seconds later, written from the conversation and what they know. They may also attach one
-  on their own when they are talking about something they have prepared: rarely (`doc_offer_chance`, default 5% of unprompted
+  then sends a real Word file (`.docx`) a few seconds later, written from the conversation and what they know, on the company's own letterhead. They may also
+  attach one on their own when they are talking about something they have prepared: rarely (`doc_offer_chance`, default 5% of unprompted
   messages), with `doc_gap_minutes` between two and at most `max_docs_per_day`. The code enforces those limits, so the model can't flood
-  you. Same honesty rule as the spreadsheets: the text is the character's, code adds a table with the company's real figures and a note
-  that any other number is an estimate. A document you asked for that fails gets an apology; one nobody asked for just doesn't appear.
-  Turn off with `docs_enabled: false`, or `doc_offer_chance: 0` to only get documents when you ask.
-- **Documents from outside.** Ask to see a letter, invoice, notice, quote or complaint from someone outside the company ("@vera show me
+  you. The company's figures are background for whoever writes; they are not added to the document. A document you asked for that fails gets an apology; one nobody
+  asked for just doesn't appear. Turn off with `docs_enabled: false`, or `doc_offer_chance: 0` to only get documents when you ask.
+- **Documents from outside.** Ask to see a letter, invoice, quote, contract, permit, notice or complaint from someone outside the company ("@vera show me
   the invoice from our oxygen supplier", "is there anything from the range authority?") and that character fetches it from the files:
-  a `.docx` written as the *sender* would write it (letterhead, reference, their tone) and addressed to you. On invoices **code** does
+  a PDF as the *sender* would make it (their logo, layout and tone) and addressed to you. On invoices **code** does
   the arithmetic (line totals, tax, total), so the sums are always right. Senders are invented (the model is told never to use real
-  companies, agencies or people) and every file carries a "fictional document" footer. Characters can also pass one on when news
+  companies, agencies or people) and every page carries a small "fictional document" line. Characters can also pass one on when news
   arrives, within the same rare-and-capped budget as their own documents. The office remembers what came in, and later documents
   stay consistent with earlier ones (no reused reference numbers, no contradictions). These documents are flavour: an invoice does not
   change the company's stats on its own.
+- **Logos.** The model picks a symbol, a colour and a kind of lettering from a fixed set, in the same call as the document, and code draws the logo. Your company gets its own with
+  the first document somebody writes, an outside sender with the first one they send, and both keep it. A company that writes in a script the PDF fonts don't have (Chinese, Arabic...)
+  gets plain Word files from outside instead.
 - **Time of day.** Good morning near the start of the work day, a sign-off at the end, quiet nights, quieter
   weekends, and grumpy replies if you message at 3am. Set `settings.timezone` (e.g. `Europe/Amsterdam`) in the
   yaml, otherwise the `TZ` environment variable, otherwise UTC. Hours: `work_hours: [9, 18]`.
