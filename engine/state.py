@@ -125,6 +125,14 @@ class State:
                 detail TEXT NOT NULL,                    -- e.g. the whole conversation
                 call INTEGER                             -- the model call it came from
             );
+            CREATE TABLE IF NOT EXISTS memory_changes (      -- what engine/upkeep.py changed, so that it can be undone
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                who TEXT NOT NULL,                       -- agent id, or '*' for the company
+                kind TEXT NOT NULL,                      -- merge | drop | rate | close | replace
+                before TEXT NOT NULL,                    -- JSON list of the memories as they were (close: the promise)
+                undone INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS mails (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts REAL NOT NULL,
@@ -473,6 +481,32 @@ class State:
     def forget_memory(self, mid: int) -> None:
         self.db.execute("DELETE FROM memories WHERE id=?", (mid,))
         self.db.commit()
+
+    def rewrite_memory(self, mid: int, text: str, importance: int) -> None:
+        self.db.execute("UPDATE memories SET text=?, importance=? WHERE id=?", (text, importance, mid))
+        self.db.commit()
+
+    def restore_memory(self, r: dict) -> None:
+        self.db.execute("INSERT OR REPLACE INTO memories(id,agent_id,ts,text,importance,pinned) VALUES(?,?,?,?,?,?)",
+                        (r["id"], r["agent_id"], r["ts"], r["text"], r["importance"], r["pinned"]))
+        self.db.commit()
+
+    def add_memory_change(self, ts: float, who: str, kind: str, before: str) -> int:
+        cur = self.db.execute("INSERT INTO memory_changes(ts,who,kind,before) VALUES(?,?,?,?)", (ts, who, kind, before))
+        self.db.execute("DELETE FROM memory_changes WHERE undone=0 AND id <= ?", (cur.lastrowid - 1000,))
+        self.db.commit()
+        return cur.lastrowid
+
+    def memory_change(self, n: int) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM memory_changes WHERE id=?", (n,)).fetchone()
+
+    def memory_change_undone(self, n: int) -> None:
+        self.db.execute("UPDATE memory_changes SET undone=1 WHERE id=?", (n,))
+        self.db.commit()
+
+    def undone_memories(self) -> set[int]:
+        """The memories the boss put back."""
+        return {r["id"] for (before,) in self.db.execute("SELECT before FROM memory_changes WHERE undone=1 AND kind != 'close'") for r in json.loads(before)}
 
     # --- ledger: every change to a stat, so spreadsheets can show real history -------
     def add_ledger(self, ts: float, stat: str, delta: float, new_value: float, reason: str) -> None:

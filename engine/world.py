@@ -47,6 +47,7 @@ from . import language
 from .docs import build_docx, build_external_docx, sanitize_doc, sanitize_external
 from .sheets import build_workbook, sanitize_sheet
 from .state import State
+from .upkeep import Upkeep, number_list
 
 log = logging.getLogger("agentco.world")
 TOO_LONG = "That file is too long for me to write out again in full. Tell me which part should change and I'll do that part."  # also in language.LABELS
@@ -244,6 +245,7 @@ class World:
         self.private = Private(self)
         self.tasks = Tasks(self)
         self.leave = Leave(self)
+        self.upkeep = Upkeep(self)
         self.hr.sync_roster()  # hires, firings, promotions and raises from earlier runs
         self.feeds = Feeds(self)
         self.rituals = Rituals(self)
@@ -540,10 +542,10 @@ class World:
             + (f"Write up to 2 notes worth remembering weeks from now: decisions or promises by {self.s.player_name}, "
             "commitments, disagreements, an opinion a character formed about a person, important facts. "
             "Skip small talk, and skip what is already noted, also in other words. "
-            + (f"Already noted: {'; '.join(known)}. " if (known := [x for i in ("*", *(a.id for a in roster)) for x in self.memory_lines(i)][-30:]) else "")
+            + (f"Already noted: {'; '.join('#%d %s' % (r['id'], r['text']) for r in known)}. " if (known := [r for i in ("*", *(a.id for a in roster)) for r in self.memory_rows(i)][-30:]) else "")
             + "Output ONLY a JSON array of objects like "
             '{"who": "<character id, or \\"all\\" if the whole company would know>", '
-            '"note": "<at most 20 words, as that character would remember it>", "importance": <1-3>}. '
+            '"note": "<at most 20 words, as that character would remember it>", "importance": <1-3>, "replaces": [<# numbers of already noted lines that are no longer true now, because of this; usually none>]}. '
             if notes else "Output ONLY a JSON array. ")
             + (f"{catch} " if catch else "")
             + "If there is nothing to report output []."
@@ -569,9 +571,11 @@ class World:
                 if who != "*" and who not in valid:
                     continue
                 note = str(it["note"])[:200]
-                if self._noted(who, note):
+                shown = {r["id"] for r in known if r["agent_id"] == who}
+                old = [i for i in number_list(it.get("replaces")) if i in shown]
+                if not old and self._noted(who, note):
                     continue
-                self.state.add_memory(who, note, int(it.get("importance", 2)), self.now())
+                self.upkeep.replace(who, old, note, int(it.get("importance", 2)))
             except (KeyError, TypeError, ValueError):
                 continue
 
@@ -1689,6 +1693,7 @@ class World:
         self.meetings.resume()
         self.mail.step()
         self.private.check()
+        self.upkeep.step()
         if phase != "night" and await self._untold_step():
             return True
         if phase == "work":
@@ -1987,7 +1992,7 @@ class World:
             self.happened("money", f"{', '.join(moved)}: {reason}")
 
     async def _announce(self, channel_id: str, text: str, effects: dict[str, float], reporter_id: str | None, memo: str | None = None,
-                        link: dict | None = None, kind: str = "story"):
+                        link: dict | None = None, kind: str = "story", replaces: list[int] | None = None):
         """Something happened: stats change silently and one agent tells the channel."""
         self.happened(kind, memo or text, a.name if reporter_id and (a := self.s.agent(reporter_id)) else "", f"Told in #{channel_id}. {text}" if memo else f"Told in #{channel_id}.")
         self.apply_effects(effects, memo or text)
@@ -1996,7 +2001,7 @@ class World:
         # Recorded for context only; nothing is posted to Discord except what the agents say.
         self.state.add_message(channel_id, "system", "Event", "system", text, False, ts=self.now())
         if self.s.settings.memory_enabled:
-            self.state.add_memory("*", memo or text, 2, self.now())
+            self.upkeep.replace("*", replaces or [], memo or text)
         if not (ch and members):
             return
         here = self.present(members) or members
@@ -2025,7 +2030,7 @@ class World:
                   "If nothing there is waiting, something nice instead")
 
     def event_prompt(self) -> str:
-        history = self.memory_lines("*")
+        history = [f"#{r['id']} {r['text']}" for r in self.memory_rows("*")]
         kinds = self.EVENT_KINDS + ([self.SOLVED] if history else [])
         kind = self.rng.choices([k for _, k in kinds], weights=[n for n, _ in kinds])[0]
         solved = kind == self.SOLVED[1]
@@ -2044,7 +2049,8 @@ class World:
             + "One sentence, ordinary and believable. Choose the channel where the "
             "news would naturally be told and a person from the list who would be the one to tell it. Effects are small "
             "changes to the stats above (use ONLY those names; none or at most two).\n"
-            'Output: {"channel": "<channel id>", "reporter": "<person id>", "text": "what happened", "effects": {"<stat>": <number>}}'
+            'Output: {"channel": "<channel id>", "reporter": "<person id>", "text": "what happened", "effects": {"<stat>": <number>}'
+            + (', "replaces": [<# numbers from the company history that are no longer true now that this is done>]}' if solved else "}")
         )
 
     def sanitize_event(self, d) -> dict | None:
@@ -2060,6 +2066,7 @@ class World:
                 "text": text,
                 "effects": self.clamp_effects(d.get("effects")),
                 "reporter": rep if any(m.id == rep for m in members) else self.rng.choice(members).id,
+                "replaces": number_list(d.get("replaces")),
             }
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
@@ -2084,7 +2091,7 @@ class World:
         if ev is None:
             return None
         self.state.put("event_log", json.dumps((self._event_log() + [ev["text"]])[-30:]))
-        await self._announce(ev["channel"], ev["text"], ev["effects"], ev["reporter"])
+        await self._announce(ev["channel"], ev["text"], ev["effects"], ev["reporter"], replaces=ev["replaces"])
         return ev
 
     # --- storylines: invented by the model as the company goes, never authored -----

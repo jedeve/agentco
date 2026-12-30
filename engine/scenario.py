@@ -150,6 +150,8 @@ class Settings:
     memory_enabled: bool = True
     memory_recent: int = 5  # recent memories shown to an agent...
     memory_important: int = 4  # ...plus this many of the most important older ones
+    memory_checks_per_day: int = 1  # a stronger model puts outdated and double memories right (engine/upkeep.py): 1 = after work, 2 = also halfway the day, 0 = never
+    check_model: str = "claude-opus-5-5"  # for that check
     # time of day
     time_of_day: bool = True
     timezone: str = ""  # IANA name; empty = the TZ environment variable, else UTC
@@ -226,9 +228,9 @@ class Settings:
     promise_keep_chance: float = 0.8  # chance a promise ("I'll get back to you before 4") is delivered in time; a miss rolls to the next work day
     max_promise_carry: int = 2  # how many times a missed promise is rescheduled before they give up and apologise
     max_pending_promises: int = 3  # open promises per person
+    appointment_results: bool = True  # a visit, test or call that is only on the calendar gets a result when it is over, which those who were there know (one call to the main model each)
     meeting_recap_chance: float = 0.35  # chance someone says something about a meeting when it ends
     # meetings that are really held, in a channel of their own (Matrix) or a thread (Discord) (engine/meetings.py)
-    appointment_results: bool = True  # a visit, test or call that is only on the calendar gets a result when it is over, which those who were there know (one call to the main model each)
     meetings_enabled: bool = True
     meeting_chance: float = 0.02  # per scheduler tick, during work hours: someone feels something needs a meeting and calls one
     meeting_gap_minutes: float = 150  # minimum time between two such moments
@@ -367,6 +369,8 @@ def load_scenario(path: str | Path) -> Scenario:
         s_raw["main_model"] = models["main"]
     if "chatter" in models:
         s_raw["chatter_model"] = models["chatter"]
+    if "check" in models:
+        s_raw["check_model"] = models["check"]
     unknown = set(s_raw) - set(Settings.__dataclass_fields__)
     if unknown:
         raise ScenarioError(f"settings: unknown keys {sorted(unknown)}")

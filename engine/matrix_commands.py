@@ -207,6 +207,16 @@ async def forget(c: Ctx):
     await c.reply(c.w.forget(c.number(c.args)))
 
 
+@command("tidy", "Check everyone's memories now instead of after work")
+async def tidy(c: Ctx):
+    await c.reply(c.w.blocked() or await c.w.upkeep.run())
+
+
+@command("undo number", "Undo a change to someone's memories")
+async def undo(c: Ctx):
+    await c.reply(c.w.upkeep.undo(c.number(c.args)))
+
+
 @command("team [name]", "Who works for your supervisors")
 async def team(c: Ctx):
     await c.reply(c.w.teams.overview(c.person(c.args) if c.args else None))

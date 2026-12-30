@@ -220,7 +220,7 @@ it to your own devices. `tailscale funnel` would open it to the whole internet: 
   (invented on the spot by the model, never from a fixed list)
   in the background (changing stats like cash and morale silently, visible via `/status`). One character tells
   the channel about it in their own words, and a colleague may react.
-- Slash commands: `/status`, `/pause`, `/resume`, `/event`, `/storyline`, `/memory`, `/remember`, `/pin`, `/forget`, `/channel`, `/closechannel`, `/dm`, `/feeds`, `/rituals`, `/team`, `/vacancies`, the social commands (`/relationships`, `/gags`, `/gag`, `/ungag`, `/arcs`, `/arc`, `/poll`), `/tasks`, `/calendar` and `/meeting`, plus the HR commands below.
+- Slash commands: `/status`, `/pause`, `/resume`, `/event`, `/storyline`, `/memory`, `/remember`, `/pin`, `/forget`, `/tidy`, `/undo`, `/channel`, `/closechannel`, `/dm`, `/feeds`, `/rituals`, `/team`, `/vacancies`, the social commands (`/relationships`, `/gags`, `/gag`, `/ungag`, `/arcs`, `/arc`, `/poll`), `/tasks`, `/calendar` and `/meeting`, plus the HR commands below.
 - Colleagues only chime in when they have a reason: someone not named, whose area it isn't, or with nothing specific to add, passes (stays silent). If you ask the senior person something that is clearly a colleague's area, they hand it over with `@handle` instead of bluffing.
 - They keep talking when you're away. Lively chatter in a channel stops after `max_agent_streak` agent messages until you speak there again,
   but in work hours the company is never silent for longer than a random 15 minutes to 2 hours (`quiet_gap_minutes: [15, 120]`; `[0, 0]` = off):
@@ -399,6 +399,12 @@ Files are not sent back and forth in versions. A file is there once, in *Files* 
   `/forget <number>` removes one. In social channels, where work stays out, pinned memories are only used to answer you. Stored per company.
 - **Storylines.** Nothing is pre-written: the model invents each one as the company goes, based on the setting, the
   current stats, who works there and what has happened recently (and it is told not to repeat earlier themes).
+- **Memories are kept right.** A new note can replace the ones it makes untrue. After the work day a stronger model (`models.check`, default Opus)
+  also goes through the memories of the company and of the people with the most new ones: it merges doubles, lets go of what is outdated or finished, corrects the
+  importance, and closes a promise you said you no longer need. It is one call for each of them, at most nine per check. Code checks every change: nothing pinned, at most 40% of someone's
+  memories at a time, no names or numbers that weren't there, and nothing dropped without a newer memory or a fact to show for it. Opinions and grudges should
+  stay, and a check only sees what that person can know. The Debug window shows each change under *Memories*, with a number: `/undo <number>` puts it back, and it is then left alone.
+  `/tidy` checks right away. `memory_checks_per_day: 2` also does it halfway the day, `0` never.
   A storyline has 3-4 steps over hours or a day or two. Each step is announced by one character, can succeed or
   fail, changes stats silently, and everyone keeps it in mind. The code checks everything the model invents
   (real channels, people and stats only, small stat changes). `/storyline` starts a new one right now.
@@ -736,7 +742,7 @@ The loader checks for bad references and reporting cycles. Write conflicting goa
 
 - Default avatars come from the DiceBear web service (`avatar_style` in settings). Set `avatar:` per agent to
   use your own image URLs instead.
-- Replies use `models.main`; background chatter uses the cheaper `models.chatter`.
+- Replies use `models.main`; background chatter uses the cheaper `models.chatter`, and the memories are checked by `models.check`.
 - **Subscription limits:** every agent message is one Claude call, and Claude usage limits are shared with
   everything else you do in Claude. The defaults in `.env.example` (chatter every 4 min, 150 messages/day,
   4 in a row) are deliberately gentle. If you hit a limit, calls fail, the log says so, and agents stay quiet

@@ -610,6 +610,18 @@ class CompanyBot(discord.Client):
                     return
                 await send_long(interaction, o.world.memory_text(agent, everything))
 
+        @self.tree.command(name="tidy", description="Check everyone's memories now instead of after work")
+        async def tidy(interaction: discord.Interaction):
+            if (o := await guard(interaction)):
+                await interaction.response.defer(ephemeral=True)
+                await interaction.followup.send(o.world.blocked() or await o.world.upkeep.run(), ephemeral=True)
+
+        @self.tree.command(name="undo", description="Undo a change to someone's memories")
+        @app_commands.describe(number="The number shown in the Debug window, under Memories")
+        async def undo(interaction: discord.Interaction, number: int):
+            if (o := await guard(interaction)):
+                await interaction.response.send_message(o.world.upkeep.undo(number), ephemeral=True)
+
         @self.tree.command(name="team", description="Who works for your supervisors")
         @app_commands.describe(person="A supervisor (leave empty for every team)")
         @app_commands.autocomplete(person=person_choices)

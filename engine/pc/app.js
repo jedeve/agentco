@@ -1282,7 +1282,7 @@ function drawFileInfo() { // the bar at the bottom: what is selected, or how muc
 // --- debug: what went on in the background, the work that is running, and everything the AI was asked
 const TABS = { happened: "What happened", work: "Work", calls: "AI calls" };
 const KINDS = { task: ["Work", "#1c56bd"], team: ["Team decisions", "#7a3fa0"], talk: ["Private talks", "#a3336b"], hiring: ["Hiring", "#23744a"], people: ["People", "#2b6f77"], project: ["Projects", "#8a5a00"],
-  meeting: ["Meetings", "#4a5bb0"], promise: ["Promises", "#5c6b1e"], story: ["Stories and events", "#a34a22"], money: ["Money", "#52606f"], contact: ["Outside", "#a3336b"], error: ["Problems", "#a5301b"] };
+  meeting: ["Meetings", "#4a5bb0"], promise: ["Promises", "#5c6b1e"], story: ["Stories and events", "#a34a22"], money: ["Money", "#52606f"], contact: ["Outside", "#a3336b"], memory: ["Memories", "#6b5a2e"], error: ["Problems", "#a5301b"] };
 const STATES = { new: ["To be divided", "#52606f"], active: ["Going well", "#1c56bd"], stuck: ["Stuck", "#b04a12"], waiting: ["Waits for you", "#a5301b"], done: ["Finished", "#23744a"], dropped: ["Stopped", "#52606f"] };
 const tag = ([name, color]) => el("span", { class: "tag", color }, name);
 const longDay = (ts) => (day(ts) === day(data.now) ? "Today" : day(ts) === day(data.now - 86400) ? "Yesterday" : format(ts, { weekday: "long", day: "numeric", month: "long" }));
