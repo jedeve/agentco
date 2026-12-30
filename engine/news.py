@@ -173,6 +173,17 @@ def find_article(words: str) -> dict | None:
     return {"url": link, "title": _clean(page["title"], 150)} if link else None
 
 
+def get_picture(url: str) -> tuple[bytes, str]:
+    """(bytes, extension) of a picture to upload. Only what really is one, and small enough for the chat."""
+    data = _get(url, 15)[0]
+    for magic, ext in ((b"\xff\xd8\xff", "jpg"), (b"\x89PNG\r\n", "png"), (b"GIF8", "gif")):
+        if data.startswith(magic):
+            return data, ext
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return data, "webp"
+    raise ValueError("not a picture")
+
+
 def find_pictures(words: str) -> list[dict]:
     """Openly licensed pictures from Openverse: [{"url", "title", "credit"}]. The licences ask for the credit to be shown."""
     data = json.loads(_get("https://api.openverse.org/v1/images/?page_size=10&mature=false&q=" + quote(words))[0])

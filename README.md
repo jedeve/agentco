@@ -284,6 +284,8 @@ do know who it was from. This needs the *Add Reactions* permission. Messages fro
 - **From them:** ask ("got a link?", "show me a picture of a test stand"), and now and then they add one themselves when talking about a hobby or their
   field (`share_chance`, at most `max_shares_per_day`). Links are headlines from the channel or Wikipedia articles; pictures are openly
   licensed photos from Openverse, with credit. Code looks each one up, and web addresses a character makes up are removed.
+- **Promised photos:** when someone says they'll send one ("I'll catch the cat when he's asleep"), an openly licensed photo from Openverse is
+  uploaded in that chat within a minute, with credit. It stands in for their own.
 - **From you:** post a link and they know the page's title and description; post a picture and Claude describes it once for everyone in the
   channel (one extra call per message, up to 3 pictures of at most 3.5 MB).
 - Turn off with `links_enabled: false`.
