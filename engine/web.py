@@ -19,6 +19,7 @@ from aiohttp import web
 
 from .agenda import KEEP_DAYS
 from .company_setup import SetupError
+from .matrix_commands import overview
 from .policy import clock
 from .reading import MAX_FILE, file_name, read_file
 from .scenario import PLAYER
@@ -192,6 +193,7 @@ class OfficePC:
         return web.json_response({
             "companies": [{"key": o.scenario.key, "name": o.scenario.company} for o in self.bot.offices],
             "setup": self.founder.status if self.founder else None,
+            "commands": overview(w.s.agents) if getattr(self.bot, "typed_commands", False) else [],
             "chat": self.chat, "key": w.s.key, "company": w.s.company, "boss": w.s.player_full_name, "tz": getattr(w.tz, "key", "UTC"), "now": w.now(),
             "paused": w.paused, "notice": self._notice(w), "plans": w.cal.enabled, "holiday": w.holiday_name(w.local_now().date()) or "",
             "stats": [{"name": k, "value": v, "max": limits[k][1] if k in limits and limits[k][0] == 0 and limits[k][1] <= 1000 else None} for k, v in w.state.stats().items()],

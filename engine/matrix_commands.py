@@ -385,3 +385,34 @@ async def approve(c: Ctx):
 @command("decline [number]", "Decline a proposal from HR")
 async def decline(c: Ctx):
     await decide(c, False)
+
+
+# --- the Commands app on the office PC: every command in a group, with an example if you have to type more than its name ---
+GROUPS = {
+    "The company": ["help", "status", "pause", "resume", "policy"],
+    "Work and calendar": ["tasks", "team", "calendar", "meeting", "poll"],
+    "HR": ["hr", "approve", "decline", "hire", "teamhire", "vacancies", "closevacancy", "review", "raise", "promote", "move", "fire", "teamcut"],
+    "Channels": ["dm", "channel", "closechannel", "feeds", "rituals"],
+    "Memories": ["memory", "remember", "pin", "forget", "tidy", "undo"],
+    "Stories and office life": ["event", "storyline", "relationships", "gags", "gag", "ungag", "arcs", "arc"],
+}
+EXAMPLES = {  # {who}: somebody here, {lead}: somebody with people below them
+    "pause": "all", "resume": "all", "team": "{lead}", "calendar": "{who}", "meeting": "{who} | tomorrow 14:00-14:30 | Budget | agenda: costs; planning",
+    "poll": "Where do we have lunch? | pizza; sushi; soup", "approve": "3", "decline": "3", "hire": "a data analyst who loves spreadsheets",
+    "teamhire": "{lead} | 2 | test technician", "closevacancy": "3", "review": "{who}", "raise": "{who} | 5", "promote": "{who} | Senior Adviser | 10", "move": "{who} | {lead}",
+    "fire": "{who} | keeps missing deadlines", "teamcut": "{lead} | 1 | not enough work", "dm": "{who}", "channel": "books | topic: what we are reading | people: {who}, {lead} | social: yes",
+    "closechannel": "books", "feeds": "find board games", "rituals": "Everyone shares one small win | when: weekly friday 16:00 | title: Small wins",
+    "memory": "{who} all", "remember": "{who}: I don't like long reports", "pin": "12", "forget": "12", "undo": "4", "gag": "The coffee machine is haunted", "ungag": "2", "arc": "{who}",
+}
+
+
+def overview(agents: list[Agent]) -> list[dict]:
+    """The commands by group, with examples that name people who work here."""
+    firsts = [a.name.split()[0] for a in agents]
+    call = lambda a: a.name if firsts.count(a.name.split()[0]) > 1 or "." in a.name.split()[0] else a.name.split()[0]  # noqa: E731
+    leads = [a for a in agents if any(b.reports_to == a.id for b in agents)] or agents
+    lead = leads[0]
+    who = next((a for a in agents if a not in leads), next((a for a in agents if a is not lead), lead))
+    return [{"group": group, "commands": [
+        {"name": n, "usage": f"!{COMMANDS[n][1]}", "about": COMMANDS[n][2], "example": f"!{n} {EXAMPLES[n]}".format(who=call(who), lead=call(lead)) if n in EXAMPLES else ""}
+        for n in names]} for group, names in GROUPS.items()]

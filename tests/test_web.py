@@ -165,6 +165,22 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(e["title"], e["status"]) for e in cal.entries()], [("Dentist", "done")])
         self.assertEqual(self.said, [])
 
+    async def test_commands_only_with_matrix(self):
+        from engine.matrix_commands import COMMANDS, EXAMPLES, Ctx
+        await self.login()
+        self.assertEqual((await (await self.c.get("/api/state")).json())["commands"], [])
+        self.pc.bot.typed_commands = True
+        groups = (await (await self.c.get("/api/state")).json())["commands"]
+        found = [c for g in groups for c in g["commands"]]
+        self.assertEqual(sorted(c["name"] for c in found), sorted(COMMANDS))  # a new command needs a group
+        for c in found:
+            self.assertEqual(bool(c["example"]), " " in c["usage"], c["name"])  # and an example, if there is more to type
+            self.assertNotIn("{", c["example"])
+        self.assertLessEqual(set(EXAMPLES), set(COMMANDS))
+        ctx = Ctx(NS(scenario=self.w.s, world=self.w), "general", "")
+        for name in ("dm", "team", "review"):  # the people in the examples are found
+            self.assertIsNotNone(ctx.find(next(c for c in found if c["name"] == name)["example"].partition(" ")[2]))
+
     async def test_debug_shows_what_you_did_not_see(self):
         self.assertEqual((await self.c.get("/api/debug")).status, 401)
         self.assertEqual((await self.c.get("/api/debug/1")).status, 401)

@@ -106,6 +106,8 @@ is the boss: they can answer mail and so decide on proposals.
   Double-click opens a folder or downloads a file; right-click to send one by mail. A file
   stays here when you delete its mail. Files posted in the chat before this app existed are only in the chat.
 - **Contacts:** the people from outside who have been in touch, what you agreed with them, and what was in the news about you. See [People from outside](#people-from-outside).
+- **Commands** (only with `CHAT=matrix`): every command you can type in the chat, by subject, with what it does and an example with your own people in it. Search for one, and
+  press *Copy* to paste the example in the chat (without the number, if it needs one: fill in your own). `!help` gives the same list there, without the examples.
 - **Debug:** what goes on behind the scenes, on three tabs. It contains spoilers, such as storylines and what people really think.
   - *What happened:* one line in plain words for everything that goes on in the background, newest first: work, team decisions, private talks, hiring, people, projects,
     meetings, promises, stories, money, and problems with the AI. Choose a kind at the top right, or search a name. Click a line for all of it, such as the whole conversation. It starts
@@ -397,14 +399,14 @@ Files are not sent back and forth in versions. A file is there once, in *Files* 
   (`everything: true` for all that is stored). Each memory has an importance of 1-3, chosen automatically. `/remember <text> [person]`
   keeps something for good (pinned: always in mind, never dropped, at most 20 per person), `/pin <number>` pins or unpins and
   `/forget <number>` removes one. In social channels, where work stays out, pinned memories are only used to answer you. Stored per company.
-- **Storylines.** Nothing is pre-written: the model invents each one as the company goes, based on the setting, the
-  current stats, who works there and what has happened recently (and it is told not to repeat earlier themes).
 - **Memories are kept right.** A new note can replace the ones it makes untrue. After the work day a stronger model (`models.check`, default Opus)
   also goes through the memories of the company and of the people with the most new ones: it merges doubles, lets go of what is outdated or finished, corrects the
   importance, and closes a promise you said you no longer need. It is one call for each of them, at most nine per check. Code checks every change: nothing pinned, at most 40% of someone's
   memories at a time, no names or numbers that weren't there, and nothing dropped without a newer memory or a fact to show for it. Opinions and grudges should
   stay, and a check only sees what that person can know. The Debug window shows each change under *Memories*, with a number: `/undo <number>` puts it back, and it is then left alone.
   `/tidy` checks right away. `memory_checks_per_day: 2` also does it halfway the day, `0` never.
+- **Storylines.** Nothing is pre-written: the model invents each one as the company goes, based on the setting, the
+  current stats, who works there and what has happened recently (and it is told not to repeat earlier themes).
   A storyline has 3-4 steps over hours or a day or two. Each step is announced by one character, can succeed or
   fail, changes stats silently, and everyone keeps it in mind. The code checks everything the model invents
   (real channels, people and stats only, small stat changes). `/storyline` starts a new one right now.

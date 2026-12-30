@@ -685,6 +685,8 @@ class Office:
 class MatrixBot:
     """One application service that runs one or more companies. The room you are in decides which company you talk to."""
 
+    typed_commands = True  # the office PC shows the list (engine/matrix_commands.py)
+
     def __init__(self, companies: list[tuple[Scenario, State]], llm, mx: Matrix, listen: tuple[str, int] = ("0.0.0.0", 8000)):
         self.mx, self.listen, self.llm = mx, listen, llm
         self.direct_lock = asyncio.Lock()

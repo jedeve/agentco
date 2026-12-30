@@ -11,6 +11,7 @@ const APPS = {
   files: { name: "Files", color: "#8a5a12", icon: "M3 6h7l2 2h9v11H3z" },
   contacts: { name: "Contacts", color: "#a3336b", icon: "M4 4h14v16H4zM8 16v-1a3 3 0 0 1 6 0v1M11 11a2 2 0 1 0 0-4 2 2 0 0 0 0 4M21 7v3M21 13v3" },
   company: { name: "Company", color: "#23744a", icon: "M4 20V10M10 20V4M16 20v-7M22 20H2" },
+  commands: { name: "Commands", color: "#7a3fa0", icon: "M10 4L8 20M16 4l-2 16M4 9h16M4 15h16" },
   debug: { name: "Debug", color: "#52606f", icon: "M4 5h16v14H4zM7 9l3 3-3 3M12 15h5" },
   setup: { name: "New company", icon: "M4 21V8l8-5 8 5v13M12 11v6M9 14h6", hidden: true },
   remove: { name: "Delete", icon: "M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6", hidden: true },
@@ -36,7 +37,7 @@ still.addEventListener("change", drawMotion);
 let data = null;
 let company = memory.get("company", null);
 let open = memory.get("open", { mail: true, company: true });
-let order = ["chat", "company", "intranet", "calendar", "mail", "employees", "tree", "files", "debug", "setup", "remove", "away", "write"]; // back to front
+let order = ["chat", "company", "intranet", "calendar", "mail", "employees", "tree", "files", "commands", "debug", "setup", "remove", "away", "write"]; // back to front
 let folder = "in";
 let current = null; // the mail being read
 let person = null; // the employee being looked at
@@ -52,7 +53,7 @@ let debug = null; // what happened, the work and the AI calls; only fetched whil
 let debugTab = memory.get("debug-tab", "happened");
 let debugFilter = { happened: "all", work: "all", calls: "useful", ...memory.get("debug-filter", {}) };
 let chosen = {}, callText = null; // what you are looking at on each tab, and the full text of an AI call
-let callSearch = "";
+let callSearch = "", commandSearch = "";
 let setup = null, setupTyped = {}; // the company in the making; only fetched while its window is open
 let deleting = false; // a company is being deleted right now
 let draft = null; // { reply_to, to, subject, body }
@@ -188,7 +189,7 @@ function shortTime(ts) {
 const longTime = (ts) => `${format(ts, { weekday: "long", day: "numeric", month: "long" })}, ${clock(ts)}`;
 
 // --- windows
-const usable = () => Object.entries(APPS).filter(([id]) => (id !== "chat" || data?.chat) && (!["setup", "remove"].includes(id) || data?.setup)); // there is only a chat with Matrix
+const usable = () => Object.entries(APPS).filter(([id]) => (id !== "chat" || data?.chat) && (id !== "commands" || data?.commands.length) && (!["setup", "remove"].includes(id) || data?.setup)); // there is only a chat with Matrix
 function setOpen(id, value) {
   const fresh = value && !$("w-" + id), hidden = minimized.has(id);
   open[id] = value;
@@ -362,19 +363,19 @@ function draw() {
       el("button", { onclick: () => setOpen(id, true) }, el("span", { class: "tile", color: app.color }, icon(app.icon, 30)), el("span", { class: "label" }, app.name))));
   }
   for (const id of Object.keys(APPS)) {
-    if ((id === "chat" && !data.chat) || (["setup", "remove"].includes(id) && !data.setup)) continue;
+    if ((id === "chat" && !data.chat) || (id === "commands" && !data.commands.length) || (["setup", "remove"].includes(id) && !data.setup)) continue;
     if (!open[id]) { $("w-" + id)?.remove(); delete drawn[id]; delete drawn[id + "-read"]; continue; }
     if (!$("w-" + id)) { $("windows").append(makeWindow(id)); front(order.at(-1)); }
     const body = $("w-" + id).querySelector(".content");
-    ({ chat: drawChat, mail: drawMail, employees: drawEmployees, tree: drawTree, company: drawCompany, contacts: drawContacts, calendar: drawCalendar, files: drawFiles, debug: drawDebug, setup: drawSetup, remove: drawRemove, write: drawWrite, away: drawAway, intranet: drawIntranet })[id](body);
+    ({ chat: drawChat, mail: drawMail, employees: drawEmployees, tree: drawTree, company: drawCompany, contacts: drawContacts, calendar: drawCalendar, files: drawFiles, commands: drawCommands, debug: drawDebug, setup: drawSetup, remove: drawRemove, write: drawWrite, away: drawAway, intranet: drawIntranet })[id](body);
   }
   if (open.mail) $("w-mail").querySelector("h2").textContent = unread ? `Mail, ${unread} unread` : "Mail";
-  if (changed("tasks", [open, data.chat, !!data.setup])) {
+  if (changed("tasks", [open, data.chat, data.commands.length, !!data.setup])) {
     $("tasks").replaceChildren(...apps.filter(([id]) => open[id]).map(([id, app]) => // only what is open
       el("button", { "data-app": id, "aria-label": app.name, onclick: () => fromTaskbar(id) }, icon(app.icon), app.name)));
     markFront();
   }
-  if (changed("menu", [data.companies, data.key, data.paused, data.chat, !!data.setup, isDark(), fancy()])) drawMenu();
+  if (changed("menu", [data.companies, data.key, data.paused, data.chat, data.commands.length, !!data.setup, isDark(), fancy()])) drawMenu();
   drawClock();
   drawTray();
   drawWallpaper();
@@ -1277,6 +1278,43 @@ function drawFileInfo() { // the bar at the bottom: what is selected, or how muc
     m && el("button", { class: "plain", onclick: () => showMail(m) }, "Show the mail"),
     el("button", { class: "primary", onclick: () => openEntry(fileKey(f)) }, "Download"),
   ].filter(Boolean) : [el("span", {}, `${count} ${count === 1 ? "item" : "items"}`)]));
+}
+
+// --- commands: what you can type in the chat (Matrix only; Discord lists its own)
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* only allowed over https or on this machine: the old way still works */ }
+  const box = el("textarea", { class: "offscreen", readonly: "" }), before = document.activeElement;
+  box.value = text;
+  document.body.append(box);
+  box.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { /* then not */ }
+  box.remove();
+  before?.focus();
+  return ok;
+}
+async function copyCommand(text) {
+  toast(await copyText(text) ? `Copied: ${text}` : "Copying didn't work. Select the text and copy it yourself.");
+}
+function drawCommands(body) {
+  if (!body.firstChild) {
+    body.append(
+      el("div", { class: "tools" }, el("input", { type: "search", id: "command-search", placeholder: "Search a command", "aria-label": "Search a command", value: commandSearch, oninput: (e) => { commandSearch = e.target.value; draw(); } })),
+      el("div", { class: "commands", id: "command-list" }));
+    delete drawn.commands;
+  }
+  const words = commandSearch.trim().toLowerCase();
+  if (!changed("commands", [data.commands, words])) return;
+  const groups = data.commands.map((g) => ({ ...g, commands: g.commands.filter((c) => `${g.group} ${c.usage} ${c.about}`.toLowerCase().includes(words)) })).filter((g) => g.commands.length);
+  $("command-list").replaceChildren(
+    el("p", { class: "hint" }, "Type these in a channel of the company, in Chat. What is between [ ] you can leave out, and a | goes between the parts."),
+    ...groups.flatMap((g) => [el("h3", {}, g.group), ...g.commands.map((c) => {
+      const text = /^!\w+ (\d+|all)$/.test(c.example) ? `!${c.name} ` : c.example || c.usage; // a made-up number may be a real one
+      return el("div", { class: "command" },
+        el("div", {}, el("code", {}, c.usage), el("p", {}, c.about), c.example && el("p", { class: "example" }, "For example: ", el("code", {}, c.example))),
+        el("button", { class: "plain", "aria-label": `Copy ${text}`, onclick: () => copyCommand(text) }, "Copy"));
+    })]),
+    ...(groups.length ? [] : [el("p", { class: "empty" }, "Nothing matches.")]));
 }
 
 // --- debug: what went on in the background, the work that is running, and everything the AI was asked
