@@ -42,6 +42,7 @@ PLAIN_WORDS = {w[:5] for w in ("call", "meeting", "meet", "review", "check", "ch
                                "break", "with", "about", "from", "prep", "prepare", "session", "update", "deadline", "block", "appointment")}
 FILL_PEOPLE = 12  # people in one call when everybody fills in their calendar
 FILL_EACH = 3  # entries per person when everybody fills in their calendar
+PAST_DAYS = 2  # how far back people still have in mind what was on their calendar
 BUSY_DAYS = 4  # how far ahead people can see when their colleagues are busy
 MOVE_DAYS = 7  # how far a meeting may be moved to find a time that suits everyone
 KEEP_DAYS, KEEP_EVENTS = 90, 600  # past meetings stay, so you can look back at earlier weeks
@@ -63,6 +64,8 @@ FILL_RULE = (
     "[[CALENDARS: everyone]], or [[CALENDARS: @handles]] if only some people are meant. They then really fill them in, and you report back when it is done; "
     "so just say you're getting it done. For your own entries alone use EVENT and DATE."
 )
+RESULT_HOURS = 24  # an appointment that ended while nobody could look (paused, bot off) still gets its result this long afterwards
+RESULT_SYSTEM = "You decide how an appointment in a workplace roleplay went. What is already known always stands. Output ONLY a JSON object, no prose."
 FILL_SYSTEM = "You keep the calendars in a workplace roleplay. Output ONLY a JSON array, no prose."
 MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
 _MONTH = "(" + "|".join(rf"{m[:3]}(?:{m[3:]})?" if m != "september" else "sept?(?:ember)?" for m in MONTHS) + r")\.?"
@@ -645,7 +648,68 @@ class Agenda:
                     return True
             elif await self._promise_step(e):
                 return True
+        if not night and (e := next((e for e in entries if e["kind"] == "event" and e["status"] == "done" and self._wants_result(e)), None)):
+            await self._find_result(e)
         return False
+
+    # --- how it went: an appointment nobody acts out, such as a visit or a test --------------------------------
+    def _wants_result(self, e: dict) -> bool:
+        return (self.s.settings.appointment_results and self.s.settings.memory_enabled and "result" not in e and not e.get("live") and not e.get("free")
+                and e["agent"] != PLAYER and 0 <= self.w.now() - e["end"] < RESULT_HOURS * 3600 and not self.w.blocked())
+
+    def result_prompt(self, e: dict, people: list[Agent]) -> str:
+        w = self.w
+        stories = [f"{d['title']} ({'still going on, the end is not known yet' if d['status'] == 'active' else 'finished'}). Latest: {d.get('last', '')}" for d in w._stories()[-8:]]
+        ch = self.s.channel(e["ch"]) if e.get("ch") else None
+        chat = w.transcript(ch) if ch and not ch.private else ""
+        about = w._key_words(e["title"])
+        own = "\n".join(f"- {a.name} [{self._day_label(r['ts'])}]: {r['text']}" for a in people for r in reversed(
+            [r for r in self.state.memories(a.id, 100) if about & w._key_words(r["text"])][:15]))  # everything they remember about it, not only what is in mind now
+        return (
+            f"Company: {self.s.company}. {self.s.setting}\n\n"
+            f"This appointment is over: {e['title']}, {self._span(e)}. It took place as planned. There from the company: {', '.join(f'{a.name} ({a.role})' for a in people)}.\n\n"
+            "WHAT IS ALREADY KNOWN\nStorylines:\n" + ("\n".join(f"- {x}" for x in stories) or "- none")
+            + "\nCompany history, oldest first:\n" + ("\n".join(f"- [{self._day_label(r['ts'])}] {r['text']}" for r in reversed(self.state.memories("*", 100))) or "- none")
+            + f"\nWhat those who were there remember about it, oldest first:\n{own or '- nothing'}\n"
+            + (f"\nRecent chat in #{ch.label}:\n{chat}\n" if chat else "")
+            + "\nHow did it go? Rules:\n"
+            "- If its result is already known above, also if that was told before the appointment, give that same result. Never contradict what is known.\n"
+            "- What somebody there insists on or is still waiting for counts: if it isn't clear from the above that a condition has been met, they don't sign, approve or finish it, and the result says what is still missing.\n"
+            "- If it belongs to a storyline that is still going on, say only what was done or looked at, and that the outcome is still to come.\n"
+            "- Otherwise choose an ordinary, believable result, usually fine, sometimes with one small remark or thing to do. No disasters.\n"
+            f"- No amounts of money, no new dates or deadlines, no new names, and nothing decided that is up to {self.s.player_name} (the boss).\n"
+            "- Only what came of this appointment itself: no other business, promises or plans.\n"
+            "- Something without a result worth telling (lunch, focus time, a routine block): null.\n"
+            'Output: {"result": "<what came of it, one or two short sentences, at most 40 words>" or null}'
+        )
+
+    async def _find_result(self, e: dict) -> str:
+        """Decide once how it went. Those who were there remember it, so they can tell when somebody asks."""
+        w = self.w
+        people = [a for i in dict.fromkeys([e["agent"], *e["with"]]) if (a := self.s.agent(i)) and not w.absence(i)]
+        e["result"] = ""  # saved first: one try, whatever comes of it
+        self._update(e)
+        if not people:
+            return ""
+        prompt = self.result_prompt(e, people)
+        try:
+            raw = await w.complete(self.s.settings.main_model, RESULT_SYSTEM, prompt, 300, what="Decides how an appointment went", who=", ".join(a.name for a in people))
+            found = json.loads(raw[raw.index("{") : raw.rindex("}") + 1]).get("result")
+        except Exception:
+            log.warning("No result for '%s'", e["title"], exc_info=True)
+            return ""
+        text = " ".join(found.split()) if isinstance(found, str) else ""
+        if len(text) < 5 or not {n for n in re.findall(r"\d+", text) if len(n) > 1} <= set(re.findall(r"\d+", prompt)):  # numbers that came out of nowhere
+            return ""
+        text = text[:300]
+        if (now := self.entry(e["id"])) is None or now["status"] == "cancelled":
+            return ""
+        e["result"] = text
+        self._update({**now, "result": text})
+        for a in people:
+            self.state.add_memory(a.id, f"I was at '{e['title']}'. {text}", 2, w.now())
+        w.happened("meeting", f"How '{e['title']}' went: {text}", ", ".join(a.name for a in people), call=True)
+        return text
 
     async def _event_step(self, e: dict) -> bool:
         w, now = self.w, self.w.now()
@@ -659,6 +723,8 @@ class Agenda:
             return False
         e["status"] = "done"
         self._update(e)
+        if self._wants_result(e):
+            await self._find_result(e)
         a = self.s.agent(e["agent"])
         if a is None or e.get("free") or now - e["end"] > 1800 or w.absence(a.id) or w.cap_reached() or w.rng.random() >= self.s.settings.meeting_recap_chance:
             return False
@@ -666,7 +732,7 @@ class Agenda:
         if ch is None:
             return False
         async with w.locks[ch.id]:
-            return await w.speak(a, ch, "calendar", subject=e["title"]) is not None
+            return await w.speak(a, ch, "calendar", subject=e["title"] + (f". How it went: {e['result']}" if e.get("result") else "")) is not None
 
     def start(self, e: dict) -> None:
         w = self.w
@@ -828,7 +894,13 @@ class Agenda:
             if e["kind"] == "event" and e["status"] in ("pending",) and e["start"] > now and (e["agent"] == a.id or a.id in e["with"]) and len(lines) < 10:
                 lines.append(f"- {self._span(e)}: {e['title']}")
         if not lines:
-            lines.append("- Your calendar is empty: nothing has been put on it.")
+            lines.append("- Nothing is still to come on your calendar.")
+        past = [e for e in self.entries() if e["kind"] == "event" and e["status"] != "cancelled" and e["start"] <= now and e["end"] > now - PAST_DAYS * 86400 and a.id in (e["agent"], *e["with"])]
+        for e in sorted(past, key=lambda e: e["start"])[-6:]:
+            lines.append(f"- {'Going on now' if e['end'] > now else 'Already over'}, {self._span(e)}: {e['title']}" + ("" if e.get("free") else " (you are in it)" if e["end"] > now else " (you were there)" + (f". How it went: {e['result']}" if e.get("result") else "")))
+        if past:
+            lines.append("  (Never say that you weren't at something you were at, or that it wasn't on your calendar. Asked how it went: say what is written here, or what you know from the chat and your memories. "
+                         "If that is nothing, say that you still have to write it up, and don't make up results.)")
         for p in self.promises(a.id):
             lines.append(f"- You promised to get back by {self._day_label(p['deadline'])} {hhmm(p['deadline'], w.tz)} with: {p['what']} (it's on your list; if asked, you're on it{self._still_to_ask(p)})")
         out = ["YOUR SCHEDULE AND PROMISES (mention only when relevant)", *lines]
@@ -844,6 +916,8 @@ class Agenda:
     def _day_label(self, ts: float) -> str:
         d = datetime.fromtimestamp(ts, self.w.tz).date()
         today = self.w.local_now().date()
+        if d < today:
+            return "yesterday" if d == today - timedelta(days=1) else f"{d:%A} {d.day} {d:%B}"
         return "today" if d == today else "tomorrow" if d == today + timedelta(days=1) else f"{d:%A}" if (d - today).days < 7 else f"{d:%A} {d.day} {d:%B}"
 
     def task_text(self, a: Agent, mode: str, subject: str | None) -> str:

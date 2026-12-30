@@ -548,5 +548,86 @@ class PromiseTests(unittest.TestCase):
         self.assertEqual(w.cal.promises(), [])
 
 
+class ResultTests(unittest.TestCase):
+    def ended(self, answer, title="Insurer site visit", who="vera", **kw):
+        w, said, llm = make(calendar_enabled=True, memory_enabled=True, appointment_results=True, meeting_recap_chance=0.0, **kw)
+        w.cal.add_event(w.s.agent(who), None, "14:00-15:00", title)
+        e = w.cal.entries()[0]
+        w.clock[0] = e["start"] + 60
+        run(w.cal.step())
+        llm.reply = json.dumps({"result": answer})
+        w.clock[0] = e["end"] + 60
+        return w, said, llm
+
+    def results(self, llm):
+        return [c for c in llm.calls if "how an appointment" in c[1]]
+
+    def test_those_who_were_there_know_how_it_went(self):
+        w, said, llm = self.ended("The insurer was satisfied.")
+        w.state.add_memory("*", "The renewal is signed.", 2, w.now())
+        run(w.cal.step())
+        self.assertEqual(len(self.results(llm)), 1)
+        self.assertIn("The renewal is signed.", llm.calls[-1][2])
+        self.assertIn("How it went: The insurer was satisfied.", w.cal.prompt_section(w.s.agent("vera")))
+        self.assertIn("The insurer was satisfied.", w.state.memories("vera")[0]["text"])
+        self.assertNotIn("satisfied", w.cal.prompt_section(w.s.agent("teo")))
+        self.assertEqual(w.state.memories("teo"), [])
+        run(w.cal.step())
+        self.assertEqual(len(self.results(llm)), 1)  # decided once
+
+    def test_nothing_to_tell_or_numbers_out_of_nowhere(self):
+        for answer in (None, "", "The renewal costs 48000 now.", 5):
+            w, _, llm = self.ended(answer)
+            run(w.cal.step())
+            run(w.cal.step())
+            self.assertEqual(len(self.results(llm)), 1)
+            self.assertNotIn("How it went", w.cal.prompt_section(w.s.agent("vera")))
+            self.assertEqual(w.state.memories("vera"), [])
+
+    def test_the_story_is_known(self):
+        w, _, llm = self.ended("Fine.")
+        w._save_story({"id": "s1", "title": "The Renewal", "status": "active", "stage": 1, "stages": [{}, {}], "last": "They come tomorrow."})
+        w.state.put("story_index", json.dumps(["s1"]))
+        run(w.cal.step())
+        self.assertIn("The Renewal (still going on", self.results(llm)[0][2])
+
+    def test_also_afterwards_but_not_for_everything(self):
+        w, _, llm = self.ended("Fine.")
+        w.set_paused(True)
+        run(w.cal.step())
+        self.assertEqual(self.results(llm), [])
+        w.set_paused(False)
+        w.clock[0] += 3600
+        run(w.cal.step())
+        self.assertEqual(len(self.results(llm)), 1)
+        for change in ({"live": {"kind": "meeting"}}, {"free": True}, {"agent": "player"}, {"end": w.clock[0] - 2 * 86400}):
+            e = {k: v for k, v in w.cal.entries()[0].items() if k != "result"}
+            self.assertTrue(w.cal._wants_result(e))
+            self.assertFalse(w.cal._wants_result({**e, **change}), change)
+
+
+class PastTests(unittest.TestCase):
+    def test_people_know_what_they_have_just_been_to(self):
+        w, _, _ = make(calendar_enabled=True)
+        vera, teo = w.s.agent("vera"), w.s.agent("teo")
+        self.assertIsNotNone(w.cal.add_event(vera, None, "14:00-15:00", "Insurer site visit"))
+        self.assertNotIn("Already over", w.cal.prompt_section(vera))
+        e = next(e for e in w.cal.entries() if e["kind"] == "event")
+        w.clock[0] = e["start"] + 60
+        self.assertIn("Going on now, today", w.cal.prompt_section(vera))
+        w.clock[0] = e["end"] + 3600
+        text = w.cal.prompt_section(vera)
+        self.assertIn("Already over, today", text)
+        self.assertIn("Insurer site visit (you were there)", text)
+        self.assertNotIn("Insurer", w.cal.prompt_section(teo))
+        w.clock[0] += 86400
+        self.assertIn("Already over, yesterday", w.cal.prompt_section(vera))
+        w.clock[0] += 3 * 86400
+        self.assertNotIn("Insurer", w.cal.prompt_section(vera))
+        w.clock[0] = e["end"] + 3600
+        w.cal._update({**e, "status": "cancelled"})
+        self.assertNotIn("Insurer", w.cal.prompt_section(vera))
+
+
 if __name__ == "__main__":
     unittest.main()

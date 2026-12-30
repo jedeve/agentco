@@ -495,7 +495,8 @@ shows in the chat). Turn it off with `calendar_enabled: false`.
 - **Visible: meetings, calls, lunches, appointments.** Someone says "design review at 3 with Vera" and it goes on the calendar for both
   of them. While it is on they are away: they drop out of chatter and group answers, colleagues' prompts say who is in a meeting and
   until when, and if you address them anyway they answer in a few words from their phone ("in a meeting, back after"). When it ends they
-  sometimes say something about it (`meeting_recap_chance`). `/calendar [person]` lists what is on; `/meeting person when title` books
+  sometimes say something about it (`meeting_recap_chance`). A visit, test or call that nobody acts out gets a result when it is over, in line with the storylines and what is
+  already known. Only those who were there know it, so ask them (`appointment_results`, one call to the main model each). `/calendar [person]` lists what is on; `/meeting person when title` books
   one yourself ("now", "15:00-16:00", "tomorrow 09:30-10:30", "in 20 minutes"), and that one is really held (see below).
 - **Ask, and it is added.** Ask someone to put something on the calendar and they do it in that same message, up to 60 days ahead, also for a
   colleague. If a time can't be read they tell you, instead of it silently not happening. Ask *everyone* to add their appointments ("can you all fill

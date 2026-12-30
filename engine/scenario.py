@@ -228,6 +228,7 @@ class Settings:
     max_pending_promises: int = 3  # open promises per person
     meeting_recap_chance: float = 0.35  # chance someone says something about a meeting when it ends
     # meetings that are really held, in a channel of their own (Matrix) or a thread (Discord) (engine/meetings.py)
+    appointment_results: bool = True  # a visit, test or call that is only on the calendar gets a result when it is over, which those who were there know (one call to the main model each)
     meetings_enabled: bool = True
     meeting_chance: float = 0.02  # per scheduler tick, during work hours: someone feels something needs a meeting and calls one
     meeting_gap_minutes: float = 150  # minimum time between two such moments
