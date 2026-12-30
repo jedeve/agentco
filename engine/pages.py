@@ -119,6 +119,7 @@ def _word(data: bytes) -> bytes:
     from docx.oxml.ns import qn
     from docx.table import Table as WordTable
     from reportlab.lib.colors import HexColor
+    from reportlab.pdfbase import pdfmetrics
     from reportlab.platypus import Image, Paragraph, Spacer, Table, TableStyle
     from xml.sax.saxutils import escape
 
@@ -201,7 +202,11 @@ def _word(data: bytes) -> bytes:
         rows = [r + [""] * (wide - len(r)) for r in rows]
         # As Word does it: a column with more in it gets more room.
         need = [max([6] + [min(40, max(map(len, c.text.split("\n")))) for row in t.rows for c in row.cells[x : x + 1]]) for x in range(wide)]
-        return Table(rows, colWidths=[room * n / sum(need) for n in need], spaceBefore=4, spaceAfter=10, style=TableStyle([
+        # But never less than its longest word, as long as that fits.
+        least = [12 + max([0] + [pdfmetrics.stringWidth(w, fonts().sans_bold, 9.5) for row in t.rows for c in row.cells[x : x + 1] for w in fonts().clean(c.text).split()]) for x in range(wide)]
+        spare = room - sum(least)
+        widths = [low + spare * n / sum(need) for low, n in zip(least, need)] if spare > 0 else [room * n / sum(need) for n in need]
+        return Table(rows, colWidths=widths, spaceBefore=4, spaceAfter=10, style=TableStyle([
             ("LINEBELOW", (0, 0), (-1, -1), 0.5, HexColor("#c3ccd6")), ("LINEABOVE", (0, 0), (-1, 0), 0.5, HexColor("#c3ccd6")), ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 5), *painted]))
 
