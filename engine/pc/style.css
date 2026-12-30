@@ -68,6 +68,19 @@ input, select, textarea { width: 100%; min-height: 44px; padding: 10px 12px; bor
 .sheets { flex: 1; min-height: 0; overflow: auto; padding: 20px; background: var(--edge-soft); text-align: center; }
 .sheets img { display: block; width: calc(min(100%, 820px) * var(--zoom, 1)); height: auto; margin: 0 auto 20px; background: #fff; box-shadow: 0 2px 10px rgba(23, 48, 74, .3); }
 
+.sheets.grid { padding: 0; background: #fff; text-align: left; font-size: calc(14px * var(--zoom, 1)); }
+.grid table { border-collapse: separate; border-spacing: 0; table-layout: fixed; color: #1b1f24; }
+.grid th { position: sticky; z-index: 1; background: #e9eef3; color: #53647a; font-weight: 500; font-size: .86em; border: solid #cfd8e1; border-width: 0 1px 1px 0; }
+.grid thead th { top: 0; z-index: 2; height: 1.9em; }
+.grid tbody th { left: 0; }
+.grid thead th:first-child { left: 0; z-index: 3; }
+.grid td { height: 1.75em; padding: .2em .45em; vertical-align: top; overflow: hidden; overflow-wrap: anywhere; border: solid #e4e9ee; border-width: 0 1px 1px 0; }
+.grid td.over { overflow: visible; white-space: nowrap; }
+.grid td img { display: block; width: auto; height: 2.3em; margin: 0; box-shadow: none; }
+.sheet-tabs { flex: none; display: flex; gap: 2px; overflow-x: auto; padding: 0 10px; background: var(--bar); }
+.sheet-tabs button { min-height: 44px; padding: 0 16px; white-space: nowrap; border-bottom: 3px solid transparent; }
+.sheet-tabs button[aria-selected=true] { background: var(--paper); font-weight: 700; border-color: var(--blue); }
+
 #w-debug { left: 190px; top: 52px; width: min(1080px, calc(100vw - 214px)); height: calc(100vh - 140px); }
 
 #w-commands { right: 24px; top: 40px; width: min(620px, calc(100vw - 180px)); height: calc(100vh - 132px); }

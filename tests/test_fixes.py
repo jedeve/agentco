@@ -210,7 +210,7 @@ class SmallerTests(unittest.TestCase):
         import openpyxl
 
         d = sanitize_sheet({"title": "t", "tables": [{"name": "n", "columns": ["=1+1", "b"], "rows": [["x", '=HYPERLINK("http://e")']]}]}, set())
-        blob = build_workbook(d, company="c", author="a", role="r", when="w", stats={}, ongoing=["=2+2"], ledger=[])
+        blob = build_workbook(d, company="c", author="a", role="r", when="w", stats={})
         for ws in openpyxl.load_workbook(io.BytesIO(blob)):
             self.assertFalse([c.coordinate for row in ws.iter_rows() for c in row if c.data_type == "f"])
 

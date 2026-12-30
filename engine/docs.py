@@ -11,6 +11,7 @@ from docx.shared import Inches, Pt, RGBColor
 
 from .language import Translate, english
 from .sheets import slug
+from .tables import cells, clean_table, on_the_right
 
 log = logging.getLogger("agentco.docs")
 MAX_SECTIONS, MAX_PARAS, MAX_BULLETS = 8, 6, 8
@@ -21,7 +22,7 @@ def _txt(v, limit: int) -> str:
     return " ".join(str(v).split())[:limit]
 
 
-def sanitize_doc(d, whole: bool = False) -> dict | None:
+def sanitize_doc(d, whole: bool = False, records=None) -> dict | None:
     """Never trust the model's JSON: bound sizes, drop empty parts. `whole`: a new version of a file, which may be longer."""
     n_sections, n_paras, n_bullets, length = (WHOLE, WHOLE, WHOLE, 4000) if whole else (MAX_SECTIONS, MAX_PARAS, MAX_BULLETS, 900)
     try:
@@ -30,8 +31,9 @@ def sanitize_doc(d, whole: bool = False) -> dict | None:
         for s in (d.get("sections") or [])[:n_sections]:
             paras = [p for p in (_txt(x, length) for x in (s.get("paragraphs") or [])[:n_paras]) if p]
             bullets = [b for b in (_txt(x, 1000 if whole else 220) for x in (s.get("bullets") or [])[:n_bullets]) if b]
-            if paras or bullets:
-                sections.append({"heading": _txt(s.get("heading") or "", 80), "paragraphs": paras, "bullets": bullets})
+            table = clean_table(s.get("table"), records, whole)
+            if paras or bullets or table:
+                sections.append({"heading": _txt(s.get("heading") or "", 80), "paragraphs": paras, "bullets": bullets, "table": table})
         if not sections:
             return None
         return {"title": title, "filename": slug(d.get("filename") or title, "document"), "sections": sections}
@@ -80,13 +82,55 @@ def _letterhead(doc, company: str, brand: dict) -> None:
         run._r.append(part)
 
 
+def _table(doc, table: dict, color: str, t: Translate) -> None:
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    def paint(cell, fill: str | None, below: str) -> None:
+        more = cell._tc.get_or_add_tcPr()
+        borders = OxmlElement("w:tcBorders")
+        side = OxmlElement("w:bottom")
+        for k, v in (("val", "single"), ("sz", "4"), ("space", "0"), ("color", below)):
+            side.set(qn(f"w:{k}"), v)
+        borders.append(side)
+        more.append(borders)
+        if fill:
+            shade = OxmlElement("w:shd")
+            for k, v in (("val", "clear"), ("color", "auto"), ("fill", fill)):
+                shade.set(qn(f"w:{k}"), v)
+            more.append(shade)
+
+    if table["name"]:
+        title = doc.add_paragraph()
+        title.add_run(table["name"]).bold = True
+        title.paragraph_format.keep_with_next, title.paragraph_format.space_after = True, Pt(3)
+    rows, total = cells(table, t("Total"))
+    grid = doc.add_table(rows=0, cols=len(table["columns"]))
+    for n, row in enumerate([[c["name"] for c in table["columns"]], *rows]):
+        for i, (cell, text) in enumerate(zip(grid.add_row().cells, row)):
+            p = cell.paragraphs[0]
+            p.paragraph_format.space_after = p.paragraph_format.space_before = Pt(2)
+            p.alignment = 2 if on_the_right(table, i) else 0
+            run = p.add_run(text)
+            run.font.size = Pt(10)
+            run.bold = n == 0 or total and n == len(rows)
+            if n == 0:
+                run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+            paint(cell, color if n == 0 else None, color if total and n == len(rows) - 1 else "D5DBE1")
+    after = doc.add_paragraph()
+    if table["estimate"]:
+        run = after.add_run(t("The numbers in this table are estimates."))
+        run.italic, run.font.size, run.font.color.rgb = True, Pt(9), RGBColor(0x7F, 0x7F, 0x7F)
+
+
 def build_docx(data: dict, company: str, author: str, role: str, when: str, recipient: str = "", t: Translate = english, brand: dict | None = None) -> bytes:
     from .brand import from_name
 
     doc = Document()
     doc.styles["Normal"].font.name = "Calibri"
     doc.styles["Normal"].font.size = Pt(11)
-    _letterhead(doc, company, brand or from_name(company))
+    brand = brand or from_name(company)
+    _letterhead(doc, company, brand)
     doc.add_heading(data["title"], 0)
     meta = doc.add_paragraph(f"{company} · {author}, {role} · {when}" + ("\n" + t("Prepared for {recipient}", recipient=recipient) if recipient else ""))
     meta.runs[0].italic = True
@@ -98,6 +142,8 @@ def build_docx(data: dict, company: str, author: str, role: str, when: str, reci
             doc.add_paragraph(p)
         for b in s["bullets"]:
             doc.add_paragraph(b, style="List Bullet")
+        if s["table"]:
+            _table(doc, s["table"], brand["color"][1:].upper(), t)
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue()

@@ -103,9 +103,10 @@ is the boss: they can answer mail and so decide on proposals.
 - **Files:** the shared drive: every document, spreadsheet and outside letter you were given, and the files you gave to others, in the chat or by mail. Each file is there once and always
   up to date; right-click it for its earlier versions, to upload your own changed version, or to share it with everyone. See [The shared drive](#the-shared-drive). It works like the file
   explorer on a PC: folders by kind and by person, back, forward and up, a list you can sort or large icons, a right-click menu and arrow keys.
-  Double-click opens a folder or a document, and downloads a spreadsheet; right-click to send one by mail. A file
+  Double-click opens a folder or a file; right-click to send one by mail. A file
   stays here when you delete its mail. Files posted in the chat before this app existed are only in the chat.
-- **Documents open on the PC:** PDF, Word and text files, from Files or from a mail, with pages, zoom and *Download*. A Word file looks close to what Word makes of it, not exactly the same.
+- **Files open on the PC:** PDF, Word, Excel and text files, from Files or from a mail, with zoom and *Download*. A spreadsheet is a grid to look at, with its sheets at the bottom; change it in Excel and
+  upload the new version. A Word file looks close to what Word makes of it, not exactly the same.
 - **Contacts:** the people from outside who have been in touch, what you agreed with them, and what was in the news about you. See [People from outside](#people-from-outside).
 - **Commands** (only with `CHAT=matrix`): every command you can type in the chat, by subject, with what it does and an example with your own people in it. Search for one, and
   press *Copy* to paste the example in the chat (without the number, if it needs one: fill in your own). `!help` gives the same list there, without the examples.
@@ -418,20 +419,19 @@ Files are not sent back and forth in versions. A file is there once, in *Files* 
     days, the money and the risk, which may backfire later. No answer within `project_decide_hours` (24): they choose themselves.
     You can also give it more time or money, change the plan or stop it, by telling someone who works on it or a manager above them.
   - **Money is real.** Costs leave the company's cash as the work progresses, and a customer pays at the end: 10% less per day late, at least half. Far
-    past its deadline a project fails. It all shows in the *Changes* sheet; running projects are in the Company window of the office PC.
+    past its deadline a project fails. Ask for a table of the changes in the figures to see it all; running projects are in the Company window of the office PC.
   - Tune with `project_chance`, `project_gap_hours` and `max_projects`, or turn it off with `projects_enabled: false`. A project costs about two or three model
     calls per work day, plus the messages about it.
-- **Excel files.** Ask for a spreadsheet ("@marcus send me a budget sheet") and that character replies, then posts a
-  real `.xlsx` a bit later. The model decides from your message when a file is wanted. Honesty rule: the *Summary*
-  sheet (real stats, ongoing situations) and *Changes* sheet (a ledger of every stat change and why) are written by
-  code from the live database. The model only designs the rest: an *Allocation* sheet (percentages applied to a real
-  figure, so it always adds up exactly) and up to two tables clearly marked ESTIMATE. Turn off with
-  `sheets_enabled: false`.
+- **Excel files.** Ask for a table, a list or a spreadsheet ("@marcus a table comparing our suppliers", "@dana everybody and what they earn") and that character replies, then posts a
+  real `.xlsx` a bit later. It opens on what you asked for, with the company's logo; totals are formulas. What the company has on file (employees, projects, work, days off, deals, the
+  figures and their history) is filled in by **code**; the model only chooses the columns, the order and which rows. Other tables it writes itself, and those say so when their numbers are
+  estimates. Dividing a real figure, such as a budget, goes by percentages that code applies, so it always adds up exactly.
+  Pay and reviews only come from HR, or from a manager about their own people, and only in a private chat or by mail to you alone. Turn off with `sheets_enabled: false`.
 - **Documents.** Ask for a memo, report, plan or brief ("@vera send me that launch checklist you mentioned") and that character replies,
   then sends a real Word file (`.docx`) a few seconds later, written from the conversation and what they know, on the company's own letterhead. They may also
   attach one on their own when they are talking about something they have prepared: rarely (`doc_offer_chance`, default 5% of unprompted
   messages), with `doc_gap_minutes` between two and at most `max_docs_per_day`. The code enforces those limits, so the model can't flood
-  you. The company's figures are background for whoever writes; they are not added to the document. A document you asked for that fails gets an apology; one nobody
+  you. It can have a small table in it. The company's figures are background for whoever writes; they are not added to the document. A document you asked for that fails gets an apology; one nobody
   asked for just doesn't appear. Turn off with `docs_enabled: false`, or `doc_offer_chance: 0` to only get documents when you ask.
 - **Documents from outside.** Ask to see a letter, invoice, quote, contract, permit, notice or complaint from someone outside the company ("@vera show me
   the invoice from our oxygen supplier", "is there anything from the range authority?") and that character fetches it from the files:
@@ -631,7 +631,7 @@ open proposals):
   propose a cheap perk (a team lunch, a no-meeting day: costs at most 2% of the budget, morale at most +5) or send one
   overloaded person home for 1-3 days. Anyone on leave stays quiet like someone sick, but is described as resting.
 - **Payroll:** with `payroll_stat: cash` in `settings:`, salaries (`salary:` per agent, per year) leave that stat once a
-  month (the first month only for the days that are left). It shows in the *Changes* sheet. Without it, salaries are only tracked.
+  month (the first month only for the days that are left). Ask for a table of the changes in the figures to see it. Without it, salaries are only tracked.
 
 Hires, firings, promotions and raises are saved in the database, so a restart keeps them (the yaml is only the starting
 roster; `--reset` starts over). HR knows the exact roster,
@@ -729,7 +729,7 @@ Fields:
 |---|---|
 | `company`, `tagline`, `setting` | injected into every agent's prompt |
 | `language` | what everyone writes in; default English |
-| `player` | `name` (what people call you in chat, and your `@name`), optional `last_name` (added in documents and spreadsheets), `title` |
+| `player` | `name` (what people call you in chat, and your `@name`), optional `last_name` (added in documents), `title` |
 | `stats` / `stat_limits` | any numbers you want to track, with optional `[min, max]` |
 | `channels` | `id` (becomes the Discord channel), `topic`, `weight` (chatter frequency), `social: true` for an off-topic channel (see below; recognised by itself if the topic says something like "off-topic"), `managers_only: true` to keep the people on a team out (recognised by itself for `leadership`, `management` and the like), `private: true` for a back-channel only you can see |
 | `agents` | `id`, `name`, `role`, `personality`, `reports_to` (`player` or another agent id), `channels`, optional `team_size` / `team_salary` / `team_about` (a team below them), optional `avatar` URL, `voice`, `quirks` (list), `busy_chance`, `salary` (per year), `hr: true` (one person), `days_off: true` (one person) |

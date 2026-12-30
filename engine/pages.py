@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 import threading
 
 from .fonts import CantWrite, fonts
@@ -185,14 +186,24 @@ def _word(data: bytes) -> bytes:
         return Paragraph(words(p), _style("text", **extra), bulletText=bullet)
 
     def table(t) -> object:
-        rows = [[Paragraph("<br/>".join(words(p) for p in c.paragraphs), _style("cell", fontSize=9.5, leading=12.5, spaceAfter=0)) for c in row.cells] for row in t.rows]
+        rows, painted = [], []
+        for y, row in enumerate(t.rows):
+            rows.append([])
+            for x, c in enumerate(row.cells):
+                side = {1: 1, 2: 2}.get(c.paragraphs[0].alignment, 0) if c.paragraphs else 0
+                rows[-1].append(Paragraph("<br/>".join(words(p) for p in c.paragraphs), _style("cell", fontSize=9.5, leading=12.5, spaceAfter=0, alignment=side)))
+                shade = c._tc.find(f"{qn('w:tcPr')}/{qn('w:shd')}")
+                if shade is not None and re.fullmatch(r"[0-9A-Fa-f]{6}", shade.get(qn("w:fill")) or ""):
+                    painted.append(("BACKGROUND", (x, y), (x, y), HexColor("#" + shade.get(qn("w:fill")))))
         wide = max((len(r) for r in rows), default=0)
         if not wide:
             return Spacer(1, 1)
         rows = [r + [""] * (wide - len(r)) for r in rows]
-        return Table(rows, colWidths=[room / wide] * wide, spaceBefore=4, spaceAfter=10, style=TableStyle([
+        # As Word does it: a column with more in it gets more room.
+        need = [max([6] + [min(40, max(map(len, c.text.split("\n")))) for row in t.rows for c in row.cells[x : x + 1]]) for x in range(wide)]
+        return Table(rows, colWidths=[room * n / sum(need) for n in need], spaceBefore=4, spaceAfter=10, style=TableStyle([
             ("LINEBELOW", (0, 0), (-1, -1), 0.5, HexColor("#c3ccd6")), ("LINEABOVE", (0, 0), (-1, 0), 0.5, HexColor("#c3ccd6")), ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+            ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 5), *painted]))
 
     story, number = [], 0
     for section in doc.sections[:1]:  # the letterhead

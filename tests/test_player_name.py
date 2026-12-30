@@ -1,11 +1,9 @@
 """First name in chat, full name in documents."""
-import io
 import json
 import sys
 import unittest
 from pathlib import Path
 
-from openpyxl import load_workbook
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -42,12 +40,6 @@ class PlayerNameTests(unittest.TestCase):
 
     def test_last_name_is_optional(self):
         self.assertIn("Prepared for Robin, ", self.doc("", "doc")[0])
-
-    def test_spreadsheet_uses_the_full_name(self):
-        w, _, sent = world("Vale", SHEET)
-        run(w._share_sheet(w.s.agents[0], w.s.channel("boardroom"), "x"))
-        cells = [c.value for s in load_workbook(io.BytesIO(sent[0])) for r in s.iter_rows() for c in r]
-        self.assertTrue(any("for Robin Vale, " in str(c) for c in cells))
 
     def test_chat_keeps_the_first_name(self):
         w, _, _ = world("Vale", {})

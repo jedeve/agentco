@@ -19,6 +19,7 @@ from aiohttp import web
 
 from .agenda import KEEP_DAYS
 from .company_setup import SetupError
+from .grid import can_grid, grid, picture
 from .matrix_commands import overview
 from .pages import as_pdf, can_show, page_png, page_sizes
 from .policy import clock
@@ -29,8 +30,8 @@ from .tasks import OPEN
 log = logging.getLogger("agentco.web")
 
 PAGES = Path(__file__).parent / "pc"
-FILES = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css", "/figtree.woff2": "figtree.woff2", "/figtree-ext.woff2": "figtree-ext.woff2"}
-TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2"}
+FILES = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css", "/favicon.svg": "favicon.svg", "/figtree.woff2": "figtree.woff2", "/figtree-ext.woff2": "figtree-ext.woff2"}
+TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".svg": "image/svg+xml"}
 COOKIE = "office_pc"
 STAY = 30 * 86400  # how long you stay logged in
 MAX_WRONG, WRONG_WINDOW = 8, 600.0  # wrong passwords per address before it has to wait, and for how long
@@ -436,14 +437,22 @@ class OfficePC:
         return mark, pdf
 
     async def _pages(self, request: web.Request) -> web.Response:
-        """How many pages a file has and how big they are, for the document window."""
+        """How many pages a file has and how big they are, for the document window. Of a spreadsheet: what is in it."""
+        found = self._world(request).state.file(request.match_info["place"], int(request.match_info["id"]))
         try:
+            if found and can_grid(found[0]):
+                return web.json_response({"mark": hashlib.sha256(found[1]).hexdigest()[:16], **await asyncio.to_thread(grid, *found)})
             mark, pdf = await self._as_pdf(request)
             return web.json_response({"mark": mark, "pages": await asyncio.to_thread(page_sizes, pdf)})
         except Unreadable as e:
             return self._no(str(e))
 
     async def _page_picture(self, request: web.Request) -> web.Response:
+        found = self._world(request).state.file(request.match_info["place"], int(request.match_info["id"]))
+        if found and can_grid(found[0]):  # the logo on that tab
+            if (png := await asyncio.to_thread(picture, found[1], int(request.match_info["page"]))) is None:
+                raise web.HTTPNotFound()
+            return web.Response(body=png, content_type="image/png", headers={"Cache-Control": "private, max-age=86400"})
         width = request.query.get("w", "")
         if not (width.isascii() and width.isdigit() and len(width) < 6):
             raise web.HTTPBadRequest()

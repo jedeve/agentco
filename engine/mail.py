@@ -308,7 +308,7 @@ class Mail:
                 decisions = PROJECT_RE.findall(text) if self.w.projects.enabled else []
                 work = TASK_RE.findall(text) if self.w.tasks.on else []
                 days_off = PTO_RE.findall(text)
-                text, attached = await self._attach(a, row, text)
+                text, attached = await self._attach(a, row, text, bool([x for x in to + cc if x != a.id]))
         except Exception:
             log.warning("Could not answer mail %d", row["id"], exc_info=True)
             return False
@@ -413,8 +413,8 @@ class Mail:
         people = ", ".join(f"{x.id} ({x.name}, {x.role})" for x in self.s.agents if x.id != a.id)
         return f"Colleagues: {people}. Group addresses: {', '.join(f'{g}@' for g in self.groups())}."
 
-    async def _attach(self, a: Agent, row, text: str) -> tuple[str, dict]:
-        """If the boss asked for a file: make it and put it on the answer, or post it in the chat if that is where they want it."""
+    async def _attach(self, a: Agent, row, text: str, others: bool = True) -> tuple[str, dict]:
+        """If the boss asked for a file: make it and put it on the answer, or post it in the chat if that is where they want it. `others`: colleagues get the answer too."""
         w, st = self.w, self.s.settings
         found, ch = WANT_RE.search(text), w.hr.dm(a)
         if not (found and ch and w.send_file):
@@ -438,7 +438,8 @@ class Mail:
             if where in ("mail", "both"):
                 return text, {"file_name": got[1], "file_data": got[2], "root": old["root"]}
             return (f"{text}\n\n{t(ON_DRIVE, name=got[1])}" if where == "drive" else text), {}
-        made = await (w.make_sheet(a, request) if kind == "sheet" else w.make_doc(a, ch, request, kind))
+        private = (where == "chat" or not others) and (where == "mail" or w.only_boss(a, ch))
+        made = await (w.make_sheet(a, request, private=private) if kind == "sheet" else w.make_doc(a, ch, request, kind, private=private))
         if made is None:
             sorry = "Hm, the file didn't come out right. Ask me again in a bit?" if kind == "sheet" else "Hm, the document didn't come out right. Ask me again in a bit?"
             return (await language.labels(w))(sorry), {}

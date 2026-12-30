@@ -7,6 +7,7 @@ import csv
 import io
 import re
 import zipfile
+from datetime import datetime
 
 MAX_FILE = 10 * 1024 * 1024  # bytes
 MAX_UNPACKED = 100 * 1024 * 1024  # Word and Excel files are zip files; a small one can hide something huge
@@ -55,7 +56,11 @@ def _docx(data: bytes) -> str:
     return "\n".join(out)
 
 
-def _cell(v) -> str:
+def _cell(v, fmt: str = "") -> str:
+    if isinstance(v, datetime) and not (v.hour or v.minute or v.second):
+        return v.date().isoformat()
+    if isinstance(v, (int, float)) and "%" in (fmt or ""):
+        return f"{v * 100:.10g}%"
     if isinstance(v, float):
         return f"{v:.10g}"
     return " ".join(str(v).split()) if v is not None else ""
@@ -73,8 +78,8 @@ def _xlsx(data: bytes) -> str:
         if not hasattr(values[name], "iter_rows"):  # a sheet that is only a chart
             continue
         out.append(f"\n# Sheet: {name}")
-        for row, raw in zip(values[name].iter_rows(values_only=True), formulas[name].iter_rows(values_only=True)):
-            cells = [_cell(v if v is not None else f) for v, f in zip(row, raw)]
+        for row, raw in zip(values[name].iter_rows(), formulas[name].iter_rows(values_only=True)):
+            cells = [_cell(c.value if c.value is not None else f, c.number_format if c.value is not None else "") for c, f in zip(row, raw)]
             while cells and not cells[-1]:
                 cells.pop()
             if cells:

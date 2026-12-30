@@ -1,28 +1,29 @@
 """Excel files that characters can share.
 
-Honesty rule: numbers about the company's real state (stats, history) are written by code from the
-live database. The model only proposes *structure* and *estimates*: allocation shares (percentages that
-code applies to the real figure, so they always add up exactly) and clearly labelled estimate tables."""
+A file opens on the table that was asked for, one tab per table, with the company's logo. What the company has on file (engine/records.py) is filled in by code; the model only
+chooses columns and rows of it, and writes the other tables, which say so when their numbers are estimates. Totals are formulas. An allocation divides a real figure: the model
+gives percentages and code applies them, so the amounts always add up exactly."""
 from __future__ import annotations
 
 import io
+import logging
 import math
 import re
 import unicodedata
+import zipfile
+from datetime import date
 
 from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from .language import Translate, english
+from .tables import clean_table, number_format, on_the_right, show, total_row
 
-MAX_TABLES, MAX_ROWS, MAX_COLS, MAX_ITEMS = 2, 30, 8, 15
-WHOLE = (12, 1000, 40)  # tables, rows and columns in a new version of a file that exists: nothing may get lost
-HEAD = Font(bold=True, color="FFFFFF")
-HEAD_FILL = PatternFill("solid", fgColor="305496")
-NOTE = Font(italic=True, color="7F7F7F")
-BOLD = Font(bold=True)
-NUM = "#,##0"
+log = logging.getLogger("agentco.sheets")
+MAX_TABLES, MAX_ITEMS = 3, 15
+WHOLE_TABLES = 12  # in a new version of a file that exists
+HEAD_ROW = 6
 
 
 def slug(text: str, default: str = "report") -> str:
@@ -30,19 +31,10 @@ def slug(text: str, default: str = "report") -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or default
 
 
-def _cell(v):
-    if isinstance(v, bool) or v is None:
-        return "" if v is None else str(v)
-    if isinstance(v, (int, float)):
-        return v if math.isfinite(v) else ""
-    return str(v)[:200]
-
-
-def sanitize_sheet(d, stat_names, whole: bool = False) -> dict | None:
+def sanitize_sheet(d, stat_names, whole: bool = False, records=None) -> dict | None:
     """Never trust the model's JSON: bound sizes, drop junk, normalise shares to exactly 100. `whole`: a new version of a file, which may be longer."""
-    n_tables, n_rows, n_cols = WHOLE if whole else (MAX_TABLES, MAX_ROWS, MAX_COLS)
     try:
-        title = str(d.get("title") or "").strip()[:80] or "Report"
+        title = " ".join(str(d.get("title") or "").split())[:80] or "Report"
         alloc = None
         a = d.get("allocation")
         if isinstance(a, dict) and str(a.get("base_stat")) in stat_names:
@@ -57,12 +49,7 @@ def sanitize_sheet(d, stat_names, whole: bool = False) -> dict | None:
                     i["percent"] = round(100 * i["percent"] / total, 1)
                 items[-1]["percent"] = round(100 - sum(i["percent"] for i in items[:-1]), 1)
                 alloc = {"base_stat": str(a["base_stat"]), "label": str(a.get("label", "")).strip()[:100], "items": items}
-        tables = []
-        for t in (d.get("tables") or [])[:n_tables]:
-            cols = [str(c)[:40] for c in t["columns"][:n_cols]]
-            rows = [([_cell(v) for v in list(r)[: len(cols)]] + [""] * len(cols))[: len(cols)] for r in t["rows"][:n_rows]]
-            if cols and rows:
-                tables.append({"name": str(t.get("name", "Estimates"))[:31], "columns": cols, "rows": rows, "totals": bool(t.get("totals")), "given": whole})
+        tables = [t for t in (clean_table(x, records, whole) for x in (d.get("tables") or [])[: WHOLE_TABLES if whole else MAX_TABLES]) if t]
         if not alloc and not tables:
             return None
         return {"title": title, "filename": slug(d.get("filename") or title), "allocation": alloc, "tables": tables}
@@ -70,19 +57,8 @@ def sanitize_sheet(d, stat_names, whole: bool = False) -> dict | None:
         return None
 
 
-def _header(ws, row: int, values) -> None:
-    for c, v in enumerate(values, 1):
-        cell = ws.cell(row=row, column=c, value=v)
-        cell.font, cell.fill = HEAD, HEAD_FILL
-
-
-def _widths(ws, widths: dict[str, int]) -> None:
-    for col, w in widths.items():
-        ws.column_dimensions[col].width = w
-
-
 def _sheet_name(name: str, used: set[str]) -> str:
-    base = re.sub(r"[\[\]:*?/\\]", " ", name).strip()[:31] or "Sheet"
+    base = re.sub(r"[\[\]:*?/\\]", " ", name).strip().strip("'")[:31] or "Sheet"
     out, n = base, 2
     while out.lower() in used:
         out = f"{base[:28]} {n}"
@@ -91,99 +67,104 @@ def _sheet_name(name: str, used: set[str]) -> str:
     return out
 
 
-def build_workbook(data: dict, *, company: str, author: str, role: str, when: str, stats: dict[str, float], recipient: str = "",
-                   ongoing: list[str], ledger: list[tuple], t: Translate = english) -> bytes:
-    """ledger rows: (date_text, stat, delta, new_value, reason), newest first."""
-    wb = Workbook()
-    used: set[str] = set()
-    ws = wb.active
-    ws.title = _sheet_name(t("Summary"), used)
-    ws["A1"], ws["A1"].font = f"{company}: {data['title']}", Font(bold=True, size=14)
-    ws["A2"] = (
-        t("Prepared by {author} for {recipient}. {when}", author=f"{author}, {role}", recipient=recipient, when=when) if recipient
-        else t("Prepared by {author}. {when}", author=f"{author}, {role}", when=when)
-    )
-    ws["A3"], ws["A3"].font = t("Sections marked REAL come from the live company state. Anything marked ESTIMATE is illustrative."), NOTE
-    ws["A5"], ws["A5"].font = t("Company stats (REAL, right now)"), BOLD
-    _header(ws, 6, [t("Stat"), t("Value")])
-    r = 7
-    for k, v in stats.items():
-        ws.cell(row=r, column=1, value=k)
-        c = ws.cell(row=r, column=2, value=v)
-        c.number_format = NUM
-        r += 1
-    if ongoing:
-        r += 1
-        ws.cell(row=r, column=1, value=t("Ongoing situations (REAL)")).font = BOLD
-        for line in ongoing:
-            r += 1
-            ws.cell(row=r, column=1, value=line)
-    _widths(ws, {"A": 46, "B": 18})
+def _allocation(a: dict, stats: dict[str, float], t: Translate) -> dict:
+    base = float(stats[a["base_stat"]])
+    amounts = [round(base * i["percent"] / 100) for i in a["items"]]
+    amounts[-1] = round(base) - sum(amounts[:-1])
+    return {"name": a["label"] or t("Allocation"), "tab": t("Allocation"), "filed": False, "estimate": False, "total": [1, 2],
+            "note": t("The shares are an estimate, applied to the real {stat}: {value}.", stat=a["base_stat"], value=show(base, "#,##0")),
+            "columns": [{"name": t(n), "kind": k, "currency": ""} for n, k in (("Item", "text"), ("Share", "percent"), ("Amount", "money"), ("Note", "text"))],
+            "rows": [[i["item"], i["percent"], amt, i["note"]] for i, amt in zip(a["items"], amounts)]}
 
-    a = data.get("allocation")
-    if a:
-        base = float(stats[a["base_stat"]])
-        sh = wb.create_sheet(_sheet_name(t("Allocation"), used))
-        sh["A1"], sh["A1"].font = a["label"] or t("How the current {stat} is planned to be used", stat=a["base_stat"]), BOLD
-        sh["A2"], sh["B2"] = t("Base: {stat} (REAL)", stat=a["base_stat"]), round(base)
-        sh["B2"].number_format = NUM
-        sh["A3"], sh["A3"].font = t("The split is an ESTIMATE; amounts are the shares applied to the real figure, so they add up exactly."), NOTE
-        _header(sh, 5, [t("Item"), t("Share %"), t("Amount"), t("Note")])
-        amounts = [round(base * i["percent"] / 100) for i in a["items"]]
-        amounts[-1] = round(base) - sum(amounts[:-1])
-        for n, (i, amt) in enumerate(zip(a["items"], amounts), 6):
-            sh.cell(row=n, column=1, value=i["item"])
-            sh.cell(row=n, column=2, value=i["percent"])
-            sh.cell(row=n, column=3, value=amt).number_format = NUM
-            sh.cell(row=n, column=4, value=i["note"])
-        last = 6 + len(amounts)
-        for col, val in ((1, t("Total")), (2, round(sum(i["percent"] for i in a["items"]), 1)), (3, sum(amounts))):
-            c = sh.cell(row=last, column=col, value=val)
-            c.font = BOLD
-            if col == 3:
-                c.number_format = NUM
-        _widths(sh, {"A": 34, "B": 10, "C": 16, "D": 60})
 
-    for tb in data["tables"]:
-        sh = wb.create_sheet(_sheet_name(tb["name"], used))
-        sh["A1"], sh["A1"].font = tb["name"] if tb.get("given") else t("{name} (ESTIMATE, illustrative)", name=tb["name"]), BOLD
-        _header(sh, 3, tb["columns"])
-        for n, row in enumerate(tb["rows"], 4):
-            for c, v in enumerate(row, 1):
-                cell = sh.cell(row=n, column=c, value=v)
-                if isinstance(v, (int, float)):
-                    cell.number_format = NUM
-        if tb["totals"]:
-            n = 4 + len(tb["rows"])
-            sh.cell(row=n, column=1, value=t("Total")).font = BOLD
-            for c in range(2, len(tb["columns"]) + 1):
-                vals = [row[c - 1] for row in tb["rows"] if isinstance(row[c - 1], (int, float))]
-                if vals:
-                    cell = sh.cell(row=n, column=c, value=sum(vals))
-                    cell.font, cell.number_format = BOLD, NUM
-        for c in range(1, len(tb["columns"]) + 1):
-            sh.column_dimensions[get_column_letter(c)].width = 20
-        sh.freeze_panes = "A4"
+def build_workbook(data: dict, *, company: str, author: str, role: str, when: str, stats: dict[str, float], t: Translate = english, brand: dict | None = None) -> bytes:
+    from .brand import from_name, logo_png
 
-    if ledger:
-        sh = wb.create_sheet(_sheet_name(t("Changes"), used))
-        sh["A1"], sh["A1"].font = t("Recent changes to the company stats (REAL)"), BOLD
-        _header(sh, 3, [t("When"), t("Stat"), t("Change"), t("New value"), t("Why")])
-        for n, (when_text, stat, delta, new, why) in enumerate(ledger, 4):
-            sh.cell(row=n, column=1, value=when_text)
-            sh.cell(row=n, column=2, value=stat)
-            sh.cell(row=n, column=3, value=delta).number_format = NUM
-            sh.cell(row=n, column=4, value=new).number_format = NUM
-            c = sh.cell(row=n, column=5, value=why)
-            c.alignment = Alignment(wrap_text=True)
-        _widths(sh, {"A": 18, "B": 14, "C": 14, "D": 16, "E": 70})
-        sh.freeze_panes = "A4"
+    brand = brand or from_name(company)
+    color = brand["color"][1:].upper()
+    pale = "".join(f"{round(255 - (255 - int(color[i : i + 2], 16)) * 0.07):02X}" for i in (0, 2, 4))
+    line = Side(style="thin", color="D5DBE1")
+    try:
+        logo = logo_png(brand, company)
+    except Exception:  # letters it can't be drawn with, for one
+        log.info("No logo in this spreadsheet", exc_info=True)
+        logo = None
+    wb, used, added = Workbook(), set(), {}
+    wb.remove(wb.active)
+    tables = ([_allocation(data["allocation"], stats, t)] if data.get("allocation") else []) + data["tables"]
+    for number, tb in enumerate(tables, 1):
+        columns, rows = tb["columns"], tb["rows"]
+        name = tb["name"] or data["title"]
+        ws = wb.create_sheet(_sheet_name(tb.get("tab") or name, used))
+        ws.sheet_view.showGridLines = False
+        ws.row_dimensions[1].height = 34
+        if logo:
+            from openpyxl.drawing.image import Image
 
-    for sheet in wb.worksheets:  # we never write formulas: text that starts with "=" (from the model) must stay text
-        for row in sheet.iter_rows():
+            picture = Image(io.BytesIO(logo[0]))
+            picture.height, picture.width = 38, round(38 * logo[1])
+            ws.add_image(picture, "A1")
+        else:
+            ws["A1"], ws["A1"].font = company, Font(bold=True, size=14, color=color)
+        ws["A2"], ws["A2"].font = name, Font(bold=True, size=15, color=color)
+        ws["A3"], ws["A3"].font = f"{author}, {role}. {when}", Font(color="6B7480")
+        note = tb.get("note") or (t("From the company's own records.") if tb["filed"] else t("The numbers in this table are estimates.") if tb["estimate"] else "")
+        if note:
+            ws["A4"], ws["A4"].font = note, Font(italic=True, color="6B7480")
+        formats = [number_format(tb, i) for i in range(len(columns))]
+        for i, c in enumerate(columns, 1):
+            cell = ws.cell(row=HEAD_ROW, column=i, value=c["name"])
+            cell.font, cell.fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor=color)
+            cell.alignment = Alignment(horizontal="right" if on_the_right(tb, i - 1) else "left", vertical="center", wrap_text=True)
+        ws.row_dimensions[HEAD_ROW].height = 22
+        first, last, total = HEAD_ROW + 1, HEAD_ROW + len(rows), total_row(tb, t("Total"))
+        for n, row in enumerate(rows + ([total] if total else []), first):
+            for i, v in enumerate(row, 1):
+                share = columns[i - 1]["kind"] == "percent" and isinstance(v, (int, float))
+                cell = ws.cell(row=n, column=i, value=round(v / 100, 6) if share else v if v != "" else None)
+                if isinstance(v, (int, float, date)):
+                    cell.number_format = formats[i - 1]
+                cell.alignment = Alignment(horizontal="right" if on_the_right(tb, i - 1) else "left", vertical="top", wrap_text=columns[i - 1]["kind"] == "text")
+                cell.border = Border(bottom=line)
+                if n > last:
+                    cell.font, cell.border = Font(bold=True), Border(top=Side(style="medium", color=color))
+                    if i - 1 in tb["total"]:
+                        letter = get_column_letter(i)
+                        added[(number, cell.coordinate)] = cell.value
+                        cell.value = f"=SUM({letter}{first}:{letter}{last})"
+                elif (n - first) % 2:
+                    cell.fill = PatternFill("solid", fgColor=pale)
+        for i, c in enumerate(columns):
+            words = [show(v / 100 if c["kind"] == "percent" else v, formats[i]) if isinstance(v, (int, float, date)) else str(v) for v in [r[i] for r in rows] + ([total[i]] if total else [])]
+            ws.column_dimensions[get_column_letter(i + 1)].width = max(9, min(46, max(map(len, [c["name"], *words])) * 1.1 + 3))
+        ws.freeze_panes = f"A{first}"
+        if len(rows) > 7:
+            ws.auto_filter.ref = f"A{HEAD_ROW}:{get_column_letter(len(columns))}{last}"
+        ws.page_setup.orientation = "landscape" if len(columns) > 5 else "portrait"
+        ws.page_setup.fitToWidth, ws.page_setup.fitToHeight, ws.sheet_properties.pageSetUpPr.fitToPage = 1, 0, True
+
+        for row in ws.iter_rows():  # text that starts with "=" (from the model) must stay text; only the totals are formulas
             for cell in row:
-                if cell.data_type == "f":
+                if cell.data_type == "f" and (number, cell.coordinate) not in added:
                     cell.data_type = "s"
     buf = io.BytesIO()
     wb.save(buf)
-    return buf.getvalue()
+    return _worked_out(buf.getvalue(), added)
+
+
+def _worked_out(data: bytes, added: dict[tuple[int, str], float]) -> bytes:
+    """Write the outcome beside each total, as Excel does. Otherwise a phone, a preview and whoever reads the file here would see nothing."""
+    if not added:
+        return data
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as old, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as new:
+        for item in old.infolist():
+            part = old.read(item)
+            if (m := re.fullmatch(r"xl/worksheets/sheet(\d+)\.xml", item.filename)):
+                text = part.decode()
+                for (number, at), value in added.items():
+                    if number == int(m[1]):
+                        text = re.sub(rf'(<c r="{at}"[^>]*><f>[^<]*</f>)<v\s*(?:/>|></v>)', lambda f: f"{f[1]}<v>{value!r}</v>", text)
+                part = text.encode()
+            new.writestr(item, part)
+    return out.getvalue()

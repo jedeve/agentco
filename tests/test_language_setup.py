@@ -23,7 +23,7 @@ from engine.scenario import load_scenario  # noqa: E402
 from test_player_name import DOC, LETTER, SHEET  # noqa: E402
 from test_world import make, run  # noqa: E402
 
-DUTCH = {s: s.replace("Prepared for", "Opgesteld voor").replace("To:", "Aan:").replace("INVOICE", "FACTUUR").replace("Summary", "Overzicht").replace("TOTAL", "TOTAAL") for s in language.LABELS}
+DUTCH = {s: s.replace("Prepared for", "Opgesteld voor").replace("To:", "Aan:").replace("INVOICE", "FACTUUR").replace("Allocation", "Verdeling").replace("TOTAL", "TOTAAL") for s in language.LABELS}
 
 
 def person(name, **kw):
@@ -73,7 +73,8 @@ class LanguageTests(unittest.TestCase):
         text = read_file("x.pdf", self.shared(invoice, "external")[0])[0]
         for word in ("Aan: ", "FACTUUR", "TOTAAL"):
             self.assertIn(word, text)
-        self.assertIn("Overzicht", load_workbook(io.BytesIO(self.shared(SHEET, "sheet")[0])).sheetnames)
+        sheet = {**SHEET, "allocation": {"base_stat": "cash", "items": [{"item": "a", "percent": 1}, {"item": "b", "percent": 1}]}}
+        self.assertEqual(load_workbook(io.BytesIO(self.shared(sheet, "sheet")[0])).sheetnames[0], "Verdeling")
 
     def test_failed_translation_falls_back_to_english_and_is_not_kept(self):
         async def broken(*a):
@@ -96,7 +97,7 @@ class LanguageTests(unittest.TestCase):
             self.assertEqual(language.clean_labels(json.dumps({str(i): bad}))["To: {boss}"], "To: {boss}")
 
     def test_all_labels_and_dates_format(self):
-        kw = dict.fromkeys(("recipient", "company", "boss", "reference", "percent", "days", "author", "when", "stat", "name", "page", "pages"), "x")
+        kw = dict.fromkeys(("recipient", "company", "boss", "reference", "percent", "days", "author", "when", "stat", "name", "page", "pages", "value"), "x")
         for s in language.LABELS:
             language.english(s, **kw)
         self.assertEqual(language.date_text(date(2026, 12, 28), language.english, True), "Monday 28 December 2026")

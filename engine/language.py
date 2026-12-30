@@ -19,13 +19,8 @@ LABELS = (
     "To: {boss}", "INVOICE", "Reference: {reference}", "Description", "Qty", "Unit price", "Amount", "Subtotal", "Tax ({percent}%)",
     "TOTAL", "Payment due within {days} days.",
     "QUOTE", "CONTRACT", "NOTICE", "PERMIT", "Date", "Number", "Account", "Signed for {name}", "Page {page} of {pages}",
-    "Prepared by {author}. {when}", "Prepared by {author} for {recipient}. {when}",
-    "Sections marked REAL come from the live company state. Anything marked ESTIMATE is illustrative.",
-    "Summary", "Company stats (REAL, right now)", "Stat", "Value", "Ongoing situations (REAL)",
-    "Allocation", "How the current {stat} is planned to be used", "Base: {stat} (REAL)",
-    "The split is an ESTIMATE; amounts are the shares applied to the real figure, so they add up exactly.",
-    "Item", "Share %", "Note", "Total", "{name} (ESTIMATE, illustrative)",
-    "Changes", "Recent changes to the company stats (REAL)", "When", "Change", "New value", "Why",
+    "Allocation", "The shares are an estimate, applied to the real {stat}: {value}.", "Item", "Share", "Note", "Total",
+    "From the company's own records.", "The numbers in this table are estimates.",
     "Hm, the file didn't come out right. Ask me again in a bit?", "Hm, the document didn't come out right. Ask me again in a bit?",
     "I'll message {name} in private.",
     "That file is too long for me to write out again in full. Tell me which part should change and I'll do that part.",
@@ -91,7 +86,7 @@ async def labels(world) -> Translate:
                 world.s.settings.main_model,
                 "You translate short labels for office documents. Output ONLY a JSON object, no prose.",
                 f"Translate each value into {language}. Keep every {{placeholder}} exactly as it is, and keep the keys. Weekdays and "
-                f"months: as written in the middle of a date. Translate REAL and ESTIMATE too (keep the capitals, and use the same two words everywhere).\n{json.dumps({str(i): s for i, s in enumerate(LABELS)}, ensure_ascii=False)}",
+                f"months: as written in the middle of a date.\n{json.dumps({str(i): s for i, s in enumerate(LABELS)}, ensure_ascii=False)}",
                 4000, what="Translates words for documents",
             )
             table = clean_labels(raw)

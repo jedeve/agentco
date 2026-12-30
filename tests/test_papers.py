@@ -196,8 +196,8 @@ class VersionTests(unittest.TestCase):
         _, who, name, data = w.files[0]
         self.assertEqual((who, name), ("vera", "Q3 budget.xlsx"))  # it stays the same file
         ws = load_workbook(io.BytesIO(data))["Sheet"]
-        self.assertEqual(ws["A1"].value, "Sheet")  # your own figures are not called an estimate
-        self.assertEqual(ws.max_row, 83)  # nothing dropped
+        self.assertEqual((ws["A2"].value, ws["A4"].value), ("Sheet", None))  # your own figures are not called an estimate
+        self.assertEqual(ws.max_row, 86)  # nothing dropped
         asked = next(c for c in llm.calls if "spreadsheet content" in c[1])[2]
         self.assertIn("Fuel | 41250", asked)
         self.assertNotIn("#1 |", asked)

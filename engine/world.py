@@ -47,6 +47,7 @@ from . import brand, language
 from .docs import EXTERNAL_NOTE, build_docx, build_external_docx, sanitize_doc, sanitize_external
 from .fonts import CantWrite
 from .paper import build_external_pdf
+from .records import Records
 from .sheets import build_workbook, sanitize_sheet
 from .state import State
 from .upkeep import Upkeep, number_list
@@ -865,7 +866,7 @@ class World:
     )
 
     FILE_RULE = (
-        "FILE: only if the boss explicitly asks for a spreadsheet, Excel file, budget sheet or similar document: write your "
+        "FILE: only if the boss explicitly asks for a table, spreadsheet, Excel file, budget sheet or a list to work with: write your "
         "normal short reply (e.g. that you'll put it together) and end the message with the marker "
         "[[SHEET: one line describing exactly what the file should contain]]. Never add the marker otherwise."
     )
@@ -2252,23 +2253,23 @@ class World:
     # --- files ----------------------------------------------------------
     SHEET_SYSTEM = "You prepare spreadsheet content for a workplace roleplay. Output ONLY a JSON object, no prose."
 
-    def sheet_prompt(self, a: Agent, request: str) -> str:
+    def sheet_prompt(self, a: Agent, request: str, records: Records) -> str:
         stats = self.state.stats()
         return (
             f"Company: {self.s.company}. {self.s.setting}\n"
             f"{a.name}, {a.role}, is preparing a spreadsheet for the boss ({self.s.player_full_name}, {self.s.player_title}). Request: {request}\n\n"
-            f"REAL numbers (never contradict them): {', '.join(f'{k} = {fmt_num(v)}' for k, v in stats.items())}\n"
+            f"The company's figures (never contradict them): {', '.join(f'{k} = {fmt_num(v)}' for k, v in stats.items())}\n"
             f"Ongoing situations: {self.ongoing() or 'none'}\n"
-            f"Company history: {self.memory_lines('*') or 'none yet'}\n\n"
-            "Design the file. Code adds a Summary sheet with the real stats and a Changes sheet with the real history, so do not "
-            "repeat those. You provide:\n"
-            '1. optionally "allocation": how one real stat is split, as PERCENTAGES (code applies them to the real figure so they '
-            'always add up). 2-12 items, each {"item", "percent", "note"}.\n'
-            '2. optionally up to 2 "tables" of ESTIMATES (forecasts, line items, schedules...): {"name", "columns": [...], '
-            '"rows": [[...]], "totals": true|false}. At most 8 columns and 25 rows; numbers as plain numbers, no currency symbols. '
-            "Keep estimates plausible compared with the real stats.\n"
-            'Output: {"title": "...", "filename": "short-name", "allocation": {"base_stat": "<stat name>", "label": "...", '
-            '"items": [...]}, "tables": [...]}'
+            f"Company history: {self.memory_lines('*') or 'none yet'}\n"
+            f"What {a.name} remembers: {self.memory_lines(a.id) or 'nothing special'}\n\n"
+            + (f"{on_file}\n\n" if (on_file := records.prompt()) else "")
+            + "Design the file: exactly the table that was asked for, on one tab. Only more tables (at most 3, each its own tab) if the request needs them. Columns in the order somebody reads them, "
+            "short headings, at most 10 columns and 60 rows. Never add the company's figures or their history unless the boss asks for those. Keep estimates plausible next to what is known.\n"
+            f"{Records.RULE}\n"
+            'Only to divide one of the company\'s figures, such as a budget over departments, there is "allocation": {"base_stat": "<name of the figure>", "label": "...", "items": [{"item": "...", '
+            '"percent": 40, "note": "..."}]}, 2 to 12 items. Code applies the percentages to the real figure, so the amounts add up.\n'
+            'Output: {"title": "...", "filename": "short-name", "tables": [...], "allocation": null'
+            + ("}" if brand.known(self.state, brand.OWN) else f", {brand.ASK}}}\nThe company has no logo yet, that is what brand is for: one choice per field, whatever suits the company.")
         )
 
     async def _share_sheet(self, a: Agent, ch: Channel, request: str, where: str = "chat") -> None:
@@ -2279,7 +2280,7 @@ class World:
         if old:
             await self._change_file(a, ch, old, request, where)
             return
-        if (made := await self.make_sheet(a, request)) is None:
+        if (made := await self.make_sheet(a, request, private=self.only_boss(a, ch, where))) is None:
             await self._file_failed(a, ch, "Hm, the file didn't come out right. Ask me again in a bit?")
             return
         data, filename, blob = made
@@ -2292,7 +2293,8 @@ class World:
             if self.papers.too_long(old):
                 return TOO_LONG
             sheet = self.papers.is_sheet(old)
-            made = await (self.make_sheet(a, request, old) if sheet else self.make_doc(a, ch, request, "doc", old))
+            private = not old["shared"] and set(self.papers.readers(old)) <= {a.id}
+            made = await (self.make_sheet(a, request, old, private) if sheet else self.make_doc(a, ch, request, "doc", old, private))
             if made is None:
                 return "Hm, the file didn't come out right. Ask me again in a bit?" if sheet else "Hm, the document didn't come out right. Ask me again in a bit?"
             data, filename, blob = made
@@ -2358,27 +2360,30 @@ class World:
             note = f"(mailed the boss {filename})"
         self.state.add_message(ch.id, a.id, a.name, a.role, note, True, ts=self.now())
 
-    async def make_sheet(self, a: Agent, request: str, old=None) -> tuple[dict, str, bytes] | None:
-        """(content, file name, file), or None if the model's answer was no good. `old`: the file this is a new version of."""
-        data = None
+    def only_boss(self, a: Agent, ch: Channel, where: str = "chat") -> bool:
+        """Will nobody but the boss (and whoever makes it) get this file?"""
+        return where == "mail" or ch.private and all(x.id == a.id for x in self.s.members(ch.id))
+
+    def _own_look(self, given) -> dict | None:
+        """The company's logo and colour: what it has, or what was chosen just now."""
+        return brand.known(self.state, brand.OWN) or (brand.keep(self.state, brand.OWN, given, self.s.company) if given else None)
+
+    async def make_sheet(self, a: Agent, request: str, old=None, private: bool = False) -> tuple[dict, str, bytes] | None:
+        """(content, file name, file), or None if the model's answer was no good. `old`: the file this is a new version of. `private`: only the boss gets it."""
+        data, look, records = None, None, Records(self, a, private)
         try:
-            raw = await self.complete(self.s.settings.main_model, self.SHEET_SYSTEM, self.sheet_prompt(a, request) + (self.papers.revise_prompt(old) + SHEET_WHOLE if old else ""), REVISE_TOKENS if old else 3000, what="Makes a spreadsheet", who=a.name)
+            raw = await self.complete(self.s.settings.main_model, self.SHEET_SYSTEM, self.sheet_prompt(a, request, records) + (self.papers.revise_prompt(old) + SHEET_WHOLE if old else ""), REVISE_TOKENS if old else 3000, what="Makes a spreadsheet", who=a.name)
             start, end = raw.find("{"), raw.rfind("}")
             if start != -1 and end > start:
-                data = sanitize_sheet(json.loads(raw[start : end + 1]), set(self.state.stats()), bool(old))
+                got = json.loads(raw[start : end + 1])
+                data = sanitize_sheet(got, set(self.state.stats()), bool(old), records)
+                look = got.get("brand") if data else None
         except Exception:
             log.warning("Spreadsheet generation failed", exc_info=True)
         if data is None:
             return None
-        ledger = [
-            (datetime.fromtimestamp(r["ts"], self.tz).strftime("%Y-%m-%d %H:%M"), r["stat"], r["delta"], r["new_value"], r["reason"])
-            for r in self.state.ledger(100)
-        ]
         t, now = await language.labels(self), self.local_now()
-        blob = build_workbook(
-            data, company=self.s.company, author=a.name, role=a.role, when=f"{language.date_text(now, t, True)}, {now:%H:%M}", t=t,
-            stats=self.state.stats(), recipient=f"{self.s.player_full_name}, {self.s.player_title}", ongoing=self.ongoing(), ledger=ledger,
-        )
+        blob = build_workbook(data, company=self.s.company, author=a.name, role=a.role, when=language.date_text(now, t), t=t, stats=self.state.stats(), brand=self._own_look(look))
         return data, self.papers.next_name(old, "xlsx") if old else f"{data['filename']}.xlsx", blob
 
     # --- documents ------------------------------------------------------
@@ -2404,7 +2409,7 @@ class World:
             and self.doc_budget_left() and self.rng.random() < st.doc_offer_chance
         )
 
-    def doc_prompt(self, a: Agent, ch: Channel, request: str) -> str:
+    def doc_prompt(self, a: Agent, ch: Channel, request: str, records: Records) -> str:
         return (
             f"Company: {self.s.company}. {self.s.setting}\n"
             f"{a.name}, {a.role}, is writing a document for the boss ({self.s.player_full_name}, {self.s.player_title}; where the document names them, use that full name). Personality (let it colour the writing, "
@@ -2415,11 +2420,13 @@ class World:
             f"Ongoing situations: {self.ongoing() or 'none'}\n"
             f"What {a.name} remembers: {self.memory_lines(a.id) or 'nothing special'}\n"
             f"Company history: {self.memory_lines('*') or 'none yet'}\n\n"
+            + (f"{on_file}\n\n" if (on_file := records.prompt()) else "") +
             "Write it as a real workplace document about one to two pages long: concrete, useful, in the author's role. Do not "
             "invent precise figures that were not given; if a number is needed, make it plainly an estimate. The company figures above are "
             "background for you: never list or sum them up, and name one only where the subject of the document calls for it.\n"
             'Output: {"title": "...", "filename": "short-name", "sections": [{"heading": "...", "paragraphs": ["..."], '
-            '"bullets": ["..."]}]} with 2 to 6 sections; paragraphs and bullets are both optional per section.'
+            '"bullets": ["..."]}]} with 2 to 6 sections; paragraphs and bullets are both optional per section. '
+            'Where something is really clearer as a small table, a section can also have one "table" (at most 6 columns and 15 rows; most documents need none):\n' + Records.RULE
             + ("" if brand.known(self.state, brand.OWN) else f"\nThe company has no logo yet. Also add {brand.ASK} to the object: one choice per field, whatever suits the company.")
         )
 
@@ -2458,7 +2465,7 @@ class World:
         if old:
             await self._change_file(a, ch, old, request, where)
             return
-        if (made := await self.make_doc(a, ch, request, kind)) is None:
+        if (made := await self.make_doc(a, ch, request, kind, private=self.only_boss(a, ch, where))) is None:
             if asked:  # a document nobody asked for just never shows up
                 await self._file_failed(a, ch, "Hm, the document didn't come out right. Ask me again in a bit?")
             return
@@ -2466,14 +2473,14 @@ class World:
         await self._hand_over(a, ch, where, data["title"], filename, blob, f"(shared the document {filename}: {data['title']})", data if kind == "external" else None)
         self.remember_doc(a, data, kind)
 
-    async def make_doc(self, a: Agent, ch: Channel, request: str, kind: str, old=None) -> tuple[dict, str, bytes] | None:
+    async def make_doc(self, a: Agent, ch: Channel, request: str, kind: str, old=None, private: bool = False) -> tuple[dict, str, bytes] | None:
         """(content, file name, file), or None if the model's answer was no good. `old`: the file this is a new version of."""
         external = kind == "external"
-        data, look = None, None
+        data, look, records = None, None, Records(self, a, private) if kind != "external" else None
         try:
             system, prompt, clean = (
                 (self.EXTERNAL_SYSTEM, self.external_prompt(a, ch, request), sanitize_external) if external
-                else (self.DOC_SYSTEM, self.doc_prompt(a, ch, request) + (self.papers.revise_prompt(old) + DOC_WHOLE if old else ""), lambda d: sanitize_doc(d, bool(old)))
+                else (self.DOC_SYSTEM, self.doc_prompt(a, ch, request, records) + (self.papers.revise_prompt(old) + DOC_WHOLE if old else ""), lambda d: sanitize_doc(d, bool(old), records))
             )
             raw = await self.complete(self.s.settings.main_model, system, prompt, REVISE_TOKENS if old else 3000, what="Writes a letter from outside" if external else "Writes a document", who=a.name, place=f"#{ch.label}")
             start, end = raw.find("{"), raw.rfind("}")
@@ -2494,8 +2501,7 @@ class World:
             except Exception as e:  # letters the fonts don't have, or a page that can't be laid out: a plain Word file always works
                 log.warning("Made a Word file instead of a PDF: %s", e, exc_info=not isinstance(e, CantWrite))
             return data, f"{data['filename']}.docx", build_external_docx(*about)
-        look = brand.known(self.state, brand.OWN) or (brand.keep(self.state, brand.OWN, look, self.s.company) if look else None)
-        blob = build_docx(data, self.s.company, a.name, a.role, f"{language.date_text(now, t, True)}, {now:%H:%M}", f"{self.s.player_full_name}, {self.s.player_title}", t, look)
+        blob = build_docx(data, self.s.company, a.name, a.role, f"{language.date_text(now, t, True)}, {now:%H:%M}", f"{self.s.player_full_name}, {self.s.player_title}", t, self._own_look(look))
         return data, self.papers.next_name(old, "docx") if old else f"{data['filename']}.docx", blob
 
     def remember_doc(self, a: Agent, data: dict, kind: str) -> None:

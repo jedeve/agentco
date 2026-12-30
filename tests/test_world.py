@@ -613,17 +613,14 @@ class InventedEventAndFileTests(unittest.TestCase):
         (ch, who, filename, data), = w.files
         self.assertEqual((ch, who, filename), ("finance", "marcus", "q1-cash-budget.xlsx"))
         wb = load_workbook(io.BytesIO(data))
-        self.assertEqual(wb.sheetnames, ["Summary", "Allocation", "Burn forecast", "Changes"])
-        summary = {r[0].value: r[1].value for r in wb["Summary"].iter_rows(min_row=7, max_row=9)}
-        self.assertEqual(summary["cash"], 4999999)  # REAL, from the database
+        self.assertEqual(wb.sheetnames, ["Allocation", "Burn forecast"])  # what was asked for, and nothing else
         alloc = wb["Allocation"]
-        amounts = [alloc.cell(row=r, column=3).value for r in (6, 7, 8)]
-        self.assertEqual(sum(amounts), 4999999)
-        self.assertEqual(alloc.cell(row=9, column=3).value, 4999999)
-        self.assertEqual([alloc.cell(row=r, column=2).value for r in (6, 7, 8)], [45.0, 30.0, 25.0])
-        self.assertEqual(wb["Burn forecast"].cell(row=6, column=2).value, 650000)  # totals row
-        self.assertIn("ESTIMATE", wb["Burn forecast"]["A1"].value)
-        self.assertEqual(wb["Changes"].cell(row=4, column=5).value, "test change")
+        self.assertEqual(sum(alloc.cell(row=r, column=3).value for r in (7, 8, 9)), 4999999)
+        self.assertEqual([alloc.cell(row=r, column=2).value for r in (7, 8, 9)], [0.45, 0.30, 0.25])
+        self.assertEqual(alloc["C10"].value, "=SUM(C7:C9)")
+        worked_out = load_workbook(io.BytesIO(data), data_only=True)
+        self.assertEqual((worked_out["Allocation"]["C10"].value, worked_out["Burn forecast"]["B9"].value), (4999999, 650000))
+        self.assertIn("estimates", wb["Burn forecast"]["A4"].value)
         self.assertTrue(any("(shared the file q1-cash-budget.xlsx)" in r["text"] for r in w.state.recent("finance", 10)))
 
     def test_no_marker_no_file_and_marker_only_works_for_boss_requests(self):
@@ -669,8 +666,8 @@ class InventedEventAndFileTests(unittest.TestCase):
             {"cash"},
         )
         self.assertEqual(round(sum(i["percent"] for i in d["allocation"]["items"]), 1), 100.0)
-        self.assertEqual(len(d["tables"]), 2)
-        self.assertEqual((len(d["tables"][0]["columns"]), len(d["tables"][0]["rows"]), len(d["tables"][0]["rows"][0])), (8, 30, 8))
+        self.assertEqual(len(d["tables"]), 3)
+        self.assertEqual((len(d["tables"][0]["columns"]), len(d["tables"][0]["rows"]), len(d["tables"][0]["rows"][0])), (10, 60, 10))
         self.assertIsNone(sanitize_sheet({"allocation": {"base_stat": "nope", "items": [{"item": "a", "percent": 1}, {"item": "b", "percent": 1}]}}, {"cash"}))
         self.assertIsNone(sanitize_sheet("x", {"cash"}))
 

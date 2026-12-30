@@ -48,7 +48,7 @@ let folded = new Set(memory.get("folded", [])); // whose people are folded away
 let fileSearch = "";
 let trail = ["all"], step = 0; // the folders you went through, and where you are in them
 let chosenFile = null;
-let viewing = null; // the file in the document window: { key, place, id, name, pages, mark, error }
+let viewing = null; // the file in the document window: { key, place, id, name, mark, error, and pages, or sheets and tab }
 let pageZoom = memory.get("page-zoom", 1);
 let fileView = memory.get("file-view", "details");
 let fileSort = memory.get("file-sort", { by: "ts", down: true });
@@ -1107,12 +1107,12 @@ function setView(view) {
   memory.set("file-view", fileView = view);
   draw();
 }
-function openEntry(key) { // a folder opens, and so does a document; a spreadsheet is downloaded
+function openEntry(key) { // a folder opens, and so does a file
   if (key.startsWith("folder:")) { goTo(key.slice(7)); $("file-list").querySelector(".entry")?.focus(); return; }
   const f = data.files.find((x) => fileKey(x) === key);
   if (f) openFile(f);
 }
-const canShow = (name) => /\.(pdf|docx|docm|txt|md|log|json|ya?ml|xml|html?|ini|py|js|css|sql|srt|eml)$/i.test(name); // as in engine/pages.py
+const canShow = (name) => /\.(pdf|docx|docm|xlsx|xlsm|csv|tsv|txt|md|log|json|ya?ml|xml|html?|ini|py|js|css|sql|srt|eml)$/i.test(name); // as in engine/pages.py and grid.py
 const openFile = (f) => (canShow(f.name) ? view(f) : download(f, f.name));
 const fileUrl = (f) => `/api/files/${f.place}/${f.id}`;
 const download = (f, name) => el("a", { href: `${fileUrl(f)}?c=${encodeURIComponent(data.key)}`, download: name }).click();
@@ -1319,15 +1319,20 @@ function drawViewer(body) {
       tool("Smaller", "M5 12h14", () => zoom(pageZoom / 1.25)),
       el("button", { class: "plain", id: "page-zoom", title: "Back to 100%", onclick: () => zoom(1) }),
       tool("Larger", "M5 12h14M12 5v14", () => zoom(pageZoom * 1.25)),
-      el("button", { class: "plain", onclick: () => download(viewing, viewing.name) }, "Download")), sheets);
+      el("button", { class: "plain", onclick: () => download(viewing, viewing.name) }, "Download")), sheets, el("div", { class: "sheet-tabs", id: "sheet-tabs", role: "tablist", "aria-label": "Sheets", hidden: "" }));
     delete drawn.viewer;
   }
   const sheets = $("sheets");
-  if (changed("viewer", [viewing.key, viewing.place, viewing.id, viewing.mark, viewing.error])) {
+  if (changed("viewer", [viewing.key, viewing.place, viewing.id, viewing.mark, viewing.error, viewing.tab])) {
+    $("sheet-tabs").hidden = !viewing.sheets;
+    sheets.classList.toggle("grid", !!viewing.sheets);
+    if (viewing.sheets) { drawSheet(sheets); sheets.scrollTo(0, 0); }
+    else {
     sheets.replaceChildren(...(viewing.pages || []).map(([w, h], i) => el("img", { width: w, height: h, loading: i ? "lazy" : null, alt: `Page ${i + 1} of ${viewing.pages.length}`,
       src: `${fileUrl(viewing)}/pages/${i}?c=${encodeURIComponent(viewing.key)}&w=1600&m=${viewing.mark}` })));
     if (!viewing.pages) sheets.append(el("p", { class: "empty" }, viewing.error || "Opening..."));
     sheets.scrollTop = 0;
+    }
   }
   const middle = (sheets.scrollTop + sheets.clientHeight / 2) / Math.max(1, sheets.scrollHeight), before = sheets.style.getPropertyValue("--zoom");
   sheets.style.setProperty("--zoom", pageZoom);
@@ -1335,7 +1340,39 @@ function drawViewer(body) {
   $("page-zoom").textContent = `${Math.round(pageZoom * 100)}%`;
   countPages();
 }
+const letters = (i) => (i >= 26 ? letters(Math.floor(i / 26) - 1) : "") + String.fromCharCode(65 + (i % 26));
+function drawSheet(box) { // a spreadsheet: a grid, with the names of its sheets at the bottom
+  const at = viewing.tab || 0, sheet = viewing.sheets[at];
+  $("sheet-tabs").replaceChildren(...viewing.sheets.map((s, i) => el("button", { role: "tab", "aria-selected": String(i === at), onclick: () => { viewing.tab = i; draw(); } }, s.name)));
+  const wide = Math.max(8, sheet.widths.length), table = el("table"), cols = el("colgroup", {}, el("col"));
+  cols.firstChild.style.width = "3.2em";
+  let total = 3.2;
+  for (let i = 0; i < wide; i++) {
+    const col = el("col"), w = (sheet.widths[i] || 10) * .58 + .6;
+    col.style.width = w + "em";
+    total += w;
+    cols.append(col);
+  }
+  table.style.width = total + "em";
+  const head = el("thead", {}, el("tr", {}, el("th"), ...Array.from({ length: wide }, (_, i) => el("th", { scope: "col" }, letters(i)))));
+  const rows = Array.from({ length: Math.max(sheet.rows.length, 20) }, (_, y) => {
+    const cells = sheet.rows[y] || [], tr = el("tr", {}, el("th", { scope: "row" }, String(y + 1)));
+    for (let x = 0; x < wide; x++) {
+      const c = cells[x];
+      if (c === null) continue; // under a cell that spreads over it
+      const td = el("td", { rowspan: c?.s?.[0], colspan: c?.s?.[1] }, c?.t || "");
+      if (c) Object.assign(td.style, { fontWeight: c.b ? 700 : "", fontStyle: c.i ? "italic" : "", textAlign: c.r || "", color: c.c || "", background: c.f || "" });
+      if (c?.t && !c.r && !c.s && cells.slice(x + 1).every((n) => !n) && c.t.length > sheet.widths[x]) td.className = "over"; // nothing beside it: it runs on, as in Excel
+      if (x === 0 && y === 0 && sheet.logo && !c) td.append(el("img", { alt: "Logo", src: `${fileUrl(viewing)}/pages/${at}?c=${encodeURIComponent(viewing.key)}&m=${viewing.mark}` })), td.className = "over";
+      tr.append(td);
+    }
+    return tr;
+  });
+  table.append(cols, head, el("tbody", {}, ...rows));
+  box.replaceChildren(...[table, sheet.cut && el("p", { class: "empty" }, "This is only the first part. Download the file for the rest.")].filter(Boolean));
+}
 function countPages() {
+  if (viewing?.sheets) { $("page-count").textContent = ""; return; }
   const sheets = $("sheets"), pages = [...sheets.querySelectorAll("img")];
   const half = sheets.getBoundingClientRect().top + sheets.clientHeight / 2;
   const at = Math.max(1, pages.filter((p) => p.getBoundingClientRect().top <= half).length);
