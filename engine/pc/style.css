@@ -33,7 +33,12 @@ input, select, textarea { width: 100%; min-height: 44px; padding: 10px 12px; bor
 #icons button { width: 104px; pointer-events: auto; }
 #icons button { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 4px 0; font-size: 14px; font-weight: 600; }
 #icons .tile { width: 58px; height: 58px; border-radius: 16px; color: #fff; display: grid; place-items: center; box-shadow: 0 4px 12px rgba(23, 48, 74, .22); }
-#icons .label { background: var(--paper); border-radius: 8px; padding: 1px 8px; }
+#icons .label { background: var(--paper); border-radius: 8px; padding: 1px 8px; white-space: nowrap; }
+/* two columns, so the apps have room around them; --dock is where the windows start, to the right of them */
+:root { --dock: 240px; }
+@media (min-width: 761px) {
+  #icons { display: grid; grid-template-columns: repeat(2, 104px); gap: 14px 4px; align-content: start; }
+}
 
 .window { position: fixed; background: var(--paper); border-radius: 16px; overflow: hidden; display: flex; flex-direction: column; box-shadow: 0 14px 42px rgba(23, 48, 74, .28); }
 .window > header { flex: none; height: 48px; padding: 0 2px 0 18px; display: flex; align-items: center; justify-content: space-between; background: var(--bar); cursor: move; touch-action: none; user-select: none; }
@@ -41,25 +46,25 @@ input, select, textarea { width: 100%; min-height: 44px; padding: 10px 12px; bor
 .window > header button { width: 44px; height: 44px; flex: none; display: grid; place-items: center; border-radius: 12px; }
 .window > header button:hover { background: var(--bar-hover); }
 .window .content { flex: 1; min-height: 0; overflow: auto; }
-#w-chat { left: 136px; top: 28px; width: min(1200px, calc(100vw - 160px)); height: calc(100vh - 116px); }
+#w-chat { left: var(--dock); top: 28px; width: min(1200px, calc(100vw - var(--dock) - 24px)); height: calc(100vh - 116px); }
 #w-chat .content { overflow: hidden; }
 #w-chat iframe { display: block; width: 100%; height: 100%; border: 0; }
 .own-tab { margin-right: 8px; font-size: 14px; font-weight: 600; color: var(--link); }
 .dragging iframe { pointer-events: none; }
-#w-mail { left: 136px; top: 28px; width: calc(100vw - 530px); max-width: 1100px; height: calc(100vh - 116px); }
+#w-mail { left: var(--dock); top: 28px; width: calc(100vw - var(--dock) - 394px); max-width: 1100px; height: calc(100vh - 116px); }
 #w-company { right: 24px; top: 28px; width: 346px; max-height: calc(100vh - 116px); }
-#w-calendar { left: 156px; top: 44px; width: min(1100px, calc(100vw - 180px)); height: calc(100vh - 124px); }
+#w-calendar { left: calc(var(--dock) + 20px); top: 44px; width: min(1100px, calc(100vw - var(--dock) - 44px)); height: calc(100vh - 124px); }
 #w-away { left: calc(50vw - 270px); top: 80px; width: 540px; height: min(640px, calc(100vh - 150px)); }
 #w-write { left: calc(50vw - 300px); top: 90px; width: 600px; height: min(620px, calc(100vh - 180px)); }
 
-#w-employees { left: 170px; top: 60px; width: min(900px, calc(100vw - 194px)); height: min(720px, calc(100vh - 140px)); }
+#w-employees { left: calc(var(--dock) + 34px); top: 60px; width: min(900px, calc(100vw - var(--dock) - 58px)); height: min(720px, calc(100vh - 140px)); }
 
-#w-tree { left: 160px; top: 40px; width: min(1120px, calc(100vw - 184px)); height: calc(100vh - 124px); }
-#w-contacts { left: 200px; top: 56px; width: min(880px, calc(100vw - 224px)); height: min(660px, calc(100vh - 136px)); }
+#w-tree { left: calc(var(--dock) + 24px); top: 40px; width: min(1120px, calc(100vw - var(--dock) - 48px)); height: calc(100vh - 124px); }
+#w-contacts { left: calc(var(--dock) + 64px); top: 56px; width: min(880px, calc(100vw - var(--dock) - 88px)); height: min(660px, calc(100vh - 136px)); }
 #w-contacts .read p { margin-bottom: 10px; }
 #w-contacts .read h4 { margin: 20px 0 10px; }
 #w-contacts .tools .hint { margin: 0; align-self: center; }
-#w-files { left: 180px; top: 64px; width: min(980px, calc(100vw - 204px)); height: min(640px, calc(100vh - 144px)); }
+#w-files { left: calc(var(--dock) + 44px); top: 64px; width: min(980px, calc(100vw - var(--dock) - 68px)); height: min(640px, calc(100vh - 144px)); }
 
 #w-viewer { left: calc(50vw - 390px); top: 20px; width: min(860px, calc(100vw - 160px)); height: calc(100vh - 100px); }
 .paper-tools { align-items: center; }
@@ -81,9 +86,9 @@ input, select, textarea { width: 100%; min-height: 44px; padding: 10px 12px; bor
 .sheet-tabs button { min-height: 44px; padding: 0 16px; white-space: nowrap; border-bottom: 3px solid transparent; }
 .sheet-tabs button[aria-selected=true] { background: var(--paper); font-weight: 700; border-color: var(--blue); }
 
-#w-debug { left: 190px; top: 52px; width: min(1080px, calc(100vw - 214px)); height: calc(100vh - 140px); }
+#w-debug { left: calc(var(--dock) + 54px); top: 52px; width: min(1080px, calc(100vw - var(--dock) - 78px)); height: calc(100vh - 140px); }
 
-#w-commands { right: 24px; top: 40px; width: min(620px, calc(100vw - 180px)); height: calc(100vh - 132px); }
+#w-commands { right: 24px; top: 40px; width: min(620px, calc(100vw - var(--dock) - 44px)); height: calc(100vh - 132px); }
 .commands { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px 28px; }
 .commands .hint { margin-bottom: 0; }
 .commands h3 { margin: 24px 0 4px; font-size: 19px; }
@@ -381,7 +386,7 @@ progress::-moz-progress-bar { background: var(--link); border-radius: 5px; }
 .notes time { flex: none; color: var(--muted); font-weight: 400; font-size: 12px; }
 
 /* the intranet */
-#w-intranet { left: 200px; top: 56px; width: min(920px, calc(100vw - 224px)); height: min(680px, calc(100vh - 136px)); }
+#w-intranet { left: calc(var(--dock) + 64px); top: 56px; width: min(920px, calc(100vw - var(--dock) - 88px)); height: min(680px, calc(100vh - 136px)); }
 #w-intranet .content { display: flex; flex-direction: column; overflow: hidden; }
 #w-intranet input.path { min-height: 40px; padding: 0 12px; font-size: 14px; color: var(--muted); }
 #web-bar { flex: none; height: 3px; background: var(--link); transform-origin: left; animation: load .8s ease-out forwards; }
@@ -446,15 +451,15 @@ body[data-wallpaper=plain] { background: var(--sky); }
 .dark :is(.window, #start-menu, #file-menu, #entry, #login) { box-shadow: 0 0 0 1px var(--edge-soft), 0 14px 42px rgba(0, 0, 0, .55); }
 .dark #tasks button[aria-pressed=true] { background: var(--bar); }
 
-/* a lower screen: smaller icons, so they stay in one column and out from under the windows */
-@media (max-height: 940px) and (min-width: 761px) {
-  #icons { top: 14px; bottom: 66px; gap: 3px; }
-  #icons button { gap: 2px; padding: 2px 0; font-size: 13px; line-height: 1.25; white-space: nowrap; }
-  #icons .tile { width: 42px; height: 42px; border-radius: 12px; }
+/* a really low screen: smaller icons, so all of them stay above the taskbar */
+@media (max-height: 700px) and (min-width: 761px) {
+  #icons { top: 14px; bottom: 66px; row-gap: 8px; }
+  #icons button { gap: 3px; padding: 2px 0; font-size: 13px; line-height: 1.25; }
+  #icons .tile { width: 44px; height: 44px; border-radius: 12px; }
   #icons .tile svg { width: 24px; height: 24px; }
 }
 @media (max-width: 1180px) {
-  #w-mail { width: calc(100vw - 160px); }
+  #w-mail { width: calc(100vw - var(--dock) - 24px); }
   .side { width: 290px; }
 }
 @media (max-width: 760px) {
